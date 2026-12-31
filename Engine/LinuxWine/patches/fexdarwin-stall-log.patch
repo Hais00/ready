@@ -1,0 +1,275 @@
+SPDX-License-Identifier: GPL-3.0-only
+fexdarwin (MIT) and LKD (GPL-3.0-only), Copyright (c) Zagrios and the Voile-LKD contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810
+
+Ready: the places where bridge/ReadyStallLog.cpp hears of system calls, forks and wakes. Apply last.
+
+diff --git a/fexdarwin/include/Host.h b/fexdarwin/include/Host.h
+index 1a5b4b9..ab8fd73 100644
+--- a/fexdarwin/include/Host.h
++++ b/fexdarwin/include/Host.h
+@@ -67,6 +67,9 @@ struct GuestThread {
+   // number, then their nanoseconds inside LKD; the thread allocates it on its first profiled call.
+   std::atomic<uint64_t> SysCount {0}, SysNs {0};
+   std::atomic<std::atomic<uint64_t>*> SysNr {nullptr};
++  // Stall log (ReadyStallLog.h): since when the thread is in the system call OrigRax or in a Vulkan command, else 0.
++  std::atomic<uint64_t> SysSince {0}, GpuSince {0};
++  std::atomic<uint32_t> GpuCall {0};
+   ~GuestThread() { delete[] SysNr.load(); }
+ };
+ 
+diff --git a/fexdarwin/include/HitchLog.h b/fexdarwin/include/HitchLog.h
+index 264e8ba..a48d104 100644
+--- a/fexdarwin/include/HitchLog.h
++++ b/fexdarwin/include/HitchLog.h
+@@ -20,6 +20,11 @@ struct GuestThread;
+ namespace HitchLog {
+ bool Enabled();        // hitch log or profile: threads get a ThreadStats block, SMC and invalidations are timed
+ bool ProfileEnabled();
++bool Counting();       // the above, or Ready's stall log, which reads the sums itself
++struct Sums {
++  uint64_t JitNs, JitCount, CacheMiss, SmcNs, SmcCount, InvalNs, InvalCount, InvalBytes;
++};
++Sums Read();
+ // Gives the thread a ThreadStats block (FEXCore then accumulates its JIT time); starts the watcher in this process.
+ void Attach(FEXCore::Core::InternalThreadState* Thread);
+ // In the child of a host fork: starts the child's watcher (the parent's did not survive the fork).
+@@ -43,7 +48,7 @@ public:
+   Scope(Kind K, uint64_t Bytes = 0)
+     : K(K)
+     , Bytes(Bytes)
+-    , T0(Enabled() ? NowNs() : 0) {}
++    , T0(Counting() ? NowNs() : 0) {}
+   ~Scope() {
+     if (T0) Add(K, NowNs() - T0, Bytes);
+   }
+diff --git a/fexdarwin/src/HitchLog.cpp b/fexdarwin/src/HitchLog.cpp
+index 9083715..2f96177 100644
+--- a/fexdarwin/src/HitchLog.cpp
++++ b/fexdarwin/src/HitchLog.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "HitchLog.h"
+ #include "Host.h"
++#include "ReadyStallLog.h"
+ 
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+@@ -79,9 +80,7 @@ void LogTopPages() {
+   }
+ }
+ 
+-struct Totals {
+-  uint64_t JitNs, JitCount, CacheMiss, SmcNs, SmcCount, InvalNs, InvalCount, InvalBytes;
+-};
++using Totals = Sums;
+ 
+ uint64_t CounterHz() {
+   uint64_t F;
+@@ -89,7 +88,9 @@ uint64_t CounterHz() {
+   return F;
+ }
+ 
+-Totals Read() {
++} // namespace
++
++Sums Read() {
+   static const uint64_t Hz = CounterHz();
+   Totals T {};
+   uint64_t Cycles = 0;
+@@ -110,6 +111,7 @@ Totals Read() {
+   return T;
+ }
+ 
++namespace {
+ void Log(const char* What, const Totals& A, const Totals& B) {
+   struct timeval Tv;
+   gettimeofday(&Tv, nullptr);
+@@ -342,6 +344,10 @@ bool Enabled() {
+   return HitchesEnabled() || ProfileEnabled();
+ }
+ 
++bool Counting() {
++  return Enabled() || ReadyStallLog::Active;
++}
++
+ bool ProfileEnabled() {
+   static const bool On = Switch("FEXDARWIN_PROFILE");
+   return On;
+@@ -352,7 +358,7 @@ uint64_t NowNs() {
+ }
+ 
+ void Attach(FEXCore::Core::InternalThreadState* Thread) {
+-  if (!Enabled() || !Thread) return;
++  if (!Counting() || !Thread) return;
+   // The watcher reads the list under StatsLock: a fork while it holds the lock must not leave it locked in the child.
+   static std::once_flag AtFork;
+   std::call_once(AtFork, [] {
+@@ -365,7 +371,7 @@ void Attach(FEXCore::Core::InternalThreadState* Thread) {
+     AllStats.push_back(S);
+   }
+   Thread->ThreadStats = S;
+-  StartWatcher();
++  if (Enabled()) StartWatcher();
+ }
+ 
+ void AfterFork() {
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index fa718ac..f26ca6c 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -7,6 +7,7 @@
+ #include "CrashReport.h"
+ #include "DarwinSignalDelegator.h"
+ #include "HitchLog.h"
++#include "ReadyStallLog.h"
+ #include "GuestSignalAbi.h"
+ #include "Host.h"
+ #include "LkdGlue.h"
+@@ -728,6 +729,7 @@ void ForkChild(lkd_task* t) {
+   StartKickRetryThread();
+   StartSupervisorWatch(); // threads do not survive a host fork
+   HitchLog::AfterFork();
++  ReadyStallLog::AfterFork();
+ }
+ 
+ // Syscall user dispatch: a syscall instruction of Windows code that Wine's SIGSYS handler would send to its system call
+@@ -869,7 +871,10 @@ void LkdHandleSyscall(GuestThread* T, FEXCore::Core::CpuStateFrame* Frame) {
+   St.rip += 2;
+   int64_t Rax = 0;
+   const uint64_t T0 = HitchLog::ProfileEnabled() ? HitchLog::NowNs() : 0;
++  const uint64_t Began = ReadyStallLog::Active ? ReadyStallLog::Ticks() : 0;
++  if (Began) ReadyStallLog::Entered(T, Began);
+   const lkd_disp D = lkd_syscall(T->Task, &Rq, &Rax);
++  if (Began) ReadyStallLog::Left(T, Rq, Rax, Began);
+   if (T0) {
+     HitchLog::NoteSyscall(T, Rq.nr, HitchLog::NowNs() - T0);
+     if (D == LKD_RETURN && Rax == -2) HitchLog::NoteMissingPath(Rq.nr, Rq.a);
+diff --git a/fexdarwin/src/LkdShim.c b/fexdarwin/src/LkdShim.c
+index 5ade717..4e37e84 100644
+--- a/fexdarwin/src/LkdShim.c
++++ b/fexdarwin/src/LkdShim.c
+@@ -206,3 +206,24 @@ int ready_lkd_end_process(void) {
+     if (!live) lkd_famsvc_shutdown();
+     return live;
+ }
++
++/* For Ready's stall log, on the calling guest thread: who ended the wait of its last system call and how long after
++ * that it went on, what a descriptor is (as /proc/self/fd says it) and what an ntsync wait waits for. */
++int32_t ready_lkd_woken_by(lkd_task *t, uint64_t *asked)
++{
++    const int32_t by = t->woken_by;
++    *asked = t->woken_at;
++    t->woken_by = 0;
++    t->woken_at = 0;
++    return by;
++}
++int ready_lkd_describe_fd(lkd_task *t, int fd, char *out, unsigned long cap)
++{
++    lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
++    if (!o) return -LX_EBADF;
++    int n = o->ops && o->ops->describe ? o->ops->describe(o, out, cap - 1) : o->gpath ? snprintf(out, cap, "%s", o->gpath) : 0;
++    lkd_fdobj_put(o);
++    if (n < 0 || n >= (int)cap) n = n < 0 ? 0 : (int)cap - 1;
++    out[n] = 0;
++    return n;
++}
+diff --git a/lkd/src/include/task.h b/lkd/src/include/task.h
+index da15bb9..c81e3d0 100644
+--- a/lkd/src/include/task.h
++++ b/lkd/src/include/task.h
+@@ -149,7 +149,12 @@ struct lkd_task {
+ 
+     struct lkd_ptrace_task ptrace; /* ptrace link, see ptrace.h */
+     int exit_code;                 /* argument of sys_exit for this thread */
++    /* [owner] The thread that ended its last futex or ntsync wait, and when (mach_absolute_time), while a
++     * stall log runs (ready_lkd_note_wakes). */
++    int32_t woken_by;
++    uint64_t woken_at;
+ };
++extern int ready_lkd_note_wakes;
+ 
+ /* ---- Registry snapshots (readable for any process of the family) ------------------------------- */
+ 
+diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
+index 4c17380..fb60e88 100644
+--- a/lkd/src/sig/futex.c
++++ b/lkd/src/sig/futex.c
+@@ -14,6 +14,7 @@
+  * and the sleep is cut in 50 ms slices so that an interruption nobody rang (another module's
+  * lkd_task_wake) is still seen. */
+ #include <fcntl.h>
++#include <mach/mach_time.h>
+ #include <os/lock.h>
+ #include <os/os_sync_wait_on_address.h>
+ #include <poll.h>
+@@ -42,7 +43,11 @@ struct fx_sleeper {
+     _Atomic uint32_t used;
+     uint32_t shared;         /* lives in the shared file: wake with os_sync SHARED */
+     uint64_t task;           /* lkd_task * of the waiter, meaningful in host_pid only */
++    _Atomic uint64_t waked;  /* when a waker asked (ready_lkd_note_wakes) */
++    _Atomic int32_t waker;
++    int32_t _pad;
+ };
++int ready_lkd_note_wakes;
+ 
+ struct fx_entry {
+     uint32_t next, prev;     /* 1-based indices; 0 = none */
+@@ -283,6 +288,11 @@ static void sleeper_wake(struct fx_sleeper *s, uint32_t value)
+     uint64_t w = atomic_load(&s->word);
+     for (;;) {
+         if ((uint32_t)w) return;
++        if (ready_lkd_note_wakes) { /* before the word: the sleeper reads them once it has changed */
++            const lkd_task *by = lkd_current();
++            atomic_store_explicit(&s->waker, by ? by->tid : -1, memory_order_relaxed);
++            atomic_store_explicit(&s->waked, mach_absolute_time(), memory_order_relaxed);
++        }
+         if (atomic_compare_exchange_weak(&s->word, &w, (w & 0xffffffff00000000ull) | value)) break;
+     }
+     if (s->shared) os_sync_wake_by_address_any((void *)&s->word, 8, OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+@@ -422,7 +432,14 @@ static int fx_sleep(lkd_task *t, struct fx_sleeper *s, int64_t deadline)
+     int r;
+     for (;;) {
+         uint64_t w = atomic_load(&s->word);
+-        if ((uint32_t)w) { r = 1; break; }
++        if ((uint32_t)w) {
++            if (ready_lkd_note_wakes) {
++                t->woken_by = atomic_load_explicit(&s->waker, memory_order_relaxed);
++                t->woken_at = atomic_load_explicit(&s->waked, memory_order_relaxed);
++            }
++            r = 1;
++            break;
++        }
+         if (lkd_sig_interrupted(t)) { r = -1; break; }
+         int64_t now = lkd_host_mono_ns();
+         if (deadline >= 0 && now >= deadline) { r = 0; break; }
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index 7871f36..f7cfab5 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -594,6 +594,25 @@ static int64_t wait_objs(lkd_task *t, struct nt_file *dev, uint64_t arg, int all
+     return err;
+ }
+ 
++/* For Ready's stall log, on the thread that waited: what it waited for. The number names the object in every process. */
++int ready_lkd_describe_wait(lkd_task *t, uint32_t cmd, uint64_t arg, char *out, unsigned long cap)
++{
++    static const char *const kinds[] = { "free", "device", "semaphore", "mutex", "event" };
++    struct nt_wait_args a;
++    uint32_t fds[NT_MAX_WAIT + 1];
++    if ((cmd != NTSYNC_IOC_WAIT_ANY && cmd != NTSYNC_IOC_WAIT_ALL) || !g_nt || lkd_user_read(arg, &a, sizeof a) < 0 ||
++        a.count > NT_MAX_WAIT || (a.count && lkd_user_read(a.objs, fds, a.count * sizeof fds[0]) < 0)) return -LX_EINVAL;
++    fds[a.count] = a.alert;
++    int n = snprintf(out, cap, "%s ended=%u of", cmd == NTSYNC_IOC_WAIT_ALL ? "all" : "any", a.index);
++    for (uint32_t i = 0; i < a.count + !!a.alert && i < 8 && n > 0 && (unsigned long)n < cap; i++) {
++        uint32_t slot, gen;
++        if (fd_object(t, (int)fds[i], &slot, &gen) < 0) continue;
++        const struct nt_obj *o = obj(slot);
++        n += snprintf(out + n, cap - (unsigned long)n, " %s%s#%u", i == a.count ? "alert-" : "", kinds[o->type > NT_EVENT ? 0 : o->type], slot);
++    }
++    return n;
++}
++
+ static int64_t dev_ioctl(lkd_task *t, lkd_fdobj *fo, uint32_t cmd, uint64_t arg)
+ {
+     struct nt_file *dev = fo->priv;

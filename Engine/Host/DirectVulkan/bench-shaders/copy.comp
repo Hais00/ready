@@ -1,0 +1,10 @@
+#version 450
+// Bandwidth: grid-stride copy of push.count vec4 from binding 1 to binding 0.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) writeonly buffer Dst { vec4 dst[]; };
+layout(std430, binding = 1) readonly buffer Src { vec4 src[]; };
+layout(push_constant) uniform Push { uint count; uint iterations; } push;
+void main() {
+    uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_GlobalInvocationID.x; i < push.count; i += stride) dst[i] = src[i];
+}

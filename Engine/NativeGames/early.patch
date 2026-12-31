@@ -1,0 +1,2763 @@
+diff -ruN a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+--- a/crates/metal2vulkan-runtime/src/buffer.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/buffer.rs	2026-12-30 05:48:07
+@@ -279,6 +279,13 @@
+     }
+ }
+ 
++impl BufferInner {
++    /// Whether it is a buffer of `core`'s device.
++    pub(crate) fn belongs_to(&self, core: &Core) -> bool {
++        std::ptr::eq(Arc::as_ptr(&self.core), core)
++    }
++}
++
+ impl Drop for BufferInner {
+     fn drop(&mut self) {
+         let core = &self.core;
+diff -ruN a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+--- a/crates/metal2vulkan-runtime/src/command.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/command.rs	2026-12-30 05:48:05
+@@ -858,6 +858,14 @@
+ );
+ 
+ impl Gpu {
++    /// Its ring writes and its parts' are over (`crate::early`).
++    pub(crate) fn close_ring(&self, early: &crate::early::Lane) {
++        self.ring.closed(early);
++        for part in &self.parts {
++            part.close_ring(early);
++        }
++    }
++
+     /// Empties the record for its queue's next command buffer: releases what it keeps, each list
+     /// keeping its room within a bound, and answers what goes back to the device.
+     fn clear(&mut self) -> Used {
+@@ -1278,6 +1286,7 @@
+         }
+         building.list_handed();
+         building.wrote_named();
++        building.gpu.ring.seal(core);
+         core.counters.add(&mut building.tally);
+         core.submit_calls.committed(building.gpu.recorder.is_some());
+         Ok(Some(building.gpu))
+@@ -1878,6 +1887,9 @@
+                 }
+             }
+         }
++        // What it wrote in the ring is announced before the submit thread can take it
++        // (`crate::early`).
++        building.gpu.ring.seal(&core);
+         let began = crate::host_time();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         (core.work.counting).store(true, std::sync::atomic::Ordering::SeqCst);
+diff -ruN a/crates/metal2vulkan-runtime/src/constants.rs b/crates/metal2vulkan-runtime/src/constants.rs
+--- a/crates/metal2vulkan-runtime/src/constants.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/constants.rs	2026-12-30 05:48:05
+@@ -52,6 +52,10 @@
+         }
+         let mut writes = Writes::default();
+         let address = writes.write_data(core, &self.data)?.address;
++        writes.seal(core);
++        if let Some(early) = &core.early {
++            writes.closed(early);
++        }
+         // Another thread's call held it first: this one's memory, which no work reads, goes back.
+         if let Err(beside) = self.held.set(Held { address, writes }) {
+             beside.writes.give_back(core);
+diff -ruN a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+--- a/crates/metal2vulkan-runtime/src/counters.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/counters.rs	2026-12-30 05:48:07
+@@ -3911,6 +3911,18 @@
+     /// block there serves takes only where no other has room, and goes back once it has been idle
+     /// for 10 seconds, so the ring tries its own type again. Metal counts none.
+     ring_spills: u64 = RingSpills,
++    /// Ranges the early lane copied ([`Device::copy_early`](crate::Device::copy_early) and what
++    /// the host wrote in the ring), those that met merged.
++    early_ranges: u64 = EarlyRanges,
++    /// Their bytes.
++    early_bytes: u64 = EarlyBytes,
++    /// Command buffers of early copies recorded.
++    early_batches: u64 = EarlyBatches,
++    /// Those the lane beside had not finished as the submission that waits for them was made.
++    early_batches_running: u64 = EarlyBatchesRunning,
++    /// Under [`DeviceOptions::early_check`](crate::DeviceOptions::early_check): ranges the host
++    /// wrote and no copy was asked for. Always a defect.
++    early_unannounced: u64 = EarlyUnannounced,
+     /// Recordings of the runtime's own command buffers on the submit thread (an upload's begin, a
+     /// hand-over of memory another API shares, the moves of heap textures from undefined that a
+     /// withdrawn submission's command buffers made) whose Vulkan call answered out of host or
+diff -ruN a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/device.rs	2026-12-30 05:48:05
+@@ -9,6 +9,7 @@
+ use crate::command::DeviceLoss;
+ use crate::complete::{self, Done};
+ use crate::counters::{Counters, Gauge, Metric, Site};
++use crate::early::{Early, Lane, Plan, Sharing};
+ use crate::error::{Error, Refusal, ReplayGap};
+ use crate::export::Exports;
+ use crate::extension::{self, ConsumerFeature, DeviceExtension};
+@@ -397,6 +398,10 @@
+     pub(crate) settle: crate::settle::Settle,
+     /// The turns the queue's submissions take on the GPU, under a driver-bug row.
+     pub(crate) turns: crate::turns::Turns,
++    /// The early copies, where the device takes the lane (`crate::early`).
++    pub(crate) early: Option<Arc<Lane>>,
++    /// How every buffer is shared between the queue families.
++    pub(crate) sharing: Sharing,
+     /// What the device exports ([`Device::new_exported_block`]).
+     pub(crate) exports: Exports,
+     /// The blocks the consumer holds handles of, by number ([`Block`]): each claim goes once its
+@@ -600,6 +605,12 @@
+     /// `None`, the default, is no limit. Metal's nearest counterpart is
+     /// `recommendedMaxWorkingSetSize`, which this does not implement.
+     pub host_memory_limit: Option<u64>,
++    /// No Metal counterpart: whether what shaders read of the runtime's own host writes is copied
++    /// to device memory ahead of them, and [`Device::copy_early`] runs ([`Early`]).
++    pub early: Early,
++    /// For tests of the lane: compare at each submission what the host wrote with what was
++    /// announced ([`Metrics::early_unannounced`](crate::Metrics::early_unannounced)). Slow.
++    pub early_check: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -801,12 +812,36 @@
+         }
+         answer(&mut queried.properties.limits);
+         let queue_family = queried.families[family as usize];
+-        // One queue on every device, however many the family offers: the consumer presents on
+-        // the queue the runtime renders on.
+-        let priorities = [1.0_f32];
+-        let queue_info = vk::DeviceQueueCreateInfo::default()
++        // One queue renders on every device, however many the family offers: the consumer
++        // presents on the queue the runtime renders on. The early lane may take one more, which
++        // copies alone.
++        let unified_memory = matches!(
++            queried.properties.device_type,
++            vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
++        );
++        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++        let unified_memory = unified_memory && !options.two_copies;
++        let plan = Plan::of(
++            options.early,
++            unified_memory,
++            &capabilities.memory,
++            &queried.families,
++            family,
++            !capabilities.driver_bugs.contains(&DriverBug::WrongPages),
++        );
++        let sharing = Sharing::new(family, plan);
++        let priorities = [1.0_f32; 2];
++        let beside = plan.and_then(|plan| plan.beside);
++        let mut queue_infos = vec![vk::DeviceQueueCreateInfo::default()
+             .queue_family_index(family)
+-            .queue_priorities(&priorities);
++            .queue_priorities(&priorities[..1 + usize::from(beside == Some((family, 1)))])];
++        if let Some((other, _)) = beside.filter(|&(other, _)| other != family) {
++            queue_infos.push(
++                vk::DeviceQueueCreateInfo::default()
++                    .queue_family_index(other)
++                    .queue_priorities(&priorities[..1]),
++            );
++        }
+         // SAFETY: as for the floor check.
+         let (mut enabled_features, consumer_features) =
+             unsafe { consumer_features(vk_instance, raw, &capabilities, &options.features) };
+@@ -842,7 +877,7 @@
+         };
+         let pointers: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
+         let mut info = vk::DeviceCreateInfo::default()
+-            .queue_create_infos(std::slice::from_ref(&queue_info))
++            .queue_create_infos(&queue_infos)
+             .enabled_extension_names(&pointers)
+             .push_next(&mut features);
+         // SAFETY: `info.p_next` heads the floor's chain, and the links live through the call.
+@@ -934,12 +969,13 @@
+ 
+         // SAFETY: the device was made with one queue of `family`.
+         let queue = Mutex::new(unsafe { device.get_device_queue(family, 0) });
+-        let unified_memory = matches!(
+-            properties.device_type,
+-            vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+-        );
+-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+-        let unified_memory = unified_memory && !options.two_copies;
++        let early = plan.map(|plan| {
++            // SAFETY: the device was made with each of the plan's queues.
++            let beside = (plan.beside)
++                .map(|(family, index)| unsafe { device.get_device_queue(family, index) });
++            let family = plan.beside.map_or(family, |(family, _)| family);
++            Arc::new(Lane::new(beside, family, options.early_check))
++        });
+         let ticks = Ticks::new(
+             properties.limits.timestamp_period,
+             queue_family.timestamp_valid_bits,
+@@ -1073,7 +1109,7 @@
+ 
+         let work = Work::new();
+         // SAFETY: the device was created with the floor's features.
+-        let alignment = unsafe { floor::buffer_requirements(&device) }.alignment;
++        let alignment = unsafe { floor::buffer_requirements(&device, sharing) }.alignment;
+         let pool = Pool::new(
+             options.block_mappings,
+             counters.clone(),
+@@ -1148,6 +1184,8 @@
+             imports,
+             settle: crate::settle::Settle::default(),
+             turns: crate::turns::Turns::default(),
++            early,
++            sharing,
+             exports,
+             claims: Mutex::default(),
+             places: Places::new(),
+@@ -2881,6 +2919,11 @@
+             // (`halt`), for the core to free; a handle dropped later finds its claim empty. No
+             // buffer of them is left: the consumer's each hold a handle of the device, and the
+             // command buffers that kept one have retired.
++            // The consumer's buffers the early lane keeps go as the claimed blocks do.
++            if let Some(early) = &core.early {
++                core.wait_idle();
++                early.release();
++            }
+             let claims: Vec<Weak<Claim>> = lock(&core.claims).drain().map(|(_, c)| c).collect();
+             let blocks: Vec<Arc<memory::Block>> = (claims.iter())
+                 .filter_map(Weak::upgrade)
+@@ -2942,6 +2985,10 @@
+         self.imports.destroy(&self.device);
+         self.settle.destroy(&self.device);
+         self.turns.destroy(&self.device);
++        if let Some(early) = &self.early {
++            early.release();
++            early.destroy(&self.device);
++        }
+         self.stamps.destroy(&self.device, &self.counters);
+         self.occlusion.destroy(&self.device, &self.counters);
+         self.buffer_sets.destroy(&self.device, &self.counters);
+@@ -2949,7 +2996,7 @@
+         // SAFETY: the device is idle, and nothing records any more.
+         unsafe { self.own.destroy(self) };
+         // SAFETY: the device is idle; nothing reads the ring.
+-        let ring_blocks = unsafe { self.ring.destroy(&self.device) };
++        let (ring_blocks, ring_allocations) = unsafe { self.ring.destroy(&self.device) };
+         let mut owned: Vec<_> = self.arrays.tables.take().collect();
+         owned.extend(self.zero_source.take());
+         // SAFETY: the device is idle, and nothing made from it is left but these objects.
+@@ -2967,7 +3014,7 @@
+             self.done.destroy(&self.device);
+             let owned = (owned.into_iter())
+                 .map(|own| own.destroy(&self.device))
+-                .count();
++                .sum::<usize>();
+             self.device.destroy_device(None);
+             owned
+         };
+@@ -2975,7 +3022,7 @@
+         // where the block-maker thread made them, every gauge reads zero only when the teardown
+         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
+         // wait for that before it exits.
+-        for _ in 0..ring_blocks + owned {
++        for _ in 0..ring_allocations + owned {
+             self.counters.fall(Gauge::Blocks);
+         }
+         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
+diff -ruN a/crates/metal2vulkan-runtime/src/early.rs b/crates/metal2vulkan-runtime/src/early.rs
+--- a/crates/metal2vulkan-runtime/src/early.rs	1970-01-01 01:00:00
++++ b/crates/metal2vulkan-runtime/src/early.rs	2026-12-30 05:48:07
+@@ -0,0 +1,1049 @@
++//! Early copies: what a shader reads per draw or dispatch does not stay in host memory.
++//!
++//! A card with memory of its own and no memory type that is device-local, host-visible and
++//! coherent keeps the ring in host memory, so every parameter a shader reads crosses the host's
++//! link. With this lane each ring block and index table is a pair: a host block the host writes,
++//! and a device-local buffer every command names. What the host wrote is *announced* and copied
++//! by the GPU ahead of the work that reads it, on a second queue where the device has a family
++//! for one, else in a submit info of its own at the head of the submission. Copies for the
++//! consumer go the same way ([`Device::copy_early`]).
++//!
++//! Who announces (all host writes into ring memory, and nothing else writes it):
++//! - a command buffer's parameter blocks, `set_bytes` data, reserved blocks and long writes, and
++//!   those it shares with another (`ring::Writes::seal`), at its commit and at the end of one of
++//!   the runtime's own that records behind it (`CommandBuffer::finish_aside`);
++//! - the two commands of a call with two pipelines, rewritten on the submit thread
++//!   (`either::settle`);
++//! - constant data of pipelines (`constants::Constants::hold`), the nil, zero and whole ranges
++//!   (`ring::Ring::kept`), and the index tables, at their making and at each entry.
++//!
++//! Under [`DeviceOptions::early_check`](crate::DeviceOptions::early_check) each submission
++//! compares the two sides' bytes, a command buffer's from the submission of its first segment.
++//!
++//! Each byte of a command buffer's ring is announced once: a second copy could run over what
++//! the GPU wrote there since (occlusion counts).
++//!
++//! Public surface:
++//! ```ignore
++//! pub enum Early { Auto, Off, Main, Force, ForceBeside }      // DeviceOptions::early
++//! DeviceOptions::early_check: bool                            // tests: the shadow comparison
++//! pub enum EarlyLane { Off, Main, Beside }
++//! pub struct EarlyCopy<'a> { pub source: &'a Buffer, pub source_offset: u64,
++//!     pub destination: &'a Buffer, pub destination_offset: u64, pub length: u64 }
++//! pub fn Device::early_lane(&self) -> EarlyLane
++//! pub fn Device::copy_early(&self, copies: &[EarlyCopy<'_>]) -> Result<bool, Error>
++//! Metrics::{early_ranges, early_bytes, early_batches, early_batches_running, early_unannounced}
++//! ```
++
++use std::collections::{BTreeMap, HashMap};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
++
++use ash::vk;
++use ash::vk::Handle;
++
++use crate::buffer::{Buffer, BufferInner, BufferObject};
++use crate::complete::timeline;
++use crate::counters::Metric;
++use crate::device::{lock, Core, Device};
++use crate::error::{Error, Refusal};
++use crate::memory::Mapping;
++use crate::submit::{at_all, vk_submit, Info};
++
++/// Whether a device takes the lane ([`DeviceOptions::early`](crate::DeviceOptions::early)).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Early {
++    /// Where the device has memory of its own and none of it is mapped coherent: a second queue
++    /// where a family offers one, else the main queue.
++    #[default]
++    Auto,
++    /// Never: the ring stays where it is, and [`Device::copy_early`] answers `false`.
++    Off,
++    /// As `Auto`, always on the main queue.
++    Main,
++    /// As `Auto`, on any device (tests).
++    Force,
++    /// As `Force`, and always apart from the main submission: on a second family's queue, else a
++    /// second queue of the main family, else the main queue itself (tests).
++    ForceBeside,
++}
++
++/// Which lane a device took ([`Device::early_lane`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum EarlyLane {
++    /// None: the ring stays where it is.
++    Off,
++    /// A submit info of its own at the head of each submission that has copies.
++    Main,
++    /// A submission of its own, which the main one waits for on the GPU.
++    Beside,
++}
++
++/// One copy for [`Device::copy_early`]: `length` bytes.
++#[derive(Clone, Copy)]
++pub struct EarlyCopy<'a> {
++    /// The buffer read.
++    pub source: &'a Buffer,
++    /// Where in it the copy starts.
++    pub source_offset: u64,
++    /// The buffer written.
++    pub destination: &'a Buffer,
++    /// Where in it the copy starts.
++    pub destination_offset: u64,
++    /// The bytes copied.
++    pub length: u64,
++}
++
++/// What device creation is to make for the lane.
++#[derive(Clone, Copy)]
++pub(crate) struct Plan {
++    /// The family and index of the queue beside the main one; index 0 of the main family is the
++    /// main queue itself. `None` puts the copies in the main submission.
++    pub(crate) beside: Option<(u32, u32)>,
++}
++
++impl Plan {
++    /// The lane of a device with memory types `memory` and queue `families`, whose main queue is
++    /// of family `main`; `None` for no lane. `apart` is false where no work may run beside other
++    /// work.
++    pub(crate) fn of(
++        early: Early,
++        unified: bool,
++        memory: &vk::PhysicalDeviceMemoryProperties,
++        families: &[vk::QueueFamilyProperties],
++        main: u32,
++        apart: bool,
++    ) -> Option<Plan> {
++        use vk::MemoryPropertyFlags as P;
++        let types = &memory.memory_types[..memory.memory_type_count as usize];
++        let has = |flags: P| types.iter().any(|t| t.property_flags.contains(flags));
++        // The host's writes are never flushed: the Shared type has to be coherent.
++        if !has(P::HOST_VISIBLE | P::HOST_CACHED | P::HOST_COHERENT) {
++            return None;
++        }
++        let forced = matches!(early, Early::Force | Early::ForceBeside);
++        let mapped = has(P::DEVICE_LOCAL | P::HOST_VISIBLE | P::HOST_COHERENT);
++        if early == Early::Off || (!forced && (unified || mapped)) {
++            return None;
++        }
++        let second = |wanted: vk::QueueFlags, unwanted: vk::QueueFlags| {
++            families.iter().enumerate().position(|(index, family)| {
++                index as u32 != main
++                    && family.queue_count > 0
++                    && family.queue_flags.intersects(wanted)
++                    && !family.queue_flags.intersects(unwanted)
++            })
++        };
++        use vk::QueueFlags as Q;
++        let family = second(Q::TRANSFER, Q::GRAPHICS | Q::COMPUTE)
++            .or_else(|| second(Q::COMPUTE, Q::GRAPHICS));
++        let beside = match family {
++            _ if early == Early::Main || !apart => None,
++            Some(family) => Some((family as u32, 0)),
++            None if early == Early::ForceBeside => {
++                Some((main, u32::from(families[main as usize].queue_count > 1)))
++            }
++            None => None,
++        };
++        Some(Plan { beside })
++    }
++}
++
++/// How every buffer of the device is shared between queue families: with a second family, both.
++#[derive(Clone, Copy, Default)]
++pub(crate) struct Sharing(Option<[u32; 2]>);
++
++impl Sharing {
++    pub(crate) fn new(main: u32, plan: Option<Plan>) -> Sharing {
++        let second = plan.and_then(|plan| plan.beside).map(|(family, _)| family);
++        Sharing(second.filter(|&family| family != main).map(|f| [main, f]))
++    }
++
++    /// `info` with the sharing mode every buffer of the runtime's is made and asked about with.
++    pub(crate) fn of<'a>(&'a self, info: vk::BufferCreateInfo<'a>) -> vk::BufferCreateInfo<'a> {
++        match &self.0 {
++            Some(families) => info
++                .sharing_mode(vk::SharingMode::CONCURRENT)
++                .queue_family_indices(families),
++            None => info.sharing_mode(vk::SharingMode::EXCLUSIVE),
++        }
++    }
++
++    /// The runtime's side of a buffer's hand-over with another API: a concurrent buffer names no
++    /// family of the device's.
++    pub(crate) fn owner(&self, family: u32) -> u32 {
++        match self.0 {
++            Some(_) => vk::QUEUE_FAMILY_IGNORED,
++            None => family,
++        }
++    }
++}
++
++/// One copy still to run.
++#[derive(Clone, Copy)]
++struct Copy {
++    source: vk::Buffer,
++    destination: vk::Buffer,
++    from: u64,
++    to: u64,
++    len: u64,
++    /// A mirrored block's: `from` is `to`, so any two of them are one where they meet.
++    mirror: bool,
++}
++
++/// What recording threads touch: held briefly, never across a driver call.
++#[derive(Default)]
++struct Pending {
++    copies: Vec<Copy>,
++    /// The consumer's buffers of `copies`.
++    keeps: Vec<Arc<BufferInner>>,
++    /// Those of copies that ran, for a caller's thread to drop.
++    released: Vec<Arc<BufferInner>>,
++    /// The mirrored destinations of the batches not seen complete, with their values: a block is
++    /// not freed under its copy.
++    flying: Vec<(u64, vk::Buffer)>,
++}
++
++/// What the submitting thread alone touches, with the main queue held.
++#[derive(Default)]
++struct Flight {
++    pool: vk::CommandPool,
++    free: Vec<vk::CommandBuffer>,
++    batches: Vec<(u64, vk::CommandBuffer, Vec<Arc<BufferInner>>)>,
++    /// The value of the last batch submitted, and of the last a main submission waited for.
++    last: u64,
++    waited: u64,
++    // Kept between submissions, so that a steady one allocates nothing here.
++    taken: Vec<Copy>,
++    keeps: Vec<Vec<Arc<BufferInner>>>,
++    mirrored: Vec<Copy>,
++    epoch: Vec<Copy>,
++    written: Ranges,
++    read: Ranges,
++    regions: Vec<vk::BufferCopy>,
++}
++
++pub(crate) struct Lane {
++    /// The queue beside the main one; `None` for the main lane.
++    beside: Option<vk::Queue>,
++    /// The family its command buffers are recorded for.
++    family: u32,
++    /// There is something for the next submission to take or wait for.
++    ready: AtomicBool,
++    /// Buffers of the consumer's may still be kept here.
++    held: AtomicBool,
++    semaphore: OnceLock<vk::Semaphore>,
++    pending: Mutex<Pending>,
++    flight: Mutex<Flight>,
++    shadow: Option<Mutex<Shadow>>,
++}
++
++impl Lane {
++    pub(crate) fn new(beside: Option<vk::Queue>, family: u32, check: bool) -> Lane {
++        Lane {
++            beside,
++            family,
++            ready: AtomicBool::new(false),
++            held: AtomicBool::new(false),
++            semaphore: OnceLock::new(),
++            pending: Mutex::default(),
++            flight: Mutex::default(),
++            shadow: check.then(Mutex::default),
++        }
++    }
++
++    pub(crate) fn kind(&self) -> EarlyLane {
++        match self.beside {
++            Some(_) => EarlyLane::Beside,
++            None => EarlyLane::Main,
++        }
++    }
++
++    /// Announces mirrored ranges: `say` calls its argument with each `(host buffer, device
++    /// buffer, offset, length, host mapping of the buffer)` written.
++    pub(crate) fn announce(&self, say: impl FnOnce(&mut dyn FnMut(Written))) {
++        let mut shadow = self.shadow.as_ref().map(lock);
++        let mut pending = lock(&self.pending);
++        let mut any = false;
++        say(&mut |written| {
++            // Neighbouring bytes of the same block go along: a transfer queue copies words.
++            let from = written.offset & !3;
++            let end = (written.offset + written.len).next_multiple_of(4);
++            let end = end.min(written.block_len);
++            if end <= from {
++                return;
++            }
++            if let Some(shadow) = &mut shadow {
++                shadow.announced(written.device, from, end - from);
++            }
++            any = true;
++            pending.copies.push(Copy {
++                source: written.host,
++                destination: written.device,
++                from,
++                to: from,
++                len: end - from,
++                mirror: true,
++            });
++        });
++        if any {
++            self.ready.store(true, Ordering::Relaxed);
++        }
++    }
++
++    /// Before the mirrored buffer `device` is destroyed: drops what was still to be copied into
++    /// it, and waits out a copy that is running, which only a command buffer that ended without
++    /// being submitted leaves behind.
++    pub(crate) fn forget(&self, core: &Core, device: vk::Buffer) {
++        if let Some(shadow) = &self.shadow {
++            lock(shadow).blocks.remove(&device.as_raw());
++        }
++        let last = {
++            // A submission under way has taken its copies from `pending`: it ends first.
++            let _flight = lock(&self.flight);
++            let mut pending = lock(&self.pending);
++            pending.copies.retain(|copy| copy.destination != device);
++            (pending.flying.iter())
++                .filter_map(|&(value, buffer)| (buffer == device).then_some(value))
++                .max()
++        };
++        let (Some(value), Some(&semaphore)) = (last, self.semaphore.get()) else {
++            return;
++        };
++        let semaphores = [semaphore];
++        let values = [value];
++        let info = vk::SemaphoreWaitInfo::default()
++            .semaphores(&semaphores)
++            .values(&values);
++        // SAFETY: the semaphore is the device's timeline one. A lost device ends the wait.
++        let _ = unsafe { core.device.wait_semaphores(&info, u64::MAX) };
++    }
++
++    /// Submits `infos` to the main queue, by `go`, behind what was announced and copied early.
++    ///
++    /// # Safety
++    ///
++    /// As `vkQueueSubmit2`'s; the main queue is held, and `go` submits to it.
++    pub(crate) unsafe fn submit(
++        &self,
++        core: &Core,
++        infos: &[Info<'_>],
++        go: impl FnOnce(&[Info<'_>]) -> Result<(), vk::Result>,
++    ) -> Result<(), vk::Result> {
++        self.verify(core);
++        if !self.ready.load(Ordering::Relaxed) {
++            return go(infos);
++        }
++        let mut flight = lock(&self.flight);
++        let flight = &mut *flight;
++        let mut keeps = flight.keeps.pop().unwrap_or_default();
++        {
++            let mut pending = lock(&self.pending);
++            std::mem::swap(&mut pending.copies, &mut flight.taken);
++            std::mem::swap(&mut pending.keeps, &mut keeps);
++            self.ready.store(false, Ordering::Relaxed);
++        }
++        let value = flight.last + 1;
++        let command = match flight.taken.is_empty() {
++            true => None,
++            // SAFETY: the caller's; the flight's lock is held.
++            false => match unsafe { self.record(core, flight) } {
++                Ok(command) => Some(command),
++                Err(error) => {
++                    self.restore(flight, keeps);
++                    return Err(error);
++                }
++            },
++        };
++        let mut lead = None;
++        let (signal, wait);
++        if let (Some(command), Some(queue)) = (command, self.beside) {
++            let semaphore = self.semaphore(core)?;
++            let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
++            let signals = [at_all(semaphore, value)];
++            let submit = [vk::SubmitInfo2::default()
++                .command_buffer_infos(&commands)
++                .signal_semaphore_infos(&signals)];
++            // SAFETY: the command buffer is executable and pending nowhere; the queue is used
++            // under the main queue's lock alone.
++            if let Err(error) = unsafe { vk_submit(&core.device, queue, &submit) } {
++                flight.free.push(command);
++                self.restore(flight, keeps);
++                return Err(error);
++            }
++            flight.last = value;
++        }
++        if self.beside.is_some() {
++            // What a failed submission did not wait for, the next one does.
++            if flight.last > flight.waited {
++                wait = [at_all(self.semaphore(core)?, flight.last)];
++                lead = Some(Info {
++                    waits: &wait,
++                    commands: Vec::new(),
++                    signals: &[],
++                });
++            }
++        } else if let Some(command) = command {
++            signal = [at_all(self.semaphore(core)?, value)];
++            lead = Some(Info {
++                waits: &[],
++                commands: vec![vk::CommandBufferSubmitInfo::default().command_buffer(command)],
++                signals: &signal,
++            });
++        }
++        if let (Some(_), Some(command)) = (self.beside, command) {
++            self.flew(
++                core,
++                flight,
++                value,
++                command,
++                std::mem::take(&mut keeps),
++                true,
++            );
++        }
++        let result = match lead {
++            Some(lead) => {
++                let mut all = Vec::with_capacity(infos.len() + 1);
++                all.push(lead);
++                // Each borrows for no longer than the lead.
++                all.extend(infos.iter().map(again));
++                go(&all)
++            }
++            None => go(infos),
++        };
++        match (result, self.beside, command) {
++            (Ok(()), Some(_), _) => flight.waited = flight.last,
++            (Ok(()), None, Some(command)) => {
++                flight.last = value;
++                self.flew(
++                    core,
++                    flight,
++                    value,
++                    command,
++                    std::mem::take(&mut keeps),
++                    false,
++                );
++            }
++            (Err(_), Some(_), _) => self.ready.store(true, Ordering::Relaxed),
++            (Err(_), None, Some(command)) => {
++                flight.free.push(command);
++                self.restore(flight, std::mem::take(&mut keeps));
++            }
++            _ => {}
++        }
++        flight.taken.clear();
++        if keeps.capacity() > 0 {
++            flight.keeps.push(keeps);
++        }
++        result
++    }
++
++    /// Puts back what a submission that failed had taken, ahead of what came since.
++    fn restore(&self, flight: &mut Flight, mut keeps: Vec<Arc<BufferInner>>) {
++        let mut pending = lock(&self.pending);
++        flight.taken.append(&mut pending.copies);
++        std::mem::swap(&mut pending.copies, &mut flight.taken);
++        pending.keeps.append(&mut keeps);
++        self.ready.store(true, Ordering::Relaxed);
++    }
++
++    /// Keeps the batch `value` until it is seen complete, and recycles those that are. The one
++    /// read of the semaphore also says whether a submission is about to wait for a running copy.
++    fn flew(
++        &self,
++        core: &Core,
++        flight: &mut Flight,
++        value: u64,
++        command: vk::CommandBuffer,
++        keeps: Vec<Arc<BufferInner>>,
++        waited: bool,
++    ) {
++        flight.batches.push((value, command, keeps));
++        let Some(done) = self.completed(core) else {
++            return;
++        };
++        if waited && done < value {
++            core.counters.count(Metric::EarlyBatchesRunning);
++        }
++        let mut pending = lock(&self.pending);
++        for &copy in flight.taken.iter().filter(|copy| copy.mirror) {
++            if pending.flying.last() != Some(&(value, copy.destination)) {
++                pending.flying.push((value, copy.destination));
++            }
++        }
++        Lane::recycle(flight, &mut pending, done);
++    }
++
++    /// The value of the last batch that has run.
++    fn completed(&self, core: &Core) -> Option<u64> {
++        let &semaphore = self.semaphore.get()?;
++        // SAFETY: the semaphore is the device's timeline one.
++        Some(unsafe { core.device.get_semaphore_counter_value(semaphore) }.unwrap_or(0))
++    }
++
++    /// Takes back the batches up to `done`.
++    fn recycle(flight: &mut Flight, pending: &mut Pending, done: u64) {
++        pending.flying.retain(|&(value, _)| value > done);
++        let mut at = 0;
++        while at < flight.batches.len() {
++            if flight.batches[at].0 > done {
++                at += 1;
++                continue;
++            }
++            let (_, command, mut keeps) = flight.batches.remove(at);
++            flight.free.push(command);
++            pending.released.append(&mut keeps);
++            if keeps.capacity() > 0 {
++                flight.keeps.push(keeps);
++            }
++        }
++    }
++
++    /// Drops the consumer's buffers of the copies that have run, on a caller's thread that holds
++    /// no lock: else they stayed until the next early copy, which may never come.
++    pub(crate) fn collect(&self, core: &Core) {
++        if !self.held.load(Ordering::Relaxed) {
++            return;
++        }
++        let released = {
++            // A submission under way recycles by itself: a recording thread does not wait for it.
++            let Ok(mut flight) = self.flight.try_lock() else {
++                return;
++            };
++            let done = self.completed(core);
++            let mut pending = lock(&self.pending);
++            if let Some(done) = done {
++                Lane::recycle(&mut flight, &mut pending, done);
++            }
++            let held =
++                !pending.keeps.is_empty() || flight.batches.iter().any(|batch| !batch.2.is_empty());
++            self.held.store(held, Ordering::Relaxed);
++            std::mem::take(&mut pending.released)
++        };
++        drop(released);
++    }
++
++    fn semaphore(&self, core: &Core) -> Result<vk::Semaphore, vk::Result> {
++        if let Some(&semaphore) = self.semaphore.get() {
++            return Ok(semaphore);
++        }
++        let made = timeline(&core.device).map_err(result_of)?;
++        Ok(*self.semaphore.get_or_init(|| made))
++    }
++
++    /// Records `flight.taken` into a command buffer.
++    ///
++    /// # Safety
++    ///
++    /// The flight's lock is held, and every buffer of the copies is alive.
++    unsafe fn record(
++        &self,
++        core: &Core,
++        flight: &mut Flight,
++    ) -> Result<vk::CommandBuffer, vk::Result> {
++        let device = &core.device;
++        self.semaphore(core)?;
++        if flight.pool == vk::CommandPool::null() {
++            let info = vk::CommandPoolCreateInfo::default()
++                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
++                .queue_family_index(self.family);
++            // SAFETY: the family is one the device was made with.
++            flight.pool = unsafe { device.create_command_pool(&info, None) }?;
++        }
++        let command = match flight.free.pop() {
++            Some(command) => command,
++            None => {
++                let info = vk::CommandBufferAllocateInfo::default()
++                    .command_pool(flight.pool)
++                    .command_buffer_count(1);
++                // SAFETY: the pool is used under the flight's lock alone.
++                unsafe { device.allocate_command_buffers(&info) }?[0]
++            }
++        };
++        let begin = vk::CommandBufferBeginInfo::default()
++            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
++        // SAFETY: the command buffer is not pending: new, or of a batch seen complete or never
++        // submitted.
++        unsafe { device.begin_command_buffer(command, &begin) }?;
++        let transfer = vk::PipelineStageFlags2::ALL_TRANSFER;
++        let barrier = |to, access| {
++            let barriers = [vk::MemoryBarrier2::default()
++                .src_stage_mask(transfer)
++                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
++                .dst_stage_mask(to)
++                .dst_access_mask(access)];
++            let info = vk::DependencyInfo::default().memory_barriers(&barriers);
++            // SAFETY: the command buffer records.
++            unsafe { device.cmd_pipeline_barrier2(command, &info) };
++        };
++        let both = vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE;
++        // Behind the batches before it.
++        barrier(transfer, both);
++        let mut copied = (0u64, 0u64);
++        let Flight {
++            taken,
++            mirrored,
++            epoch,
++            written,
++            read,
++            regions,
++            ..
++        } = flight;
++        // Mirrored ranges copy a byte to its own place: in any order, merged where they meet.
++        mirrored.clear();
++        mirrored.extend(taken.iter().filter(|copy| copy.mirror));
++        mirrored.sort_unstable_by_key(|copy| (copy.destination.as_raw(), copy.from));
++        mirrored.dedup_by(|next, kept| {
++            let one = next.destination == kept.destination && next.from <= kept.from + kept.len;
++            if one {
++                kept.len = kept.len.max(next.from + next.len - kept.from);
++            }
++            one
++        });
++        // SAFETY: the caller's.
++        unsafe { emit(device, command, mirrored, regions, &mut copied) };
++        // The consumer's keep their order where one meets another: a barrier between.
++        epoch.clear();
++        written.clear();
++        read.clear();
++        for &copy in taken.iter().filter(|copy| !copy.mirror) {
++            let to = (copy.destination.as_raw(), copy.to, copy.to + copy.len);
++            let from = (copy.source.as_raw(), copy.from, copy.from + copy.len);
++            if meets(written, to) || meets(written, from) || meets(read, to) {
++                // SAFETY: the caller's.
++                unsafe { emit(device, command, epoch, regions, &mut copied) };
++                barrier(transfer, both);
++                epoch.clear();
++                written.clear();
++                read.clear();
++            }
++            add(written, to);
++            add(read, from);
++            epoch.push(copy);
++        }
++        epoch.sort_unstable_by_key(|c| (c.source.as_raw(), c.destination.as_raw(), c.to));
++        epoch.dedup_by(|next, kept| {
++            let one = next.source == kept.source
++                && next.destination == kept.destination
++                && next.to == kept.to + kept.len
++                && next.from == kept.from + kept.len;
++            if one {
++                kept.len += next.len;
++            }
++            one
++        });
++        // SAFETY: the caller's.
++        unsafe { emit(device, command, epoch, regions, &mut copied) };
++        if self.beside.is_none() {
++            // The semaphore's wait does this for the lane beside.
++            barrier(
++                vk::PipelineStageFlags2::ALL_COMMANDS,
++                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
++            );
++        }
++        // SAFETY: the command buffer records.
++        unsafe { device.end_command_buffer(command) }?;
++        core.counters.count_by(Metric::EarlyRanges, copied.0);
++        core.counters.count_by(Metric::EarlyBytes, copied.1);
++        core.counters.count(Metric::EarlyBatches);
++        Ok(command)
++    }
++
++    /// Drops what it keeps of the consumer's, at the device's teardown, the device idle.
++    pub(crate) fn release(&self) {
++        let (released, keeps) = {
++            let mut pending = lock(&self.pending);
++            pending.copies.clear();
++            pending.flying.clear();
++            (
++                std::mem::take(&mut pending.released),
++                std::mem::take(&mut pending.keeps),
++            )
++        };
++        let batches = std::mem::take(&mut lock(&self.flight).batches);
++        drop((released, keeps, batches));
++    }
++
++    /// Destroys its pool and semaphore, the device idle.
++    pub(crate) fn destroy(&self, device: &ash::Device) {
++        let flight = lock(&self.flight);
++        // SAFETY: the device is idle, and nothing submits any more.
++        unsafe {
++            if flight.pool != vk::CommandPool::null() {
++                device.destroy_command_pool(flight.pool, None);
++            }
++            if let Some(&semaphore) = self.semaphore.get() {
++                device.destroy_semaphore(semaphore, None);
++            }
++        }
++    }
++}
++
++fn result_of(error: Error) -> vk::Result {
++    match error {
++        Error::Vulkan { result, .. } => result,
++        _ => vk::Result::ERROR_UNKNOWN,
++    }
++}
++
++fn again<'a>(info: &'a Info<'_>) -> Info<'a> {
++    Info {
++        waits: info.waits,
++        commands: info.commands.clone(),
++        signals: info.signals,
++    }
++}
++
++/// One `vkCmdCopyBuffer` for each pair of buffers of `copies`, which lie together there.
++///
++/// # Safety
++///
++/// `command` records, every range lies in its buffer, and no two of a call overlap.
++unsafe fn emit(
++    device: &ash::Device,
++    command: vk::CommandBuffer,
++    copies: &[Copy],
++    regions: &mut Vec<vk::BufferCopy>,
++    copied: &mut (u64, u64),
++) {
++    for run in copies.chunk_by(|a, b| a.source == b.source && a.destination == b.destination) {
++        regions.clear();
++        regions.extend(run.iter().map(|copy| vk::BufferCopy {
++            src_offset: copy.from,
++            dst_offset: copy.to,
++            size: copy.len,
++        }));
++        copied.0 += regions.len() as u64;
++        copied.1 += run.iter().map(|copy| copy.len).sum::<u64>();
++        // SAFETY: the caller's.
++        unsafe { device.cmd_copy_buffer(command, run[0].source, run[0].destination, regions) };
++    }
++}
++
++/// Ranges apart, `(buffer, start)` to end. A tree: arena pieces arrive in any order, and a
++/// sorted vector would move its tail for each of them.
++type Ranges = BTreeMap<(u64, u64), u64>;
++
++/// Whether `(buffer, start, end)` meets a range of `set`.
++fn meets(set: &Ranges, (buffer, start, end): (u64, u64, u64)) -> bool {
++    // Apart, so the last that starts before `end` reaches furthest.
++    (set.range(..(buffer, end)).next_back()).is_some_and(|(&(b, _), &e)| b == buffer && e > start)
++}
++
++/// Adds a range to `set`, made one with those it meets or touches.
++fn add(set: &mut Ranges, (buffer, mut start, mut end): (u64, u64, u64)) {
++    if let Some((&(b, s), &e)) = set.range(..(buffer, start)).next_back() {
++        if b == buffer && e >= start {
++            start = s;
++            end = end.max(e);
++        }
++    }
++    while let Some((&key, &e)) = set.range((buffer, start)..=(buffer, end)).next() {
++        set.remove(&key);
++        end = end.max(e);
++    }
++    set.insert((buffer, start), end);
++}
++
++/// A written range of a mirrored block.
++#[derive(Clone, Copy)]
++pub(crate) struct Written {
++    pub(crate) host: vk::Buffer,
++    pub(crate) device: vk::Buffer,
++    pub(crate) offset: u64,
++    pub(crate) len: u64,
++    pub(crate) block_len: u64,
++}
++
++/// The test option's copy of what each mirrored block's device side will hold, against which each
++/// submission compares the host side.
++#[derive(Default)]
++struct Shadow {
++    blocks: HashMap<u64, Checked>,
++}
++
++struct Checked {
++    host: Mapping,
++    bytes: Vec<u8>,
++    /// Ranges a command buffer still writes: not announced yet, and not compared.
++    open: Vec<(u64, u64)>,
++}
++
++impl Shadow {
++    fn announced(&mut self, device: vk::Buffer, offset: u64, len: u64) {
++        if let Some(block) = self.blocks.get_mut(&device.as_raw()) {
++            // SAFETY: the range lies in the block, mapped, and its writer is the caller.
++            let host =
++                unsafe { std::slice::from_raw_parts(block.host.at(offset).as_ptr(), len as usize) };
++            block.bytes[offset as usize..][..len as usize].copy_from_slice(host);
++        }
++    }
++}
++
++/// The ring's hooks into the comparison: nothing without the test option.
++impl Lane {
++    fn checked(&self) -> Option<MutexGuard<'_, Shadow>> {
++        self.shadow.as_ref().map(lock)
++    }
++
++    /// A mirrored block was made.
++    pub(crate) fn made(&self, device: vk::Buffer, host: Mapping, len: u64) {
++        if let Some(mut shadow) = self.checked() {
++            // SAFETY: the block is new and mapped whole.
++            let bytes = unsafe { std::slice::from_raw_parts(host.at(0).as_ptr(), len as usize) };
++            let checked = Checked {
++                host,
++                bytes: bytes.to_vec(),
++                open: Vec::new(),
++            };
++            shadow.blocks.insert(device.as_raw(), checked);
++        }
++    }
++
++    /// `len` bytes at `offset` of `device` are being written.
++    pub(crate) fn open(&self, device: vk::Buffer, offset: u64, len: u64) {
++        if let Some(mut shadow) = self.checked() {
++            if let Some(block) = shadow.blocks.get_mut(&device.as_raw()) {
++                close(&mut block.open, offset, offset + len);
++                block.open.push((offset, offset + len));
++            }
++        }
++    }
++
++    /// Their writer is done with them: from here the two sides have to agree.
++    pub(crate) fn close(&self, device: vk::Buffer, offset: u64, len: u64) {
++        if let Some(mut shadow) = self.checked() {
++            if let Some(block) = shadow.blocks.get_mut(&device.as_raw()) {
++                close(&mut block.open, offset, offset + len);
++            }
++        }
++    }
++
++    fn verify(&self, core: &Core) {
++        let Some(mut shadow) = self.checked() else {
++            return;
++        };
++        for (buffer, block) in &mut shadow.blocks {
++            block.open.sort_unstable();
++            let ends = (block.bytes.len() as u64, block.bytes.len() as u64);
++            let mut at = 0;
++            for &(start, end) in block.open.iter().chain([&ends]) {
++                if start > at {
++                    let (at, len) = (at as usize, (start - at) as usize);
++                    // SAFETY: the range lies in the block, mapped, and no thread writes it.
++                    let host = unsafe {
++                        std::slice::from_raw_parts(block.host.at(at as u64).as_ptr(), len)
++                    };
++                    let shadow = &mut block.bytes[at..][..len];
++                    if host != shadow {
++                        let first = host.iter().zip(shadow.iter()).position(|(a, b)| a != b);
++                        eprintln!(
++                            "M2V-EARLY unannounced write: block {buffer:#x} from byte {}",
++                            at + first.unwrap_or(0)
++                        );
++                        core.counters.count(Metric::EarlyUnannounced);
++                        shadow.copy_from_slice(host);
++                    }
++                }
++                at = at.max(end);
++            }
++        }
++    }
++}
++
++/// Takes `start..end` out of `open`.
++fn close(open: &mut Vec<(u64, u64)>, start: u64, end: u64) {
++    let mut kept = Vec::new();
++    open.retain(|&(s, e)| {
++        let met = s < end && start < e;
++        if met && s < start {
++            kept.push((s, start));
++        }
++        if met && e > end {
++            kept.push((end, e));
++        }
++        !met
++    });
++    open.append(&mut kept);
++}
++
++impl Device {
++    /// No Metal counterpart: the lane the device took ([`Early`]).
++    pub fn early_lane(&self) -> EarlyLane {
++        (self.core().early.as_ref()).map_or(EarlyLane::Off, |early| early.kind())
++    }
++
++    /// No Metal counterpart: copies that run ahead of every command buffer committed after this
++    /// call, and possibly **while command buffers committed before it still run**. The caller
++    /// guarantees that no uncompleted earlier work writes either range, or reads destination
++    /// bytes whose value changes, and that no texture lies over a destination. Calls are ordered
++    /// among themselves, and so are the copies of one call. Both buffers are kept alive until the
++    /// copy has run. The copies go with the next submission; nothing waits on the host.
++    ///
++    /// `Ok(false)`, and nothing is copied, where the device took no lane, or a buffer is Managed
++    /// or lies in memory another API shares.
++    ///
++    /// Err: [`Error::Quiesced`]; [`Refusal::OtherDevice`]; [`Refusal::BufferCopyRange`];
++    /// [`Refusal::BufferCopyOverlap`] for two ranges of one buffer that share bytes.
++    pub fn copy_early(&self, copies: &[EarlyCopy<'_>]) -> Result<bool, Error> {
++        let core = self.core();
++        let Some(lane) = &core.early else {
++            return Ok(false);
++        };
++        if core.closed() {
++            return Err(Error::Quiesced);
++        }
++        for copy in copies {
++            for (buffer, offset) in [
++                (copy.source, copy.source_offset),
++                (copy.destination, copy.destination_offset),
++            ] {
++                if !buffer.object().belongs_to(core) {
++                    return Err(Error::Refused(Refusal::OtherDevice));
++                }
++                let len = buffer.length();
++                if offset.checked_add(copy.length).is_none_or(|end| end > len) {
++                    return Err(Error::Refused(Refusal::BufferCopyRange {
++                        offset,
++                        size: copy.length,
++                        len,
++                    }));
++                }
++                if buffer.managed() || buffer.held().0.memory.handed_family().is_some() {
++                    return Ok(false);
++                }
++            }
++        }
++        let released = {
++            let mut pending = lock(&lane.pending);
++            let pending = &mut *pending;
++            let first = pending.copies.len();
++            for copy in copies.iter().filter(|copy| copy.length > 0) {
++                let (source, from) = copy.source.device_range();
++                let (destination, to) = copy.destination.device_range();
++                let (from, to) = (from + copy.source_offset, to + copy.destination_offset);
++                if source == destination && from < to + copy.length && to < from + copy.length {
++                    pending.copies.truncate(first);
++                    return Err(Error::Refused(Refusal::BufferCopyOverlap {
++                        source_offset: copy.source_offset,
++                        destination_offset: copy.destination_offset,
++                        size: copy.length,
++                    }));
++                }
++                pending.copies.push(Copy {
++                    source,
++                    destination,
++                    from,
++                    to,
++                    len: copy.length,
++                    mirror: false,
++                });
++            }
++            if pending.copies.len() > first {
++                for copy in copies.iter().filter(|copy| copy.length > 0) {
++                    for buffer in [copy.source, copy.destination] {
++                        let buffer = buffer.object();
++                        // Neighbouring copies name the same buffers: each is kept once a run.
++                        let kept = pending.keeps.iter().rev().take(4);
++                        if !kept.into_iter().any(|k| Arc::ptr_eq(k, buffer)) {
++                            pending.keeps.push(Arc::clone(buffer));
++                        }
++                    }
++                }
++                lane.ready.store(true, Ordering::Relaxed);
++                lane.held.store(true, Ordering::Relaxed);
++            }
++            std::mem::take(&mut pending.released)
++        };
++        drop(released);
++        Ok(true)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use ash::vk;
++
++    use super::{add, close, meets, Early, Plan, Sharing};
++
++    #[test]
++    fn the_lane_follows_the_memory_types_and_the_queue_families() {
++        use vk::MemoryPropertyFlags as P;
++        use vk::QueueFlags as Q;
++        let memory = |types: &[P]| {
++            let mut memory = vk::PhysicalDeviceMemoryProperties {
++                memory_type_count: types.len() as u32,
++                ..Default::default()
++            };
++            for (at, &flags) in types.iter().enumerate() {
++                memory.memory_types[at].property_flags = flags;
++            }
++            memory
++        };
++        let host = P::HOST_VISIBLE | P::HOST_COHERENT;
++        let apart = memory(&[P::DEVICE_LOCAL, host, host | P::HOST_CACHED]);
++        let mapped = memory(&[P::DEVICE_LOCAL | host, host | P::HOST_CACHED]);
++        let family = |flags, count| vk::QueueFamilyProperties {
++            queue_flags: flags,
++            queue_count: count,
++            ..Default::default()
++        };
++        let all = family(Q::GRAPHICS | Q::COMPUTE | Q::TRANSFER, 2);
++        let compute = family(Q::COMPUTE | Q::TRANSFER, 1);
++        let transfer = family(Q::TRANSFER, 1);
++        let of = |early, unified, memory, families: &[_], apart| {
++            Plan::of(early, unified, memory, families, 0, apart).map(|plan| plan.beside)
++        };
++        let auto = |families: &[_]| of(Early::Auto, false, &apart, families, true);
++        // A transfer family first, else a compute one without graphics, else the main queue.
++        assert_eq!(auto(&[all, compute, transfer]), Some(Some((2, 0))));
++        assert_eq!(auto(&[all, compute]), Some(Some((1, 0))));
++        assert_eq!(auto(&[all]), Some(None));
++        let two = [all, transfer];
++        assert_eq!(of(Early::Main, false, &apart, &two, true), Some(None));
++        assert_eq!(of(Early::Auto, false, &apart, &two, false), Some(None));
++        assert_eq!(of(Early::Off, false, &apart, &two, true), None);
++        assert_eq!(of(Early::Auto, true, &apart, &two, true), None);
++        assert_eq!(of(Early::Auto, false, &mapped, &two, true), None);
++        assert_eq!(
++            of(Early::Force, true, &mapped, &two, true),
++            Some(Some((1, 0)))
++        );
++        assert_eq!(of(Early::Force, true, &apart, &[all], true), Some(None));
++        let beside = |families: &[_]| of(Early::ForceBeside, true, &apart, families, true);
++        assert_eq!(beside(&[all]), Some(Some((0, 1))));
++        assert_eq!(beside(&[compute]), Some(Some((0, 0))));
++        // Only a second family makes buffers concurrent.
++        let plan = |beside| Some(Plan { beside });
++        assert_eq!(
++            Sharing::new(0, plan(Some((2, 0)))).owner(0),
++            vk::QUEUE_FAMILY_IGNORED
++        );
++        assert_eq!(Sharing::new(0, plan(Some((0, 1)))).owner(0), 0);
++        assert_eq!(Sharing::new(0, None).owner(0), 0);
++        let shared = Sharing::new(0, plan(Some((2, 0))));
++        let info = shared.of(vk::BufferCreateInfo::default());
++        assert!(info.sharing_mode == vk::SharingMode::CONCURRENT);
++        assert_eq!(info.queue_family_index_count, 2);
++    }
++
++    #[test]
++    fn ranges_that_meet_are_found() {
++        let mut set = super::Ranges::new();
++        add(&mut set, (1, 8, 16));
++        add(&mut set, (1, 32, 40));
++        add(&mut set, (2, 0, 4));
++        assert!(!meets(&set, (1, 16, 32)) && !meets(&set, (2, 4, 8)));
++        assert!(meets(&set, (1, 15, 17)) && meets(&set, (1, 0, 64)) && meets(&set, (2, 0, 1)));
++        add(&mut set, (1, 16, 32));
++        assert!(set.iter().eq([(&(1, 8), &40), (&(2, 0), &4)]));
++        // One that covers several, and one inside.
++        add(&mut set, (1, 48, 56));
++        add(&mut set, (1, 0, 64));
++        add(&mut set, (1, 4, 8));
++        assert!(set.iter().eq([(&(1, 0), &64), (&(2, 0), &4)]));
++        let mut open = vec![(0, 100)];
++        close(&mut open, 10, 20);
++        assert_eq!(open, [(0, 10), (20, 100)]);
++    }
++}
+diff -ruN a/crates/metal2vulkan-runtime/src/either.rs b/crates/metal2vulkan-runtime/src/either.rs
+--- a/crates/metal2vulkan-runtime/src/either.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/either.rs	2026-12-30 05:48:07
+@@ -16,6 +16,7 @@
+ //! takes the plain pipeline's (the README's known gaps of textures).
+ 
+ use crate::counters::{Counters, Gauge, Metric};
++use crate::device::Core;
+ use crate::ring::{Placed, Reserved};
+ 
+ /// The most words of an indirect command: `VkDrawIndexedIndirectCommand`'s.
+@@ -79,7 +80,7 @@
+ /// Before a segment is submitted, that recorded `calls`: where a texture buffer held as words
+ /// lives on the device ([`Gauges::word_texture_buffers`](crate::Gauges::word_texture_buffers)),
+ /// each runs its words twin, else its plain pipeline, as recorded.
+-pub(crate) fn settle(counters: &Counters, calls: &[Either]) {
++pub(crate) fn settle(core: &Core, counters: &Counters, calls: &[Either]) {
+     if calls.is_empty() || counters.live(Gauge::WordTextureBuffers) == 0 {
+         return;
+     }
+@@ -89,6 +90,10 @@
+         unsafe {
+             (call.commands).write(call.count_at, &0u32.to_le_bytes());
+             (call.commands).write(call.second + call.count_at, &call.count.to_le_bytes());
++        }
++        // The commit's copy took them as recorded: these two words go again.
++        for at in [call.count_at, call.second + call.count_at] {
++            call.commands.announce(core, at, 4);
+         }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.ran_twin();
+diff -ruN a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+--- a/crates/metal2vulkan-runtime/src/floor.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/floor.rs	2026-12-30 05:48:05
+@@ -7,6 +7,7 @@
+ //! Which memory types a buffer can use Vulkan answers only for a created device, so
+ //! [`Device::new`](crate::Device::new) makes that last choice on the device.
+ 
++use crate::early::Sharing;
+ use ash::vk;
+ use metal2vulkan::device::{EnableSet, VkExtension, VkFeature, KERNEL_BUFFER_BINDINGS};
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+@@ -2441,7 +2442,8 @@
+     capabilities: &Capabilities,
+ ) -> Result<MemoryTypes, BelowFloor> {
+     // SAFETY: the caller's contract.
+-    let usable = unsafe { buffer_requirements(device) }.memory_type_bits;
++    // Which types a buffer takes does not hang on the families that share it.
++    let usable = unsafe { buffer_requirements(device, Sharing::default()) }.memory_type_bits;
+     choose(&capabilities.memory, usable).map_err(|missing| BelowFloor { missing })
+ }
+ 
+@@ -2451,11 +2453,13 @@
+ /// # Safety
+ ///
+ /// `device` was created with the floor's features.
+-pub(crate) unsafe fn buffer_requirements(device: &ash::Device) -> vk::MemoryRequirements {
+-    let buffer = vk::BufferCreateInfo::default()
++pub(crate) unsafe fn buffer_requirements(
++    device: &ash::Device,
++    sharing: Sharing,
++) -> vk::MemoryRequirements {
++    let buffer = sharing.of(vk::BufferCreateInfo::default()
+         .size(crate::memory::GRANULE)
+-        .usage(BUFFER_USAGE)
+-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        .usage(BUFFER_USAGE));
+     let question = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+     let mut answer = vk::MemoryRequirements2::default();
+     // SAFETY: the caller's contract; `BUFFER_USAGE`'s device addresses need
+diff -ruN a/crates/metal2vulkan-runtime/src/handed.rs b/crates/metal2vulkan-runtime/src/handed.rs
+--- a/crates/metal2vulkan-runtime/src/handed.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/handed.rs	2026-12-30 05:48:07
+@@ -254,6 +254,8 @@
+ pub(crate) fn barriers(
+     handed: &[Handed],
+     family: u32,
++    // What a block's barrier names as the runtime's: none where buffers are concurrent.
++    block_family: u32,
+     hand: Hand,
+ ) -> (
+     Vec<vk::ImageMemoryBarrier2<'static>>,
+@@ -267,7 +269,7 @@
+             Handed::Block(block) => {
+                 if let Some(other) = block.memory.handed_family() {
+                     let acquire = hand == Hand::Acquire;
+-                    buffers.push(block_barrier(block, other, family, acquire));
++                    buffers.push(block_barrier(block, other, block_family, acquire));
+                 }
+             }
+         }
+diff -ruN a/crates/metal2vulkan-runtime/src/index_tables.rs b/crates/metal2vulkan-runtime/src/index_tables.rs
+--- a/crates/metal2vulkan-runtime/src/index_tables.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/index_tables.rs	2026-12-30 05:48:07
+@@ -23,10 +23,14 @@
+ //! index, or reaches none by what the entry says.
+ 
+ use crate::device::Core;
++use crate::early::{Lane, Written};
+ use crate::error::Error;
+ use crate::floor::TEXTURES;
+ use crate::made::Made;
+ use crate::own_buffer::{OwnBuffer, OwnKind};
++#[cfg(test)]
++use ash::vk;
++use std::sync::{Arc, OnceLock};
+ 
+ /// Which table.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -39,33 +43,61 @@
+ 
+ /// The device's tables, each once it is made.
+ #[derive(Default)]
+-pub(crate) struct IndexTables([Made<OwnBuffer>; 2]);
++pub(crate) struct IndexTables {
++    made: [Made<OwnBuffer>; 2],
++    /// The device's early lane, where it took one, from the first table's making.
++    early: OnceLock<Arc<Lane>>,
++}
+ 
+ impl IndexTables {
+     fn of(&self, which: IndexTable) -> &Made<OwnBuffer> {
+         match which {
+-            IndexTable::TexelSwizzles => &self.0[0],
+-            IndexTable::HandleLevels => &self.0[1],
++            IndexTable::TexelSwizzles => &self.made[0],
++            IndexTable::HandleLevels => &self.made[1],
+         }
+     }
+ 
+     /// Writes index `index`'s entry of table `which`, where the table is made: every entry of one
+     /// that is not is 0. The caller holds the grants' lock, and no work in flight reaches a
+     /// texture at the index by what the entry says.
++    /// For the device tests: the buffer of `which`, once made.
++    #[cfg(test)]
++    pub(crate) fn buffer(&self, which: IndexTable) -> Option<vk::Buffer> {
++        self.of(which).get().map(|own| own.buffer)
++    }
++
++    /// For the device tests: a write the early lane is not told of.
++    #[cfg(test)]
++    pub(crate) fn write_unannounced(&self, which: IndexTable, index: u32, entry: u32) {
++        let own = self.of(which).get().expect("the table");
++        // SAFETY: as `write`'s.
++        unsafe {
++            own.host()
++                .at(4 * u64::from(index))
++                .cast::<u32>()
++                .write_volatile(entry)
++        };
++    }
++
+     pub(crate) fn write(&self, which: IndexTable, index: u32, entry: u32) {
+         if let Some(own) = self.of(which).get().filter(|_| index < TEXTURES) {
++            let early = self.early.get().map(|early| &**early);
+             // SAFETY: the entry is the table's, mapped and 4-byte aligned; the grants' lock is
+             // held, so no other thread writes it, and the caller's contract keeps the GPU from it.
++            if let Some(early) = early {
++                early.open(own.buffer, 4 * u64::from(index), 4);
++            }
+             unsafe {
+                 let at = own.host().at(4 * u64::from(index)).cast::<u32>();
+                 at.write_volatile(entry);
+             }
++            announce(early, own, 4 * u64::from(index), 4);
+         }
+     }
+ 
+     /// The tables' buffers, taken at the device's end.
+     pub(crate) fn take(&mut self) -> impl Iterator<Item = OwnBuffer> + '_ {
+-        self.0.iter_mut().filter_map(Made::take)
++        self.made.iter_mut().filter_map(Made::take)
+     }
+ }
+ 
+@@ -73,12 +105,35 @@
+ ///
+ /// Err: what [`OwnBuffer::make`] returns.
+ pub(crate) fn address(core: &Core, which: IndexTable) -> Result<u64, Error> {
++    if let Some(early) = &core.early {
++        core.arrays.tables.early.get_or_init(|| Arc::clone(early));
++    }
+     let own = core.arrays.tables.of(which).ensure(|| {
+         let len = u64::from(TEXTURES) * 4;
+         let own = OwnBuffer::make(core, OwnKind::IndexTable(which), len)?;
+         // SAFETY: the mapping spans the `len` bytes, which nothing else reads or writes yet.
+         unsafe { own.host().get().write_bytes(0, len as usize) };
++        announce(core.early.as_deref(), &own, 0, len);
+         Ok(own)
+     })?;
+     Ok(own.address)
++}
++
++/// Has what the host wrote in `own`, a table, copied to the device (`crate::early`).
++fn announce(early: Option<&Lane>, own: &OwnBuffer, offset: u64, len: u64) {
++    let Some(early) = early else {
++        return;
++    };
++    if let Some(host) = own.mirrored_from() {
++        early.announce(|say| {
++            say(Written {
++                host,
++                device: own.buffer,
++                offset,
++                len,
++                block_len: own.len,
++            })
++        });
++    }
++    early.close(own.buffer, offset, len);
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+--- a/crates/metal2vulkan-runtime/src/lib.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/lib.rs	2026-12-30 05:48:05
+@@ -41,6 +41,7 @@
+ mod dgc;
+ mod driver_bugs;
+ mod dynamic;
++mod early;
+ mod either;
+ mod encoded;
+ mod encoded_dispatch;
+@@ -135,6 +136,7 @@
+ pub use d3d11::D3d11Plane;
+ pub use depth_stencil::DepthStencilState;
+ pub use device::{Device, DeviceOptions, RawDevice};
++pub use early::{Early, EarlyCopy, EarlyLane};
+ pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
+ pub use encoded_dispatch::IndirectComputeCommand;
+ pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
+diff -ruN a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+--- a/crates/metal2vulkan-runtime/src/memory.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/memory.rs	2026-12-30 05:48:05
+@@ -8,6 +8,7 @@
+ 
+ use crate::counters::{Counters, Gauge, Metric, Part, Site};
+ use crate::device::{lock, Core};
++use crate::early::Sharing;
+ use crate::error::{Error, Limit, Refusal, Unreplayable};
+ use crate::fault::RangeKind;
+ use crate::floor;
+@@ -4958,11 +4959,10 @@
+         true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
+         false => Default::default(),
+     };
+-    let mut info = vk::BufferCreateInfo::default()
++    let mut info = core.sharing.of(vk::BufferCreateInfo::default()
+         .flags(create)
+         .size(len)
+-        .usage(floor::BUFFER_USAGE)
+-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        .usage(floor::BUFFER_USAGE));
+     if replay.is_some() {
+         info = info.push_next(&mut buffer_at);
+     }
+@@ -5103,13 +5103,14 @@
+ /// The create info of a buffer of `len` bytes and the floor's usage whose memory another API
+ /// shares, by the handle types `external` holds.
+ fn external_buffer<'a>(
++    sharing: &'a Sharing,
+     len: u64,
+     external: &'a mut vk::ExternalMemoryBufferCreateInfo<'_>,
+ ) -> vk::BufferCreateInfo<'a> {
+-    vk::BufferCreateInfo::default()
+-        .size(len)
+-        .usage(floor::BUFFER_USAGE)
+-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
++    sharing
++        .of(vk::BufferCreateInfo::default()
++            .size(len)
++            .usage(floor::BUFFER_USAGE))
+         .push_next(external)
+ }
+ 
+@@ -5130,7 +5131,9 @@
+     flags: vk::BufferCreateFlags,
+ ) -> vk::MemoryRequirements {
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+-    let buffer = external_buffer(len, &mut external).flags(flags);
++    // What a buffer asks of its memory does not hang on the families that share it.
++    let sharing = Sharing::default();
++    let buffer = external_buffer(&sharing, len, &mut external).flags(flags);
+     let of = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+     let mut needs = vk::MemoryRequirements2::default();
+     // SAFETY: the device is live, and the create info valid: `len` is at most its
+@@ -5165,7 +5168,7 @@
+ ) -> Result<Memory, Error> {
+     let device = &core.device;
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle);
+-    let buffer = external_buffer(len, &mut external);
++    let buffer = external_buffer(&core.sharing, len, &mut external);
+     // SAFETY: as for `external_requirements`.
+     let buffer =
+         unsafe { device.create_buffer(&buffer, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
+@@ -5271,11 +5274,12 @@
+         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+     let mut at = vk::BufferOpaqueCaptureAddressCreateInfo::default()
+         .opaque_capture_address(opaque.unwrap_or_default());
+-    let mut info = vk::BufferCreateInfo::default()
+-        .flags(flags)
+-        .size(len)
+-        .usage(floor::BUFFER_USAGE)
+-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
++    let mut info = core
++        .sharing
++        .of(vk::BufferCreateInfo::default()
++            .flags(flags)
++            .size(len)
++            .usage(floor::BUFFER_USAGE))
+         .push_next(&mut external);
+     if opaque.is_some() {
+         info = info.push_next(&mut at);
+@@ -5480,7 +5484,7 @@
+     let handle_type = handle.vk();
+     let len = round(len, GRANULE, core.max_block_len)?;
+     let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+-    let info = external_buffer(len, &mut external);
++    let info = external_buffer(&core.sharing, len, &mut external);
+     // SAFETY: `len` is at most `maxBufferSize` (`round`), and the buffers export `handle` (the
+     // caller's).
+     let buffer =
+diff -ruN a/crates/metal2vulkan-runtime/src/own_buffer.rs b/crates/metal2vulkan-runtime/src/own_buffer.rs
+--- a/crates/metal2vulkan-runtime/src/own_buffer.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/own_buffer.rs	2026-12-30 05:48:07
+@@ -99,8 +99,21 @@
+     pub(crate) spilled: bool,
+     /// Where the allocation is mapped, whole, until it is freed.
+     host: Option<Mapping>,
++    /// Under the early lane (`crate::early`), of a ring block or an index table: what the host
++    /// writes, copied from there to `buffer`, which then is device-local and not mapped.
++    /// `memory` and `host` are its.
++    mirror: Option<Mirror>,
+ }
+ 
++/// The two halves' other handles: see [`OwnBuffer::mirror`].
++#[derive(Clone, Copy)]
++struct Mirror {
++    /// The mapped buffer, on [`OwnBuffer::memory`].
++    host: vk::Buffer,
++    /// The allocation under [`OwnBuffer::buffer`].
++    device: vk::DeviceMemory,
++}
++
+ impl OwnBuffer {
+     /// Makes a buffer of `len` bytes for `kind`, its bytes as the driver leaves them.
+     ///
+@@ -121,13 +134,21 @@
+     /// bound or mapped, or no memory type serves it.
+     pub(crate) fn make(core: &Core, kind: OwnKind, len: u64) -> Result<OwnBuffer, Error> {
+         let device = &core.device;
++        // The device's half of a mirrored block, first: where device memory has no room, the
++        // block is made as without the lane, and read across the link.
++        let mirrored =
++            core.early.is_some() && matches!(kind, OwnKind::RingBlock | OwnKind::IndexTable(_));
++        let mut mirror = match mirrored {
++            true => device_half(core, len)?,
++            false => None,
++        };
+         let mut preprocess = vk::BufferUsageFlags2CreateInfoKHR::default()
+             .usage(dgc::PREPROCESS_USAGE | vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
+-        let info = vk::BufferCreateInfo::default()
+-            .size(len)
+-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        let info = core.sharing.of(vk::BufferCreateInfo::default().size(len));
+         let copied = vk::BufferUsageFlags::TRANSFER_SRC;
+         let info = match kind {
++            // A mirrored block's host half too: it becomes the block where its device half is
++            // dropped below, to spill.
+             OwnKind::RingBlock | OwnKind::IndexTable(_) => info.usage(floor::BUFFER_USAGE),
+             OwnKind::Staging => info.usage(copied | vk::BufferUsageFlags::TRANSFER_DST),
+             OwnKind::ZeroSource => info.usage(copied),
+@@ -186,6 +207,10 @@
+             unsafe { memory::allocate(device, &core.counters, max, &info, kind.site()) }
+         };
+         let own = memory::allocate_retried(core, kind.class(), || call(memory_type));
++        if let (Err(_), Some(half)) = (&own, mirror.take_if(|_| own.is_err())) {
++            // SAFETY: nothing uses it.
++            unsafe { half.free(core) };
++        }
+         let (memory, memory_type, spilled) = match (own, spill) {
+             (Err(error), Some(shared)) if error.is_out_of_device_memory() => {
+                 let spilled = memory::allocate_retried(core, kind.class(), || call(shared))?;
+@@ -194,6 +219,12 @@
+             }
+             (own, _) => (own?, memory_type, false),
+         };
++        let unmirrored = mirrored && mirror.is_none();
++        if unmirrored && !spilled {
++            core.counters.count(Metric::RingSpills);
++        }
++        // One without its device half lies in host memory, and goes as a spilled one does.
++        let spilled = spilled || unmirrored;
+         if let OwnKind::RingBlock | OwnKind::ZeroSource = kind {
+             core.counters.count(Metric::BlocksMade);
+         }
+@@ -206,13 +237,29 @@
+             address: 0,
+             spilled,
+             host: None,
++            mirror: None,
+         };
+         // SAFETY: just allocated, for `kind` and `info`.
+-        if let Err(error) = unsafe { made.finish(device, kind, &info) } {
++        if let Err(error) = unsafe { made.finish(device, kind, &info, mirror.is_none()) } {
+             // SAFETY: nothing uses it.
+-            unsafe { made.free(core) };
++            unsafe {
++                made.free(core);
++                if let Some(half) = mirror {
++                    half.free(core);
++                }
++            }
+             return Err(error);
+         }
++        if let Some(half) = mirror {
++            made.mirror = Some(Mirror {
++                host: made.buffer,
++                device: half.memory,
++            });
++            (made.buffer, made.address) = (half.buffer, half.address);
++            if let Some(early) = &core.early {
++                early.made(made.buffer, made.host(), len);
++            }
++        }
+         if let Some(range) = kind.range() {
+             (core.spans).made(made.buffer, made.address, len, range);
+         }
+@@ -230,6 +277,7 @@
+         device: &ash::Device,
+         kind: OwnKind,
+         info: &vk::BufferCreateInfo<'_>,
++        addressed: bool,
+     ) -> Result<(), Error> {
+         // SAFETY: the caller's.
+         self.buffer =
+@@ -238,7 +286,7 @@
+         // allow.
+         unsafe { device.bind_buffer_memory(self.buffer, self.memory, 0) }
+             .map_err(Error::vulkan("vkBindBufferMemory"))?;
+-        if kind.range().is_some() {
++        if kind.range().is_some() && addressed {
+             let info = vk::BufferDeviceAddressInfo::default().buffer(self.buffer);
+             // SAFETY: the buffer has device-address usage and is bound.
+             self.address = unsafe { device.get_buffer_device_address(&info) };
+@@ -255,6 +303,11 @@
+         Ok(())
+     }
+ 
++    /// The buffer the host's writes are copied from, where it is mirrored.
++    pub(crate) fn mirrored_from(&self) -> Option<vk::Buffer> {
++        self.mirror.map(|mirror| mirror.host)
++    }
++
+     /// Where its first byte is mapped. A preprocess region is not mapped, and is not asked.
+     pub(crate) fn host(&self) -> Mapping {
+         self.host.expect("a successful map gives an address")
+@@ -267,21 +320,118 @@
+     /// No pending work uses it, and no host reads or writes it.
+     pub(crate) unsafe fn free(self, core: &Core) {
+         (core.spans).freed(self.buffer, core.pool.in_flight(), None);
++        if let (Some(early), Some(_)) = (&core.early, self.mirror) {
++            early.forget(core, self.buffer);
++        }
+         // SAFETY: the caller's.
+-        unsafe { self.destroy(&core.device) };
+-        core.counters.fall(Gauge::Blocks);
++        let allocations = unsafe { self.destroy(&core.device) };
++        for _ in 0..allocations {
++            core.counters.fall(Gauge::Blocks);
++        }
+     }
+ 
+-    /// Frees it on `device`, its own, whose teardown lowers the gauges.
++    /// Frees it on `device`, its own, whose teardown lowers the gauges: by the allocations it
++    /// answers.
+     ///
+     /// # Safety
+     ///
+     /// As [`free`](Self::free).
+-    pub(crate) unsafe fn destroy(self, device: &ash::Device) {
++    pub(crate) unsafe fn destroy(self, device: &ash::Device) -> usize {
+         // SAFETY: the caller's; freeing the memory unmaps it.
+         unsafe {
+             device.destroy_buffer(self.buffer, None);
++            if let Some(mirror) = self.mirror {
++                memory::free(device, mirror.device);
++                device.destroy_buffer(mirror.host, None);
++            }
+             memory::free(device, self.memory);
+         }
++        1 + usize::from(self.mirror.is_some())
+     }
++}
++
++/// A mirrored block's device half before it is joined to its host half.
++struct Half {
++    buffer: vk::Buffer,
++    memory: vk::DeviceMemory,
++    address: u64,
++}
++
++impl Half {
++    /// # Safety
++    ///
++    /// Nothing uses it.
++    unsafe fn free(self, core: &Core) {
++        // SAFETY: the caller's.
++        unsafe {
++            core.device.destroy_buffer(self.buffer, None);
++            memory::free(&core.device, self.memory);
++        }
++        core.counters.fall(Gauge::Blocks);
++    }
++}
++
++/// A device-local buffer of `len` bytes and every usage, with its address; `None` where device
++/// memory is out of room.
++fn device_half(core: &Core, len: u64) -> Result<Option<Half>, Error> {
++    let device = &core.device;
++    let info = core.sharing.of(vk::BufferCreateInfo::default()
++        .size(len)
++        .usage(floor::BUFFER_USAGE));
++    let of = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
++    let mut needs = vk::MemoryRequirements2::default();
++    // SAFETY: the device is live, and the create info valid.
++    unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
++    let requirements = needs.memory_requirements;
++    let private = core.memory_types.private;
++    let memory_type = match requirements.memory_type_bits & (1 << private) {
++        0 => memory::local_first(requirements.memory_type_bits, core.device_local),
++        _ => private,
++    };
++    let mut flags =
++        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
++    let allocate = vk::MemoryAllocateInfo::default()
++        .allocation_size(requirements.size.max(len))
++        .memory_type_index(memory_type)
++        .push_next(&mut flags);
++    // SAFETY: the type is one the buffer's requirements allow; `bufferDeviceAddress` is enabled.
++    let made = memory::allocate_retried(core, MemoryClass::Private, || unsafe {
++        memory::allocate(
++            device,
++            &core.counters,
++            core.max_allocations,
++            &allocate,
++            None,
++        )
++    });
++    let memory = match made {
++        Ok(memory) => memory,
++        Err(error) if error.is_out_of_device_memory() => return Ok(None),
++        Err(error) => return Err(error),
++    };
++    // SAFETY: the create info is the one asked about.
++    let buffer = match unsafe { device.create_buffer(&info, None) } {
++        Ok(buffer) => buffer,
++        Err(result) => {
++            // SAFETY: nothing uses it.
++            unsafe { memory::free(device, memory) };
++            core.counters.fall(Gauge::Blocks);
++            return Err(Error::vulkan("vkCreateBuffer")(result));
++        }
++    };
++    let half = Half {
++        buffer,
++        memory,
++        address: 0,
++    };
++    // SAFETY: the allocation is at least the buffer's size and of a type it takes.
++    if let Err(result) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
++        // SAFETY: nothing uses it.
++        unsafe { half.free(core) };
++        return Err(Error::vulkan("vkBindBufferMemory")(result));
++    }
++    let of = vk::BufferDeviceAddressInfo::default().buffer(buffer);
++    // SAFETY: the buffer has device-address usage and is bound.
++    let address = unsafe { device.get_buffer_device_address(&of) };
++    Ok(Some(Half { address, ..half }))
+ }
+diff -ruN a/crates/metal2vulkan-runtime/src/queue.rs b/crates/metal2vulkan-runtime/src/queue.rs
+--- a/crates/metal2vulkan-runtime/src/queue.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/queue.rs	2026-12-30 05:48:07
+@@ -155,6 +155,9 @@
+     /// A command buffer, `timed` or without its GPU timestamps.
+     fn make(&self, timed: bool) -> Result<CommandBuffer, Error> {
+         let core = self.device.core();
++        if let Some(early) = &core.early {
++            early.collect(core);
++        }
+         let mut waits = false;
+         let mut live = lock(&self.inner.live);
+         loop {
+diff -ruN a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+--- a/crates/metal2vulkan-runtime/src/ring.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/ring.rs	2026-12-30 05:48:07
+@@ -74,6 +74,7 @@
+ 
+ use crate::counters::Gauge;
+ use crate::device::{lock, Core};
++use crate::early::{Lane, Written};
+ use crate::error::{Error, Limit};
+ use crate::memory::{self, Due, Internal, Mapping, Pass, Stamp, Wake};
+ use crate::own_buffer::{OwnBuffer, OwnKind};
+@@ -81,6 +82,7 @@
+ use metal2vulkan::device::DeviceProfile;
+ use metal2vulkan::pipeline::ConstantData;
+ use std::panic::{self, AssertUnwindSafe};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+ 
+ /// A chunk's length: the most one write takes.
+@@ -183,6 +185,8 @@
+     host: Mapping,
+     buffer: vk::Buffer,
+     offset: u64,
++    /// Its block's host half under the early lane, where the block is mirrored; else null.
++    source: vk::Buffer,
+ }
+ 
+ /// Where a write into the ring lies: its device address, and its block's buffer with its offset
+@@ -206,6 +210,24 @@
+ }
+ 
+ impl Chunk {
++    /// Has `from..to` of it, which the host wrote, copied to the device (`crate::early`).
++    fn announce(&self, early: &Lane, from: u64, to: u64) {
++        if self.source != vk::Buffer::null() {
++            early.announce(|say| say(self.written(from, to)));
++        }
++        early.close(self.buffer, self.offset, CHUNK);
++    }
++
++    fn written(&self, from: u64, to: u64) -> Written {
++        Written {
++            host: self.source,
++            device: self.buffer,
++            offset: self.offset + from,
++            len: to - from,
++            block_len: u64::MAX,
++        }
++    }
++
+     /// Where the bytes `offset` bytes into the chunk lie.
+     fn placed(&self, offset: u64) -> Placed {
+         Placed {
+@@ -222,9 +244,28 @@
+     pub(crate) placed: Placed,
+     host: Mapping,
+     len: u64,
++    /// As [`Chunk::source`].
++    source: vk::Buffer,
+ }
+ 
+ impl Reserved {
++    /// Has `len` bytes at `at`, written after the command buffer's commit, copied to the device
++    /// (`crate::early`): its own writes before that go with the commit.
++    pub(crate) fn announce(&self, core: &Core, at: u64, len: u64) {
++        if let (Some(early), false) = (&core.early, self.source == vk::Buffer::null()) {
++            early.announce(|say| {
++                say(Written {
++                    host: self.source,
++                    device: self.placed.buffer,
++                    offset: self.placed.offset + at,
++                    len,
++                    // Within a chunk, whose end is a word's.
++                    block_len: u64::MAX,
++                })
++            });
++        }
++    }
++
+     /// Copies `bytes` into the reserved bytes from byte `at` of them.
+     ///
+     /// # Safety
+@@ -286,6 +327,15 @@
+             let failed = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+             return Err(Error::vulkan("vkAllocateMemory")(failed));
+         }
++        let chunk = self.taken_chunk(core)?;
++        if let Some(early) = &core.early {
++            early.open(chunk.buffer, chunk.offset, CHUNK);
++        }
++        Ok(chunk)
++    }
++
++    /// [`take`](Self::take)'s chunk.
++    fn taken_chunk(&self, core: &Core) -> Result<Chunk, Error> {
+         let mut state = lock(&self.state);
+         // When this take began to wait for the block-maker thread's block.
+         let mut since = None;
+@@ -425,6 +475,10 @@
+             std::ptr::write_bytes(at, 0, CHUNK as usize);
+             std::ptr::copy_nonoverlapping(head.as_ptr(), at, head.len());
+         }
++        // Announced before the address is published, so before anything reads it is submitted.
++        if let Some(early) = &core.early {
++            chunk.announce(early, 0, CHUNK);
++        }
+         let address = *which.get_or_init(|| chunk.address);
+         if address != chunk.address {
+             // Another thread's ask made it first: the chunk goes back.
+@@ -589,22 +643,23 @@
+         }
+     }
+ 
+-    /// Frees every block, returning how many it freed.
++    /// Frees every block, returning how many it freed, and their allocations.
+     ///
+     /// # Safety
+     ///
+     /// No pending work reads the ring.
+-    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) -> usize {
++    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) -> (usize, usize) {
+         let state = self
+             .state
+             .get_mut()
+             .unwrap_or_else(|error| error.into_inner());
+-        let freed = state.blocks.len();
++        let blocks = state.blocks.len();
++        let mut allocations = 0;
+         for block in state.blocks.drain(..) {
+             // SAFETY: by the caller.
+-            unsafe { block.own.destroy(device) };
++            allocations += unsafe { block.own.destroy(device) };
+         }
+-        freed
++        (blocks, allocations)
+     }
+ }
+ 
+@@ -613,6 +668,7 @@
+     /// are free, and the first is the caller's ([`chunk_starts`]).
+     fn add(&mut self, own: OwnBuffer, align: u64) -> Chunk {
+         let (buffer, address, host) = (own.buffer, own.address, own.host());
++        let source = own.mirrored_from().unwrap_or_default();
+         let (skew, chunks) = chunk_starts(address, align);
+         let chunk = |index: u64| {
+             let offset = skew + index * CHUNK;
+@@ -622,6 +678,7 @@
+                 host: Mapping::new(unsafe { host.at(offset) }),
+                 buffer,
+                 offset,
++                source,
+             }
+         };
+         let free: Vec<Chunk> = (1..chunks).rev().map(chunk).collect();
+@@ -768,12 +825,23 @@
+     /// What it shares with one other ([`Writes::share`]): a pass cut in two shares once in each of
+     /// its command buffers, which make no list for it.
+     shared: Option<Arc<Writes>>,
++    /// Under the early lane, how far each chunk of `chunks` is used and announced.
++    marks: Vec<Mark>,
+ }
+ 
++/// A chunk's used bytes, and those of them announced: atomic, as two command buffers that share
++/// writes may commit at once, and each byte is announced by one of them.
++#[derive(Default)]
++struct Mark {
++    used: u64,
++    sent: AtomicU64,
++}
++
+ /// What a command buffer's part of the ring holds beside its own chunks.
+ enum Own {
+-    /// The block of a write longer than a chunk.
+-    Block(OwnBuffer),
++    /// The block of a write longer than a chunk: how far it is written, and whether that was
++    /// announced to the early lane.
++    Block(OwnBuffer, u64, AtomicBool),
+     /// Writes two command buffers' commands read ([`Writes::share`]): the last of the two to
+     /// retire, or to drop uncommitted, gives them back.
+     Shared(Arc<Writes>),
+@@ -885,6 +953,7 @@
+     pub(crate) fn reserve(&mut self, core: &Core, len: u64) -> Result<Reserved, Error> {
+         let (chunk, offset) = self.take(core, len, core.ring.align)?;
+         Ok(Reserved {
++            source: chunk.source,
+             placed: chunk.placed(offset),
+             // SAFETY: `offset..offset + len` lies in the chunk.
+             host: Mapping::new(unsafe { chunk.host.at(offset) }),
+@@ -928,7 +997,14 @@
+             std::ptr::write_bytes(host.at(skew + bytes).as_ptr(), 0, tail as usize);
+             Mapping::new(host.at(skew))
+         };
+-        self.own.push(Own::Block(made));
++        if let Some(early) = &core.early {
++            early.open(buffer, 0, len);
++        }
++        self.own.push(Own::Block(
++            made,
++            skew + bytes + tail,
++            AtomicBool::new(false),
++        ));
+         let placed = Placed {
+             address: address + skew,
+             buffer,
+@@ -947,17 +1023,80 @@
+         match self.chunks.last() {
+             Some(chunk) if start + len <= CHUNK => {
+                 self.used = start + len;
++                if let Some(mark) = self.marks.last_mut() {
++                    mark.used = self.used;
++                }
+                 Ok((*chunk, start))
+             }
+             _ => {
+                 let chunk = core.ring.take(core)?;
+                 self.chunks.push(chunk);
+                 self.used = len;
++                if core.early.is_some() {
++                    self.marks.push(Mark {
++                        used: len,
++                        ..Mark::default()
++                    });
++                }
+                 Ok((chunk, 0))
+             }
+         }
+     }
+ 
++    /// The command buffer is done writing: has what it wrote, and what it shares, copied to the
++    /// device (`crate::early`) ahead of its submission. Each byte goes once.
++    pub(crate) fn seal(&self, core: &Core) {
++        let Some(early) = &core.early else {
++            return;
++        };
++        // One announcement, under one take of the lane's lock.
++        early.announce(|say| self.unsent(say));
++    }
++
++    fn unsent(&self, say: &mut dyn FnMut(Written)) {
++        for (chunk, mark) in self.chunks.iter().zip(&self.marks) {
++            let sent = mark.sent.fetch_max(mark.used, Relaxed);
++            if sent < mark.used && chunk.source != vk::Buffer::null() {
++                say(chunk.written(sent, mark.used));
++            }
++        }
++        for own in &self.own {
++            match own {
++                Own::Block(block, used, sent) => {
++                    if let (Some(host), false) = (block.mirrored_from(), sent.swap(true, Relaxed)) {
++                        say(Written {
++                            host,
++                            device: block.buffer,
++                            offset: 0,
++                            len: *used,
++                            block_len: block.len,
++                        });
++                    }
++                }
++                Own::Shared(shared) => shared.unsent(say),
++            }
++        }
++        if let Some(shared) = &self.shared {
++            shared.unsent(say);
++        }
++    }
++
++    /// For the comparison under test: these writes are over, and have to have been announced.
++    pub(crate) fn closed(&self, early: &Lane) {
++        for chunk in &self.chunks {
++            early.close(chunk.buffer, chunk.offset, CHUNK);
++        }
++        for own in &self.own {
++            match own {
++                Own::Block(block, ..) => early.close(block.buffer, 0, block.len),
++                Own::Shared(shared) => shared.closed(early),
++            }
++        }
++        if let Some(shared) = &self.shared {
++            shared.closed(early);
++        }
++    }
++
+     /// Gives the chunks back, and the blocks of its own to the block-maker thread to free, once
+     /// the command buffer retired or never ran.
+     pub(crate) fn give_back(self, core: &Core) {
+@@ -969,7 +1108,7 @@
+                 // SAFETY: the command buffer that wrote the block retired or never ran, and so
+                 // did one that shares its writes, so no pending work reads it, and the block's
+                 // buffer is the only thing bound to its memory.
+-                Own::Block(block) => unsafe {
++                Own::Block(block, ..) => unsafe {
+                     core.pool
+                         .give_back_loose(memory::Loose::Buffer(block, None));
+                 },
+diff -ruN a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+--- a/crates/metal2vulkan-runtime/src/submit.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/submit.rs	2026-12-30 05:48:07
+@@ -977,7 +977,8 @@
+             unsafe { device.cmd_pipeline_barrier2(upload.command, &dependency) };
+             barriers += 1;
+         }
+-        let (images, buffers) = handed::barriers(handed, core.family, hand);
++        let (images, buffers) =
++            handed::barriers(handed, core.family, core.sharing.owner(core.family), hand);
+         let dependency = vk::DependencyInfo::default()
+             .image_memory_barriers(&images)
+             .buffer_memory_barriers(&buffers);
+@@ -3599,7 +3600,12 @@
+         }
+         // Each call recorded with two pipelines is left the one to run, as late as this for a
+         // texture made while the segment waited (`crate::either`).
+-        either::settle(counters, &segment.either);
++        either::settle(core, counters, &segment.either);
++        // Under the lane's comparison: what this command buffer wrote is compared from here, so
++        // that a commit which announced too little is found (`crate::early`).
++        if let Some(early) = &core.early {
++            pending.gpu.close_ring(early);
++        }
+         let mut staged = stage(
+             segment,
+             ((seq, pending.next), pending.committed),
+@@ -5386,6 +5392,20 @@
+         })
+ }
+ 
++/// The one `vkQueueSubmit2`, for [`queue_submit2`] and the early lane's queue beside.
++///
++/// # Safety
++///
++/// As `vkQueueSubmit2`'s, with no fence.
++pub(crate) unsafe fn vk_submit(
++    device: &ash::Device,
++    queue: vk::Queue,
++    infos: &[vk::SubmitInfo2<'_>],
++) -> Result<(), vk::Result> {
++    // SAFETY: the caller's.
++    unsafe { device.queue_submit2(queue, infos, vk::Fence::null()) }
++}
++
+ /// `vkQueueSubmit2` of `infos` with no fence, the one call of it the runtime makes: each info waits
+ /// for the one before it where a driver-bug row says so ([`crate::turns`]). For the device tests,
+ /// the call fails as out of device memory, before the driver is called, once the calls to pass have
+@@ -5421,17 +5441,24 @@
+     }
+     let go = |infos: &[vk::SubmitInfo2<'_>]| {
+         // SAFETY: the caller's; the turns' semaphore, where an info names it, is the device's.
+-        let went = unsafe { core.device.queue_submit2(queue, infos, vk::Fence::null()) };
++        let went = unsafe { vk_submit(&core.device, queue, infos) };
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         if let (Ok(()), Some(gone)) = (went, lock(&core.work.gone_infos).as_mut()) {
+             gone.extend(infos.iter().map(GoneInfo::of));
+         }
+         went
+     };
+-    if core.has_bug(DriverBug::WrongPages) {
+-        return core.turns.submit(core, infos, go);
++    let go = |infos: &[Info<'_>]| {
++        if core.has_bug(DriverBug::WrongPages) {
++            return core.turns.submit(core, infos, go);
++        }
++        go(&infos.iter().map(Info::submit).collect::<Vec<_>>())
++    };
++    match &core.early {
++        // SAFETY: the caller's.
++        Some(early) => unsafe { early.submit(core, infos, go) },
++        None => go(infos),
+     }
+-    go(&infos.iter().map(Info::submit).collect::<Vec<_>>())
+ }
+ 
+ /// The progress value that completes after a command buffer of `infos`: the last one signalled,
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
+--- a/crates/metal2vulkan-runtime/src/tests/command.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/tests/command.rs	2026-12-30 05:48:05
+@@ -700,7 +700,8 @@
+             let device = Device::new(physical, DeviceOptions::default())
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             // SAFETY: the device is live, made with the floor's features.
+-            let usable = unsafe { buffer_requirements(device.raw().device) }.memory_type_bits;
++            let usable = unsafe { buffer_requirements(device.raw().device, Default::default()) }
++                .memory_type_bits;
+             drop(device);
+             // SAFETY: `physical` is one of the instance's.
+             let mut memory =
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/compute.rs b/crates/metal2vulkan-runtime/src/tests/compute.rs
+--- a/crates/metal2vulkan-runtime/src/tests/compute.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/tests/compute.rs	2026-12-30 05:48:06
+@@ -60,6 +60,7 @@
+         push_len: u32,
+     ) -> Interface {
+         Interface {
++            extents: Vec::new(),
+             constant_data: None,
+             buffers,
+             views: Vec::new(),
+@@ -270,7 +271,7 @@
+     /// A dispatch reads bound buffers and `set_bytes` data by address and writes a bound buffer.
+     #[test]
+     fn every_device_dispatches_over_bound_buffers_and_set_bytes() {
+-        each_device(|name, _, device| {
++        crate::tests::early::on_device::each_lane(|name, _, device| {
+             let mut arena = Arena::new(&device);
+             let (a, o) = (arena.buffer(), arena.buffer());
+             write_words(&a, |index| index);
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/constant_data.rs b/crates/metal2vulkan-runtime/src/tests/constant_data.rs
+--- a/crates/metal2vulkan-runtime/src/tests/constant_data.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/tests/constant_data.rs	2026-12-30 05:48:05
+@@ -279,7 +279,7 @@
+         let bitcode = llvm_assemble_text(&module(ROWS));
+         let library = Library::from_air(&bitcode).expect("the library");
+         let at: Vec<u32> = (0..WHOLE).map(|i| i % (16 * ROWS)).collect();
+-        each_device(|name, _, device| {
++        crate::tests::early::on_device::each_lane(|name, _, device| {
+             let queue = device.new_command_queue(1).expect("a queue");
+             let mut buffers = Buffers::sized(&device, 1 << 20);
+             let input = buffers.of(&device, &bytes(&at));
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/early.rs b/crates/metal2vulkan-runtime/src/tests/early.rs
+--- a/crates/metal2vulkan-runtime/src/tests/early.rs	1970-01-01 01:00:00
++++ b/crates/metal2vulkan-runtime/src/tests/early.rs	2026-12-30 05:48:07
+@@ -0,0 +1,401 @@
++//! The early lane (`crate::early`), forced on every device of the cfg's kind, in the main
++//! submission and beside it, each under its shadow comparison: parameters, long ones and index
++//! tables reach the shaders through the mirrored ring; command buffers encoded and committed from
++//! two threads; [`Device::copy_early`]'s order and what it keeps alive; and the comparison finds a
++//! write nobody announced.
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++pub(crate) mod on_device {
++    use std::sync::Barrier;
++
++    use crate::buffer::BufferObject;
++    use crate::index_tables::{self, IndexTable};
++    use crate::tests::command::on_device::{each_device_with, fill, finished, ran, Arena};
++    use crate::tests::compute::on_device::{add, words, WORDS};
++    use crate::tests::draw::on_device::{
++        descriptor, examples, floats, pass, read, state, target, SIDE,
++    };
++    use crate::{
++        Buffer, Device, DeviceOptions, DispatchType, Early, EarlyCopy, EarlyLane, Error, Instance,
++        PixelFormat, PrimitiveType, Refusal, TextureUsage,
++    };
++
++    const LANES: [Early; 2] = [Early::Force, Early::ForceBeside];
++
++    fn forced(early: Early) -> DeviceOptions {
++        DeviceOptions {
++            early,
++            early_check: true,
++            ..DeviceOptions::default()
++        }
++    }
++
++    /// `body` as each device opens by default, then with each lane forced on it, under the shadow
++    /// comparison, which finds nothing.
++    pub(crate) fn each_lane(mut body: impl FnMut(&str, &Instance, Device)) {
++        each_device_with(DeviceOptions::default, &mut body);
++        each_forced(body);
++    }
++
++    fn each_forced(mut body: impl FnMut(&str, &Instance, Device)) {
++        for early in LANES {
++            each_device_with(
++                || forced(early),
++                |name, instance, device| {
++                    let name = format!("{name}, {early:?}");
++                    assert_ne!(device.early_lane(), EarlyLane::Off, "{name}");
++                    body(&name, instance, device.clone());
++                    let metrics = device.counters().metrics();
++                    assert_eq!(metrics.early_unannounced, 0, "{name}");
++                    println!(
++                        "{name}: {:?}, {} ranges, {} bytes, {} batches, {} running",
++                        device.early_lane(),
++                        metrics.early_ranges,
++                        metrics.early_bytes,
++                        metrics.early_batches,
++                        metrics.early_batches_running
++                    );
++                },
++            );
++        }
++    }
++
++    fn put(buffer: &Buffer, first: u32) {
++        let contents = buffer.contents().expect("a Shared buffer").cast::<u32>();
++        for index in 0..WORDS {
++            // SAFETY: the buffer is alive, 256 bytes long, and no GPU work uses it.
++            unsafe {
++                contents
++                    .as_ptr()
++                    .add(index)
++                    .write_volatile(first + index as u32)
++            };
++        }
++    }
++
++    fn run(first: u32) -> Vec<u32> {
++        (0..WORDS as u32).map(|index| first + index).collect()
++    }
++
++    /// `count` words from `first`.
++    fn bytes(first: u32, count: usize) -> Vec<u8> {
++        (0..count as u32)
++            .flat_map(|index| (first + index).to_le_bytes())
++            .collect()
++    }
++
++    /// Both operands of a dispatch from `set_bytes`, one of them now and then longer than a
++    /// chunk, over enough command buffers that chunks come round again.
++    #[test]
++    fn every_device_dispatches_over_set_bytes_short_and_long() {
++        each_forced(|name, _, device| {
++            let mut arena = Arena::new(&device);
++            let out = arena.buffer();
++            let state = add(&device);
++            let queue = device.new_command_queue(4).expect("a queue");
++            for round in 0..300u32 {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
++                    .expect("an encoder");
++                encoder.set_compute_pipeline_state(&state).expect("a state");
++                let long = match round % 7 {
++                    0 => 3 * crate::ring::CHUNK as usize / 4 + 5,
++                    _ => WORDS,
++                };
++                encoder.set_bytes(&bytes(round, WORDS), 0).expect("bytes");
++                encoder
++                    .set_bytes(&bytes(2 * round, long), 1)
++                    .expect("bytes");
++                encoder.set_buffer(Some(&out), 0, 2).expect("a buffer");
++                encoder
++                    .dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])
++                    .expect("a dispatch");
++                encoder.end_encoding();
++                ran(name, &command_buffer);
++                let expected: Vec<u32> = (0..WORDS as u32).map(|i| 3 * round + 2 * i).collect();
++                assert_eq!(words(&out), expected, "{name}: round {round}");
++            }
++            assert!(device.counters().metrics().early_ranges >= 300, "{name}");
++        });
++    }
++
++    /// A draw whose positions and colours are `set_vertex_bytes` data.
++    #[test]
++    fn every_device_draws_from_set_bytes() {
++        let library = examples();
++        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        each_forced(|name, _, device| {
++            let state = state(name, &device, &d);
++            let queue = device.new_command_queue(2).expect("a queue");
++            let color = target(
++                &device,
++                PixelFormat::RGBA8Unorm,
++                TextureUsage::RENDER_TARGET,
++            );
++            let positions = floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]);
++            for round in 0..8u8 {
++                let shade = f32::from(round * 30) / 255.0;
++                let colors = floats(&[shade, 0.0, 1.0, 1.0].repeat(3));
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                encoder.set_render_pipeline_state(&state).expect("a state");
++                encoder.set_vertex_bytes(&positions, 0).expect("bytes");
++                encoder.set_vertex_bytes(&colors, 1).expect("bytes");
++                encoder
++                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
++                    .expect("a draw");
++                encoder.end_encoding();
++                ran(name, &command_buffer);
++                let texels = read(&color, 4);
++                assert_eq!(texels.len(), (SIDE * SIDE * 4) as usize, "{name}");
++                for texel in texels.chunks(4) {
++                    assert_eq!(texel, [round * 30, 0, 255, 255], "{name}: round {round}");
++                }
++            }
++        });
++    }
++
++    /// Two command buffers encoded on a thread each, enqueued in one order and committed from
++    /// both threads at once.
++    #[test]
++    fn every_device_runs_command_buffers_committed_from_two_threads() {
++        each_forced(|name, _, device| {
++            let mut arena = Arena::new(&device);
++            let outs = [arena.buffer(), arena.buffer()];
++            let state = add(&device);
++            let queue = device.new_command_queue(4).expect("a queue");
++            for round in 0..100u32 {
++                let pair = [(); 2].map(|()| queue.command_buffer().expect("a command buffer"));
++                for command_buffer in &pair {
++                    command_buffer.enqueue().expect("an enqueue");
++                }
++                let start = Barrier::new(2);
++                std::thread::scope(|scope| {
++                    for (k, (command_buffer, out)) in pair.iter().zip(&outs).enumerate() {
++                        let (start, state) = (&start, &state);
++                        scope.spawn(move || {
++                            let first = 1000 * round + 500 * k as u32;
++                            let mut encoder = (command_buffer
++                                .compute_command_encoder(DispatchType::Serial))
++                            .expect("an encoder");
++                            encoder.set_compute_pipeline_state(state).expect("a state");
++                            encoder.set_bytes(&bytes(first, WORDS), 0).expect("bytes");
++                            encoder.set_bytes(&bytes(0, WORDS), 1).expect("bytes");
++                            encoder.set_buffer(Some(out), 0, 2).expect("a buffer");
++                            encoder
++                                .dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])
++                                .expect("a dispatch");
++                            encoder.end_encoding();
++                            start.wait();
++                            command_buffer.commit().expect("a commit");
++                        });
++                    }
++                });
++                for (k, (command_buffer, out)) in pair.iter().zip(&outs).enumerate() {
++                    finished(name, command_buffer);
++                    assert_eq!(command_buffer.error(), None, "{name}");
++                    let first = 1000 * round + 500 * k as u32;
++                    let expected: Vec<u32> = (0..WORDS as u32).map(|i| first + 2 * i).collect();
++                    assert_eq!(words(out), expected, "{name}: round {round}");
++                }
++            }
++        });
++    }
++
++    fn copy<'a>(source: &'a Buffer, destination: &'a Buffer, length: u64) -> EarlyCopy<'a> {
++        EarlyCopy {
++            source,
++            source_offset: 0,
++            destination,
++            destination_offset: 0,
++            length,
++        }
++    }
++
++    /// Copies are in place for the command buffers committed after their call, in the calls'
++    /// order where they meet, a chain within one call included, and their buffers outlive the
++    /// consumer's handles.
++    #[test]
++    fn every_device_copies_early_in_order_and_keeps_the_buffers() {
++        each_forced(|name, _, device| {
++            let mut arena = Arena::new(&device);
++            let out = arena.buffer();
++            let queue = device.new_command_queue(4).expect("a queue");
++            let done = || {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                fill(&command_buffer, &arena_word(&device), 1);
++                ran(name, &command_buffer);
++            };
++            for round in 0..50u32 {
++                let base = 1000 * round;
++                let (first, second) = (arena.buffer(), arena.buffer());
++                let (middle, last) = (arena.buffer(), arena.buffer());
++                put(&first, base);
++                put(&second, base + 500);
++                put(&middle, 7);
++                let whole = [copy(&first, &out, 256)];
++                assert_eq!(device.copy_early(&whole).ok(), Some(true), "{name}");
++                let over = EarlyCopy {
++                    source_offset: 128,
++                    destination_offset: 64,
++                    length: 64,
++                    ..copy(&second, &out, 64)
++                };
++                let chain = [over, copy(&out, &middle, 256), copy(&middle, &last, 256)];
++                assert_eq!(device.copy_early(&chain).ok(), Some(true), "{name}");
++                // The queued copies keep their buffers.
++                drop((first, second, middle));
++                done();
++                let mut expected = run(base);
++                for (at, word) in expected[16..32].iter_mut().enumerate() {
++                    *word = base + 500 + 32 + at as u32;
++                }
++                assert_eq!(words(&out), expected, "{name}: round {round}");
++                assert_eq!(words(&last), expected, "{name}: round {round}");
++            }
++            let same = EarlyCopy {
++                destination_offset: 4,
++                ..copy(&out, &out, 8)
++            };
++            assert!(matches!(
++                device.copy_early(&[same]),
++                Err(Error::Refused(Refusal::BufferCopyOverlap { .. }))
++            ));
++            let past = [copy(&out, &out, 260)];
++            assert!(matches!(
++                device.copy_early(&past),
++                Err(Error::Refused(Refusal::BufferCopyRange { .. }))
++            ));
++            // One left queued goes at the teardown.
++            let (a, b) = (arena.buffer(), arena.buffer());
++            assert_eq!(
++                device.copy_early(&[copy(&a, &b, 256)]).ok(),
++                Some(true),
++                "{name}"
++            );
++        });
++    }
++
++    /// A buffer the consumer let go of is freed by the next command buffer made after its copy
++    /// ran, with no further early copy.
++    #[test]
++    fn every_device_drops_the_kept_buffers_without_another_early_copy() {
++        each_forced(|name, _, device| {
++            let mut arena = Arena::new(&device);
++            let (source, destination) = (arena.buffer(), arena.buffer());
++            let word = arena_word(&device);
++            let kept = std::sync::Arc::downgrade(source.object());
++            let copied = device.copy_early(&[copy(&source, &destination, 256)]);
++            assert_eq!(copied.ok(), Some(true), "{name}");
++            drop((source, destination));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
++            loop {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                fill(&command_buffer, &word, 1);
++                ran(name, &command_buffer);
++                if kept.upgrade().is_none() {
++                    break;
++                }
++                assert!(std::time::Instant::now() < limit, "{name}: still kept");
++                std::thread::sleep(std::time::Duration::from_millis(1));
++            }
++        });
++    }
++
++    /// A mirrored block whose host half found no room in the ring's type goes to the Shared type
++    /// as a whole block: one with an address. Only where the two types differ.
++    #[test]
++    fn every_device_spills_a_mirrored_table_to_a_block_with_an_address() {
++        use std::sync::atomic::Ordering::Relaxed;
++        for early in LANES {
++            each_device_with(
++                || forced(early),
++                |name, _, device| {
++                    let place = crate::own_buffer::OwnKind::IndexTable(IndexTable::TexelSwizzles);
++                    device.core().stands.fail_own[place.place()].store(1, Relaxed);
++                    match index_tables::address(device.core(), IndexTable::TexelSwizzles) {
++                        Ok(address) => {
++                            assert_ne!(address, 0, "{name}");
++                            assert_eq!(device.counters().metrics().ring_spills, 1, "{name}");
++                        }
++                        Err(error) => {
++                            assert!(error.is_out_of_device_memory(), "{name}: {error}");
++                            println!("{name}: skipped, the ring's type is the Shared type");
++                        }
++                    }
++                },
++            );
++        }
++    }
++
++    fn arena_word(device: &Device) -> Buffer {
++        Arena::new(device).buffer()
++    }
++
++    #[test]
++    fn a_device_without_the_lane_copies_nothing_early() {
++        each_device_with(
++            || forced(Early::Off),
++            |name, _, device| {
++                let mut arena = Arena::new(&device);
++                let (a, b) = (arena.buffer(), arena.buffer());
++                assert_eq!(device.early_lane(), EarlyLane::Off, "{name}");
++                assert_eq!(
++                    device.copy_early(&[copy(&a, &b, 4)]).ok(),
++                    Some(false),
++                    "{name}"
++                );
++            },
++        );
++    }
++
++    /// The first words of an index table's device side, read back by the GPU.
++    fn table(name: &str, device: &Device, which: IndexTable) -> Vec<u32> {
++        let out = Arena::new(device).buffer();
++        let from = (device.core().arrays.tables.buffer(which)).expect("the table");
++        let (to, offset) = out.device_range();
++        let queue = device.new_command_queue(1).expect("a queue");
++        let command_buffer = queue.command_buffer().expect("a command buffer");
++        command_buffer
++            .record_for_test(&[&out], |device, command| {
++                let region = [ash::vk::BufferCopy {
++                    src_offset: 0,
++                    dst_offset: offset,
++                    size: 256,
++                }];
++                // SAFETY: the command buffer is recording; both ranges lie in their buffers.
++                unsafe { device.cmd_copy_buffer(command, from, to, &region) };
++            })
++            .expect("a copy");
++        ran(name, &command_buffer);
++        words(&out)
++    }
++
++    /// An index table's entries are on the device for what is committed after they are written;
++    /// and the comparison finds one written without its announcement.
++    #[test]
++    fn every_device_mirrors_index_tables_and_finds_an_unannounced_write() {
++        for early in LANES {
++            each_device_with(
++                || forced(early),
++                |name, _, device| {
++                    let which = IndexTable::TexelSwizzles;
++                    index_tables::address(device.core(), which).expect("the table");
++                    let tables = &device.core().arrays.tables;
++                    for round in 0..20u32 {
++                        tables.write(which, round % 4, 100 + round);
++                        let got = table(name, &device, which);
++                        assert_eq!(got[(round % 4) as usize], 100 + round, "{name}");
++                    }
++                    assert_eq!(device.counters().metrics().early_unannounced, 0, "{name}");
++                    tables.write_unannounced(which, 9, 5);
++                    let got = table(name, &device, which);
++                    assert_eq!(got[9], 0, "{name}: nothing copied it");
++                    assert_eq!(device.counters().metrics().early_unannounced, 1, "{name}");
++                },
++            );
++        }
++    }
++}
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/indirect.rs b/crates/metal2vulkan-runtime/src/tests/indirect.rs
+--- a/crates/metal2vulkan-runtime/src/tests/indirect.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/tests/indirect.rs	2026-12-30 05:48:07
+@@ -153,6 +153,7 @@
+ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
+     Draws {
+         constant_data: Vec::new(),
++        extents: Vec::new(),
+         buffers: Vec::new(),
+         textures: Vec::new(),
+         queried: Vec::new(),
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs	2026-12-30 05:48:06
+@@ -92,6 +92,7 @@
+ mod driver_bugs;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod dynamic;
++mod early;
+ mod early_stages;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod encoded_ahead;
+diff -ruN a/crates/metal2vulkan-runtime/src/tests/storage_alias.rs b/crates/metal2vulkan-runtime/src/tests/storage_alias.rs
+--- a/crates/metal2vulkan-runtime/src/tests/storage_alias.rs	2026-12-30 05:47:50
++++ b/crates/metal2vulkan-runtime/src/tests/storage_alias.rs	2026-12-30 05:48:05
+@@ -402,7 +402,7 @@
+             }
+             PixelFormat::BGRA10XR | PixelFormat::BGRA10XRSRGB => {
+                 let form = ExtendedRange::Bgra10 { srgb: true };
+-                let c = |v, alpha| match format == PixelFormat::BGRA10XRSRGB && !alpha {
++                let c = |v, alpha: bool| match format == PixelFormat::BGRA10XRSRGB && !alpha {
+                     true => u64::from(form.write_code(v, false).expect("XR code")) << 6,
+                     false => xr(v, alpha) << 6,
+                 };

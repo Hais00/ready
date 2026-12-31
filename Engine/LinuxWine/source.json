@@ -1,0 +1,290 @@
+{
+  "host": {
+    "git": "https://github.com/metalsharp/MetalSharp-Wine.git",
+    "commit": "39293bbe308cb8cde174c5da47e5c6455b60d810",
+    "license": "GPL-3.0-only",
+    "fexSubmodule": "cc150725ed463d01cd406384272c7eee31807926",
+    "fexLicense": "MIT",
+    "networkPolicySHA256": "fb0dce488629bda12f08192da0c5133032f5794bc2404010d61c168c8bc610f8"
+  },
+  "resident": {
+    "abi": 2,
+    "pageSize": 4096,
+    "fexGit": "https://github.com/Zagrios/FEX.git",
+    "patchLicense": "MIT (FEX and fexdarwin), GPL-3.0-only (LKD)",
+    "patches": {
+      "fex-resident.patch": "0863c98d3816e2e82671e055f78946971156fe2b8a99010b4768b127c033375b",
+      "fex-entry-points.patch": "83fa75041bf3ba12fcf265deb42c3fb6eb0517a545ca4b84c22c0d5e5d3f86ab",
+      "fexdarwin-resident.patch": "ef2f55b0b358c7fd5db86001c22d60a75bea5409387ef851f34e8a0f02933c88",
+      "fexdarwin-hardware-tso.patch": "eb598f09c55b4c060d3aa08f182c67f90dff2e50ae0e4903bae508220978cc62",
+      "lkd-resident.patch": "5bade03942bf8ab0e9e37db6739c39965f8de0b178ab99d2b0288b3303f68199",
+      "lkd-alias.patch": "2e38c0a5229caf6e82e2a1c5350f8d03ff5c87bdeb5c0f8f571a9dff6dbc1aeb",
+      "lkd-open-failure-trace.patch": "901a921ae467ac99406126bae2f377e85618f8a4943888035b3dc72f6eb89968",
+      "lkd-folder-names.patch": "9ad8ef42c0b55540258ed409110b302287be1135477522962f71ffb59efa273d",
+      "lkd-shared-memory.patch": "835928260eff6c96a30467015b51d0831d3a2597ece500cc7cd143ffba060e50",
+      "fexdarwin-stall-log.patch": "be6e667ec05ce444ad0d38ae4bd9de9fda57a78db41529e917e993c2119a9b75"
+    }
+  },
+  "spirvReference": {
+    "git": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+    "commit": "04f10f650d514df88b76d25e83db360142c7b174",
+    "path": "include/spirv/unified1/spirv.core.grammar.json",
+    "sha256": "508e6677e27b0b58eac8395aa49a90ac1766a8d392c247a0aba7b03f4fdd85b9",
+    "license": "MIT",
+    "use": "Unmodified interface reference for SPIR-V addressing modes, capabilities and opcodes. No source or grammar bundled."
+  },
+  "wine": {
+    "git": "https://github.com/Zagrios/voile-wine.git",
+    "commit": "d532071ce42d17229c8ec09b9d71616c98bac6d5",
+    "license": "LGPL-2.1-or-later"
+  },
+  "wineMono": {
+    "version": "10.4.1",
+    "url": "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-10.4.1/wine-mono-10.4.1-x86.tar.xz",
+    "sha256": "a16606ef0724202e6a6848ece6e0cbba64d11e2f11aefe744af1d93c6d9f99bb",
+    "source": "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-10.4.1/wine-mono-10.4.1-src.tar.xz",
+    "sourceSHA256": "128e335396689e466dff5e1aa0770a714dbe3d16397fc4ddbb8a80999c67323b",
+    "license": "Per-component terms in LICENSES/third-party/wine-mono/COPYING",
+    "noticeSHA256": "0265443ffc97c9450dbcf402c2430bf9fe87d7a6c92d5d7684fcecfe749bf75d"
+  },
+  "winePreview": {
+    "wine": {
+      "git": "https://github.com/wine-mirror/wine.git",
+      "commit": "42c95e676ec8d00245af5839d39ba330dc6576d0",
+      "license": "LGPL-2.1-or-later",
+      "overlay": {
+        "drivers": [
+          "dlls/wineobelisk.drv",
+          "dlls/wineobeliskaudio.drv",
+          "dlls/nptunix",
+          "dlls/winebus.sys/bus_obelisk.c",
+          "dlls/winebus.sys/obelisk_input_protocol.h"
+        ],
+        "patchSHA256": "ded4fdeccee92cab9d1dda132efc78abe11ef87a436fc0755dbd1fd468be0586",
+        "sourceFiles": {
+          "configure.ac": "46937b83c70a7ef30ba13d12095747e038bde1ab080e461ff71a27b89664abe5",
+          "dlls/mmdevapi/main.c": "6fe2e4b6ff9f8302ca1ef7c844ae16a8af8a2689ef79190717539154a1184a86",
+          "dlls/nptunix/Makefile.in": "1ddf2ed75e5e2960fd929ba6ca20040249472b1228356e072145063013a46e80",
+          "dlls/nptunix/npt_display.h": "aadf62e1a49d52d7973e296fddaebca4c720df8049641b11bedf7990269ea3fb",
+          "dlls/nptunix/npt_display_wsd.c": "98a998e7666b5a92fe5db028f15339503c819303c2eff93d1960e57605357add",
+          "dlls/nptunix/npt_unix.c": "b61a47655d1417050b6b1dafe774fc20f585ea6f952dc95e68203be5ba1c4c23",
+          "dlls/nptunix/npt_unix_internal.h": "59ddd6df5dd34d69136b8981f25dd5cb967fcfcd78c27f62c59ae7279e9aab02",
+          "dlls/nptunix/npt_unix_virtgpu_none.c": "b1d7154bbc95f2eb255dee501278435237058dbe454515172261f272cc93fb97",
+          "dlls/nptunix/npt_unix_wsi_wsd.c": "213374e064563fcd9fd772292bd0e019fbf9b76298e6a0fefb964bdc67ad8f1c",
+          "dlls/nptunix/npt_unixlib.h": "af843877433c23bae369ec40f071e12502226160ace3cc7f6892cbfecce49d8e",
+          "dlls/nptunix/nptunix.spec": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "dlls/nptunix/nptunix_pe.c": "5311e2b750149b60c2dffcf6e3d1197d6a39bf1a1a1d50b9bc349c10197de1b4",
+          "dlls/nptunix/wsd_protocol.h": "6082d7506ef1cb5601c7f1089d68b9dcb8a6cd8117f48403ce09ab37d8959400",
+          "dlls/nsiproxy.sys/ndis.c": "0ddf6446cb0ba4ed7fff0d77b2ee8009d0963134893f0e0ab81dd57803e6967b",
+          "dlls/ntdll/unix/process.c": "a6d17caf61dbef118136cf965e728430a3453c85f3169cbcf184f52872e65c2b",
+          "dlls/ntdll/unix/signal_x86_64.c": "43cd73b7d7f79eb62ced478e361059a7a06dd592904cc92a765fd439d4505ee4",
+          "dlls/ntdll/unix/unix_private.h": "844cd088204ec89a27d29d0f217289fe18a1c59c1f620820f3f9653539dd3c3a",
+          "dlls/ntdll/unix/virtual.c": "7c4fda312529d262c11e4f091b590968d720ea0e08a4db1c1b5e7b06b58bd591",
+          "dlls/winebus.sys/Makefile.in": "f416affaa1bf6d745780424f95563cd109cb6ef5b75429878eccf0e51b074ca6",
+          "dlls/winebus.sys/bus_iohid.c": "60e79906d47c44cf08746146e724a3d6041847a3f9943b3fc0fde34ce33b9654",
+          "dlls/winebus.sys/bus_obelisk.c": "e05a58b356c62d02fc0bd4e2bbdf903eb197510fc6a92d2a90a105bd62e92e10",
+          "dlls/winebus.sys/main.c": "bccc2cd94bee4ae3aaa389ae42cfdd39e0cbb632c10aeb42081ea8252cfc8416",
+          "dlls/winebus.sys/obelisk_input_protocol.h": "f57a581168fec09eba156cd736d86f85e4c709a06f33864f18307985de793265",
+          "dlls/winebus.sys/unix_private.h": "31329e3ae4656cc7dc763405edf30ca6b564815d01f9a902e019482d7a43b004",
+          "dlls/winebus.sys/unixlib.c": "3e2946a21810dd4aef517d72a6bf8f31f27a63e08c9f71122646b1ce5cc2a4e6",
+          "dlls/winebus.sys/unixlib.h": "26748bdaaba840802824544ee806ad9afe44335fb6251220a2f80a8e9ac64d5b",
+          "dlls/wineobelisk.drv/Makefile.in": "ad6802bec0f9b77544bee84546c6dc210afa06400cecea5816b0ad067e9fd83a",
+          "dlls/wineobelisk.drv/dllmain.c": "0683fc3587c94af457f419af0466aab3f8d83e0252e06bc4dc68121be678d10d",
+          "dlls/wineobelisk.drv/obelisk.c": "54669695009e8817b68b38b9f4d6db2082619612db7827c50b22aafaa04dd7c2",
+          "dlls/wineobelisk.drv/unixlib.h": "ad21258837571376f56723ef9696b602959ad3d46866f73a57e57b50228d7223",
+          "dlls/wineobelisk.drv/wsd_protocol.h": "ab9ad9063830d556bddc4d74b34c8cfb8f455bc6696e8bbd37dcada831e6bc22",
+          "dlls/wineobeliskaudio.drv/Makefile.in": "3d235bbf5983433cda10ad24d22bcfc74522c0176f83e277acd4a4efdebae27c",
+          "dlls/wineobeliskaudio.drv/obeliskaudio.c": "a607f0326f2418599d3966144cd5c800ce6aed4d5041fc01b434e91496c19c6e",
+          "dlls/wineobeliskaudio.drv/wsd_protocol.h": "0988b74f3dca0fe1f5e064bca041ed692e9249ec4eba5424b352ec2415fd55c2",
+          "include/wine/asm.h": "aae79acfc05ff3e18da1427ad52a3f723b09416edb87d9d584f88103da7fd427",
+          "server/mapping.c": "7115fe10f1d52723f10fddc0f6f22e7874ceb3d8ffc3835833c714cc6e195414",
+          "dlls/ntdll/loader.c": "c8a9907934015d5cacd472aaf92c2cb7d72af7e13ea8bae799750433ac10b3f1",
+          "dlls/ntdll/ntdll.spec": "ce979e1fa6a60821d00a6b6fdcb3a76fbb89280180f3d891c294f93f6d428d97",
+          "dlls/ntdll/unix/file.c": "2738e2301b83b502ae709343b5578fcb24c46a8e808c5ee6797bdb4161211ebf",
+          "dlls/ntdll/unix/loader.c": "dceaa09397d03fc5c826580b93c3764313064a4fa057959c04278c7264efa284",
+          "dlls/ntdll/unixlib.h": "110cf895fc5e11e11b4271fc88139a77521f3fafee9d665adf4cc08c00dba2b3",
+          "include/winternl.h": "446a54cb497b2772d2008651e9b378f94fd6df777d8afecd8888368dad391340",
+          "dlls/ntdll/Makefile.in": "75035f17946f02a0c52350cc52f7772f8c5fe778472a74d8553ac62c42eadfb3",
+          "dlls/ntdll/unix/obelisk_hid.c": "e1656761a4ce45022666b148e59dc39ce59db2e4c4bacb5e34cf46fed82092aa",
+          "dlls/ntdll/unix/server.c": "77d5b589fa4507d9b59a68cfb0fe5c45bf379a62022ca6500ae3ebce4e0b2643",
+          "include/Makefile.in": "19fc35a9b923912c50eca8bc55e79df6195f57f389432be198b78bb5e090a8e7",
+          "include/wine/obelisk_hid.h": "dbb572d9ec40b54944d2fd34c286454fade7e987323dc63a8e4d2876aa48ef80"
+        },
+        "eacExportPatchSHA256": "8a2b26f37cfda14484d1a866c91d8fdef5dbf5bb7649531f091107dbc5aad5f3",
+        "nativeSyscallPatchSHA256": "e5528e158046d4044885c547bcf69232c4eecebcd414bd14948cb1b7f5c75a0f",
+        "exeBasePatchSHA256": "16e7c6e2a194ad0c9750c6788e1ba5a03589452c91d303af873c1ad0178363c6",
+        "obeliskFastHidPatchSHA256": "43820115bc1643e0074f9e9035349f5cd60f53b3c14c61afba916a421944869c",
+        "memoryQueryPatchSHA256": "3f499b45b5d4a84df3236e495b7f0f922d7578c10956fa81ce318c58499f3b32"
+      }
+    },
+    "mono": {
+      "version": "11.3.0",
+      "url": "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-11.3.0/wine-mono-11.3.0-x86.tar.xz",
+      "sha256": "54a1b0111c3fe4b785eae688af94d27e64995707ad648b6fee8000381b80d298",
+      "source": "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-11.3.0/wine-mono-11.3.0-src.tar.xz",
+      "sourceSHA256": "9f4f03285fbeed484980efbb1eba1c19069244aea401d2ff1585e3990782edf7",
+      "license": "Per-component terms in LICENSES/third-party/wine-mono/COPYING",
+      "noticeSHA256": "0265443ffc97c9450dbcf402c2430bf9fe87d7a6c92d5d7684fcecfe749bf75d"
+    },
+    "driversSource": {
+      "git": "https://github.com/Zagrios/voile-wine.git",
+      "commit": "d532071ce42d17229c8ec09b9d71616c98bac6d5",
+      "license": "LGPL-2.1-or-later"
+    },
+    "configureSHA256": "97e4be060e6a4ac4823ca93bbb0f1e955b00102e92b9f1354fbcba702014946c",
+    "symcryptLicenseSHA256": "ad0cf28f3381ca9bb0bf101d127402d44c17bfa0991e1a00bff7ae6679e9dada"
+  },
+  "buildTools": {
+    "zig": {
+      "url": "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz",
+      "sha256": "b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489"
+    },
+    "llvm-mingw": {
+      "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20260922/llvm-mingw-20260922-ucrt-macos-universal.tar.xz",
+      "sha256": "52e5f5a7b131021d0c39a37a38fa380a1da7885cd04bd61afd0cd4ecfb8bc1f3"
+    }
+  },
+  "testRoot": {
+    "image": "docker.io/library/debian:trixie-20261123-slim",
+    "platform": "linux/amd64",
+    "manifest": "sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d",
+    "layer": "sha256:40748add9f4f6f944f334cbfc286590d6e93f60fb06f6ee7ffa1b894080ad861"
+  },
+  "clientReceiptSHA256": "843051a54c1f3faf44e2bd8f4652eea27ccc01cd57ac25551fc672ce84c4f765",
+  "tlsReceiptSHA256": "8d6f241cef9ea937fc69388e3976fb6cea1a9b222b47f34b69284b475821d654",
+  "tlsPackages": {
+    "libgnutls30t64": {
+      "version": "3.8.9-3+deb13u4",
+      "url": "https://deb.debian.org/debian/pool/main/g/gnutls28/libgnutls30t64_3.8.9-3+deb13u4_amd64.deb",
+      "sha256": "18a8bdfd91c7e3bcb01719d55a2b56849c7160b34f1f52b1c4fdfdd41bf1352b",
+      "size": 1469024
+    },
+    "libgnutls28-dev": {
+      "version": "3.8.9-3+deb13u4",
+      "url": "https://deb.debian.org/debian/pool/main/g/gnutls28/libgnutls28-dev_3.8.9-3+deb13u4_amd64.deb",
+      "sha256": "f7048cead574f6142449a3b4089b042a42372a6b76d900324156ae97dbeb08ed",
+      "size": 1410552
+    },
+    "libidn2-0": {
+      "version": "2.3.8-2",
+      "url": "https://deb.debian.org/debian/pool/main/libi/libidn2/libidn2-0_2.3.8-2_amd64.deb",
+      "sha256": "90b039bcdc4578f8e1c4935adf8dbb525e36a164deefdbbb8c45bac347d48278",
+      "size": 109096
+    },
+    "libp11-kit0": {
+      "version": "0.25.5-3",
+      "url": "https://deb.debian.org/debian/pool/main/p/p11-kit/libp11-kit0_0.25.5-3_amd64.deb",
+      "sha256": "784bf2063e166c8bc851a32623b74ebd85c499043a9d57c5bbd64fa63447f45a",
+      "size": 425240
+    },
+    "libtasn1-6": {
+      "version": "4.20.0-2+deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/libt/libtasn1-6/libtasn1-6_4.20.0-2+deb13u1_amd64.deb",
+      "sha256": "23fec6e06583ce2bad9b2c04c9b485e90440e259b1abf8677cd80d3ce60831ad",
+      "size": 50112
+    },
+    "libunistring5": {
+      "version": "1.3-2",
+      "url": "https://deb.debian.org/debian/pool/main/libu/libunistring/libunistring5_1.3-2_amd64.deb",
+      "sha256": "6dd3490bef06ea1096f32d10766b7e016cf579bfae8451d1b7df15ce05b8aa46",
+      "size": 476768
+    },
+    "libffi8": {
+      "version": "3.4.8-2",
+      "url": "https://deb.debian.org/debian/pool/main/libf/libffi/libffi8_3.4.8-2_amd64.deb",
+      "sha256": "0ebdc340de33333639c3c63874cd4b15ac2e83dfa1ef3053b7eefaf4919f4f68",
+      "size": 24144
+    },
+    "ca-certificates": {
+      "version": "20250419+deb13u1",
+      "url": "https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20250419+deb13u1_all.deb",
+      "sha256": "c10585ac22c7f617a73d394eea29ba71d0356f350ae973b19043d1b017f80f54",
+      "size": 160720
+    }
+  },
+  "testVulkanLoader": {
+    "libvulkan1": {
+      "url": "https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_amd64.deb",
+      "sha256": "f47da79cd140264fe21cceb08bc87a71bc7fec05819e4a421f3f518d21101a37",
+      "size": 130128
+    },
+    "libvulkan-dev": {
+      "url": "https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan-dev_1.4.309.0-1_amd64.deb",
+      "sha256": "8d329d465e16168afff58b1bd0dd6db46aac2cc3f56054a481b25a04e90b345a",
+      "size": 1556388
+    }
+  },
+  "graphics": {
+    "url": "https://github.com/Zagrios/Voile/releases/download/v26.3.0-27/voile-v26.3.0-27.tar.xz",
+    "sha256": "0af43dc4b6ae310e3007ca34af5cc0816bd0db5a454eece8b2cc6451146f66af",
+    "source": "https://github.com/Zagrios/Voile/tree/01b094a5c679fcf0456697d91ae956c25da31fc5",
+    "neptune": "https://github.com/Zagrios/neptune/tree/8dbe6c045f819fbfcd9d374f0fb88f884095b346",
+    "dxmt": "https://github.com/Zagrios/dxmt/tree/93c5f1634a93d1a94b23e302cd156891e57db694",
+    "licenses": [
+      "GPL-3.0-only",
+      "MIT",
+      "LGPL-2.1-or-later"
+    ],
+    "files": {
+      "licenses/linux/dxmt-COPYING.LIB.txt": "e237fa56668030e928551ddd60f05df5fe957f75eab874bbd017e085ed722e7c",
+      "licenses/linux/dxmt-source.txt": "979da7f1080f1f85397d52041abb4dd120f4315fc72931d0a75b305de0e65332",
+      "licenses/linux/dxmt.txt": "b87c35aef7b2cf14de854118ca55ce5c4b284c85b5f002421fb8d46d868c2d17",
+      "licenses/linux/libepoxy.txt": "8d5144666f9c4df9bbd69b8900086d5979259152a1060421cdcc0fb9061a1c12",
+      "licenses/linux/mesa.rst": "0d1a0472ecc81830e75c20d59b0ea02841e3db21255e0ebad97ab682c54d6615",
+      "licenses/linux/virglrenderer.txt": "3b32caf16e2402c2aff2b716858713f3e1feded85c25e71bf829816ee5009402",
+      "licenses/wine.txt": "e237fa56668030e928551ddd60f05df5fe957f75eab874bbd017e085ed722e7c",
+      "linux/graphics/bin/virgl_test_server": "53510feb9c205ead364258913075e22d55b336f88fab74577688e16a7ec3b958",
+      "linux/graphics/dxmt-native.framework/Versions/A/dxmt-native": "974389618f566f485654c4820662a3862887b474ae2f00bc45b072291c4661a5",
+      "linux/graphics/lib/libepoxy.0.dylib": "79d6c63bffa23a3794d72a6d48bfed2e81d04224a0dfff0531ac46c2dc2ada91",
+      "linux/graphics/lib/libvirglrenderer.1.dylib": "cf2bad022b158f2cae6441637499bfbdc846478e5b627a175b75d8d124fc56f8",
+      "linux/graphics/libexec/virgl_render_server": "53838ea3831053949e12d9cf99a4d1bcc996e77421434efc30f2c7a23457b3ad",
+      "linux/windows/d3d11.dll": "e90efc6fddd1552222310a9197d11c4185bf401bdb8e09764d6814a48833b124",
+      "linux/windows/dxgi.dll": "763f8dd1c23466804a8de2f36aa02b669eb2c885fcbe45d55b707a72be29a0da"
+    }
+  },
+  "apple": {
+    "abi": 1,
+    "neptune": {
+      "url": "https://codeload.github.com/Zagrios/neptune/tar.gz/8dbe6c045f819fbfcd9d374f0fb88f884095b346",
+      "ref": "8dbe6c045f819fbfcd9d374f0fb88f884095b346",
+      "sha256": "edf73069e3703c5cd0dc67548a896a3f7e57d47b5fe3b4f5d48f72279002d6ed",
+      "license": "GPL-3.0-only, MIT upstream components"
+    },
+    "epoxy": {
+      "url": "https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.10.tar.xz",
+      "ref": "1.5.10",
+      "sha256": "072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623",
+      "license": "MIT with third-party notices"
+    },
+    "patches": {
+      "neptune-apple.patch": "4746f28ed71943ed80f7594574827a4406bb9eab0f4eb1a65a44545e13bf3b87"
+    }
+  },
+  "arm64": {
+    "target": "aarch64-linux-gnu",
+    "patchLicense": "MIT (fexdarwin), GPL-3.0-only (LKD)",
+    "loaderLicenseSHA256": "f34a779f56b36d22b20e1b990d23e583a6a7ca071331925fa46156441c77a1ee",
+    "patches": {
+      "lkd-arm64.patch": "0e637a52c5a1c95287db687b96e59ddcfda4ab2c39ec13949ab957458feef6c5"
+    },
+    "engine": {
+      "git": "https://github.com/lioncash/dynarmic.git",
+      "commit": "a41c380246d3d9f9874f0f792d234dc0cc17c180",
+      "license": "0BSD",
+      "bundled": {
+        "fmt": "MIT with optional exception",
+        "mcl": "MIT",
+        "oaknut": "MIT",
+        "robin-map": "MIT"
+      },
+      "patches": {
+        "dynarmic-lkd.patch": "91285cc79a5865c098a5a88a2cedbb3da3bb1ba1a473a8015ed15ef5dc157345"
+      }
+    },
+    "boost": {
+      "url": "https://archives.boost.io/release/1.88.0/source/boost_1_88_0.tar.bz2",
+      "sha256": "46d9d2c06637b219270877c9e16155cbd015b6dc84349af064c088e9b5b12f7b",
+      "license": "BSL-1.0"
+    }
+  }
+}

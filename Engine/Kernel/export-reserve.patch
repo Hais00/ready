@@ -1,0 +1,344 @@
+diff --git a/arch/lkl/include/asm/export.h b/arch/lkl/include/asm/export.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/include/asm/export.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_EXPORT_H
++#define _ASM_LKL_EXPORT_H
++
++/*
++ * A part of RAM whose pages the host may map into another process. It is off
++ * unless lkl_export= gives it a size. Only a task with a scope allocates here,
++ * and only for driver buffers. A 2 MiB chunk never serves two scopes at once,
++ * and the host gives it a new memory object before it serves the next one.
++ */
++#include <linux/gfp_types.h>
++
++struct page;
++extern unsigned long lkl_export_start, lkl_export_end;
++/* Set by the host before lkl_init(). Returns 0 when [address, +size) has no
++ * DMA registration left and reads as new zero pages. */
++extern int (*lkl_export_renew)(unsigned long address, unsigned long size);
++
++void lkl_export_reserve(void);
++struct page *lkl_export_alloc(gfp_t gfp, unsigned int order);
++/* A strict scope takes driver buffers from the reserve or not at all. */
++#define LKL_EXPORT_STRICT 0x80000000u
++bool lkl_export_refuse(gfp_t gfp);
++void lkl_export_free(struct page *page, unsigned int order);
++
++static inline bool lkl_export_page(const struct page *page)
++{
++	unsigned long address;
++
++	if (likely(!lkl_export_end))
++		return false;
++	address = (unsigned long)page_address(page);
++	return address >= lkl_export_start && address < lkl_export_end;
++}
++#endif
+diff --git a/arch/lkl/include/asm/thread_info.h b/arch/lkl/include/asm/thread_info.h
+--- a/arch/lkl/include/asm/thread_info.h
++++ b/arch/lkl/include/asm/thread_info.h
+@@ -34,6 +34,7 @@
+ 	bool dead;
+ 	lkl_thread_t tid;
+ 	struct task_struct *prev_sched;
++	unsigned int export_scope; /* asm/export.h, never inherited */
+ 	unsigned long stackend;
+ };
+ 
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -51,6 +51,7 @@
+ 
+ 	ti->flags = org_ti->flags;
+ 	ti->preempt_count = org_ti->preempt_count;
++	ti->export_scope = 0;
+ }
+ 
+ static void kill_thread(struct thread_info *ti)
+diff --git a/arch/lkl/mm/Makefile b/arch/lkl/mm/Makefile
+--- a/arch/lkl/mm/Makefile
++++ b/arch/lkl/mm/Makefile
+@@ -3,5 +3,5 @@
+ 
+ obj-y = bootmem.o
+ obj-$(CONFIG_KASAN) += kasan.o
+-obj-$(CONFIG_MMU) += mmu_mem.o
++obj-$(CONFIG_MMU) += mmu_mem.o export.o
+ obj-$(CONFIG_LKL_MMU_KUNIT_TEST) += mmu_test.o
+\ No newline at end of file
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -3,6 +3,7 @@
+ #include <linux/mm.h>
+ #include <linux/export.h>
+ #include <linux/swap.h>
++#include <asm/export.h>
+ #include <asm/host_ops.h>
+ 
+ unsigned long memory_start, memory_end;
+@@ -57,6 +58,9 @@
+ 
+ 	empty_zero_page = memblock_alloc(PAGE_SIZE, PAGE_SIZE);
+ 	memset(empty_zero_page, 0, PAGE_SIZE);
++#ifdef CONFIG_MMU
++	lkl_export_reserve();
++#endif
+ 
+ 	zones_max_pfn[ZONE_NORMAL] = max_low_pfn;
+ 	free_area_init(zones_max_pfn);
+diff --git a/arch/lkl/mm/export.c b/arch/lkl/mm/export.c
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/mm/export.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/bitmap.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/moduleparam.h>
++#include <linux/sizes.h>
++#include <linux/spinlock.h>
++#include <asm/export.h>
++#include <asm/thread_info.h>
++
++#define CHUNK_PAGES	(SZ_2M >> PAGE_SHIFT)
++#define BUSY		U32_MAX
++
++struct export_chunk {
++	DECLARE_BITMAP(used, CHUNK_PAGES);
++	u32 scope;	/* 0 free, BUSY while the host renews it */
++	u32 last;	/* the scope that had it. Scopes are never used twice. */
++};
++
++unsigned long lkl_export_start, lkl_export_end;
++int (*lkl_export_renew)(unsigned long address, unsigned long size);
++
++static unsigned long export_bytes __initdata;
++static struct export_chunk *chunks;
++static unsigned long chunk_count, renewed, held, missed;
++static DEFINE_SPINLOCK(export_lock);
++
++static int __init export_setup(char *str)
++{
++	export_bytes = ALIGN_DOWN(memparse(str, NULL), SZ_2M);
++	return 0;
++}
++early_param("lkl_export", export_setup);
++
++/* Called once all of RAM is in memblock and before the zones exist. */
++void __init lkl_export_reserve(void)
++{
++	phys_addr_t base;
++
++	if (!export_bytes || !lkl_export_renew)
++		return;
++	base = memblock_phys_alloc_range(export_bytes, SZ_2M, memblock_start_of_DRAM() + SZ_128M,
++					 memblock_end_of_DRAM());
++	chunk_count = export_bytes / SZ_2M;
++	chunks = base ? memblock_alloc(chunk_count * sizeof(*chunks), SMP_CACHE_BYTES) : NULL;
++	if (!chunks) {
++		pr_err("lkl: no room for %lu bytes of exportable memory\n", export_bytes);
++		if (base)
++			memblock_phys_free(base, export_bytes);
++		return;
++	}
++	lkl_export_start = (unsigned long)__va(base);
++	lkl_export_end = lkl_export_start + export_bytes;
++	pr_info("lkl: %lu MiB of RAM can be exported\n", export_bytes >> 20);
++}
++
++static int __init export_init(void)
++{
++	unsigned long address;
++
++	for (address = lkl_export_start; address < lkl_export_end; address += PAGE_SIZE) {
++		struct page *page = virt_to_page((void *)address);
++
++		__ClearPageReserved(page);
++		set_page_count(page, 0);
++	}
++	return 0;
++}
++pure_initcall(export_init);
++
++static struct page *take(struct export_chunk *chunk, unsigned int order)
++{
++	unsigned long at = bitmap_find_next_zero_area(chunk->used, CHUNK_PAGES, 0, 1UL << order,
++						      (1UL << order) - 1);
++
++	if (at >= CHUNK_PAGES)
++		return NULL;
++	bitmap_set(chunk->used, at, 1U << order);
++	return virt_to_page((void *)(lkl_export_start + (chunk - chunks) * SZ_2M + at * PAGE_SIZE));
++}
++
++/* Driver buffers only. NVIDIA asks for them with __GFP_ACCOUNT, the TTM pool of
++ * amdgpu with GFP_USER (__GFP_HARDWALL); both add __GFP_RETRY_MAYFAIL. Page
++ * tables and slabs never do, so they stay out of exportable chunks. */
++static bool export_buffer(gfp_t gfp)
++{
++	return (gfp & __GFP_RETRY_MAYFAIL) && (gfp & (__GFP_ACCOUNT | __GFP_HARDWALL));
++}
++
++/* No common RAM for a buffer of a strict scope: TTM tries a smaller order. */
++bool lkl_export_refuse(gfp_t gfp)
++{
++	return lkl_export_end && (current_thread_info()->export_scope & LKL_EXPORT_STRICT) &&
++	       export_buffer(gfp) && in_task();
++}
++
++struct page *lkl_export_alloc(gfp_t gfp, unsigned int order)
++{
++	u32 scope = current_thread_info()->export_scope;
++	struct page *page = NULL;
++	unsigned long flags, i;
++
++	if (!lkl_export_end || !scope || !export_buffer(gfp) || !in_task() ||
++	    (1UL << order) > CHUNK_PAGES)
++		return NULL;
++	spin_lock_irqsave(&export_lock, flags);
++	for (i = 0; i < chunk_count && !page; i++)
++		if (chunks[i].scope == scope)
++			page = take(&chunks[i], order);
++	/* The same scope may have its own memory back as it was. */
++	for (i = 0; i < chunk_count && !page; i++)
++		if (!chunks[i].scope && chunks[i].last == scope) {
++			chunks[i].scope = scope;
++			page = take(&chunks[i], order);
++		}
++	for (i = 0; i < chunk_count && !page; i++) {
++		if (chunks[i].scope)
++			continue;
++		/* The host may call the PCI driver here, like a DMA unmap. */
++		chunks[i].scope = BUSY;
++		spin_unlock_irqrestore(&export_lock, flags);
++		if (lkl_export_renew(lkl_export_start + i * SZ_2M, SZ_2M)) {
++			spin_lock_irqsave(&export_lock, flags);
++			chunks[i].scope = 0;	/* still held, ask again later */
++			held++;
++			continue;
++		}
++		spin_lock_irqsave(&export_lock, flags);
++		renewed++;
++		chunks[i].scope = chunks[i].last = scope;
++		page = take(&chunks[i], order);
++	}
++	if (!page)
++		missed++;
++	spin_unlock_irqrestore(&export_lock, flags);
++	return page;
++}
++
++/* The caller already ran free_pages_prepare(). */
++void lkl_export_free(struct page *page, unsigned int order)
++{
++	unsigned long offset = (unsigned long)page_address(page) - lkl_export_start;
++	struct export_chunk *chunk = &chunks[offset / SZ_2M];
++	unsigned long flags;
++
++	spin_lock_irqsave(&export_lock, flags);
++	bitmap_clear(chunk->used, offset % SZ_2M / PAGE_SIZE, 1U << order);
++	if (bitmap_empty(chunk->used, CHUNK_PAGES))
++		chunk->scope = 0;
++	spin_unlock_irqrestore(&export_lock, flags);
++}
++
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "lkl_export."
++
++/* Writing sets the scope of the calling task only. */
++static int scope_set(const char *value, const struct kernel_param *param)
++{
++	u32 scope;
++	int error = kstrtou32(value, 0, &scope);
++
++	if (error || scope == BUSY)
++		return error ?: -EINVAL;
++	current_thread_info()->export_scope = scope;
++	return 0;
++}
++
++static int scope_get(char *buffer, const struct kernel_param *param)
++{
++	return sysfs_emit(buffer, "%u\n", current_thread_info()->export_scope);
++}
++static const struct kernel_param_ops scope_ops = { .set = scope_set, .get = scope_get };
++module_param_cb(scope, &scope_ops, NULL, 0600);
++
++static int state_get(char *buffer, const struct kernel_param *param)
++{
++	unsigned long flags, i, used = 0, pages = 0;
++
++	spin_lock_irqsave(&export_lock, flags);
++	for (i = 0; i < chunk_count; i++) {
++		used += !!chunks[i].scope;
++		pages += bitmap_weight(chunks[i].used, CHUNK_PAGES);
++	}
++	spin_unlock_irqrestore(&export_lock, flags);
++	return sysfs_emit(buffer, "chunks=%lu used=%lu pages=%lu renewed=%lu held=%lu missed=%lu\n",
++			  chunk_count, used, pages, renewed, held, missed);
++}
++static const struct kernel_param_ops state_ops = { .get = state_get };
++module_param_cb(state, &state_ops, NULL, 0400);
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -56,6 +56,9 @@
+ #include <linux/cacheinfo.h>
+ #include <linux/pgalloc_tag.h>
+ #include <asm/div64.h>
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++#include <asm/export.h>
++#endif
+ #include "internal.h"
+ #include "shuffle.h"
+ #include "page_reporting.h"
+@@ -2649,6 +2652,13 @@
+ 	unsigned long pfn = page_to_pfn(page);
+ 	int migratetype;
+ 
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++	if (lkl_export_page(page)) {
++		if (free_pages_prepare(page, order))
++			lkl_export_free(page, order);
++		return;
++	}
++#endif
+ 	if (!pcp_allowed_order(order)) {
+ 		__free_pages_ok(page, order, FPI_NONE);
+ 		return;
+@@ -2703,6 +2713,12 @@
+ 
+ 		if (!free_pages_prepare(&folio->page, order))
+ 			continue;
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++		if (lkl_export_page(&folio->page)) {
++			lkl_export_free(&folio->page, order);
++			continue;
++		}
++#endif
+ 		/*
+ 		 * Free orders not handled on the PCP directly to the
+ 		 * allocator.
+@@ -4737,6 +4753,15 @@
+ 	 */
+ 	gfp = current_gfp_context(gfp);
+ 	alloc_gfp = gfp;
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++	page = lkl_export_alloc(gfp, order);
++	if (page) {
++		prep_new_page(page, order, gfp, 0);
++		return page;
++	}
++	if (lkl_export_refuse(gfp))
++		return NULL;
++#endif
+ 	if (!prepare_alloc_pages(gfp, order, preferred_nid, nodemask, &ac,
+ 			&alloc_gfp, &alloc_flags))
+ 		return NULL;

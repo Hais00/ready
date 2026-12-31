@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+// Qt composites the usual sRGB UI and extended sRGB video into RGBA16F.
+// Convert once at output, retaining negative wide-gamut components until
+// the gamut transform. The output follows the negotiated framebuffer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene;
+layout(std430, binding = 1) writeonly buffer Scanout { uint words[]; };
+
+layout(std140, binding = 2) uniform OutputColor {
+    uint depth, hdr, space, flags; // ordered dither, then red in low bits
+} outputColor;
+
+vec3 linearSRGB(vec3 value)
+{
+    vec3 a = abs(value);
+    return sign(value) * mix(pow((a+0.055)/1.055, vec3(2.4)), a/12.92, lessThanEqual(a, vec3(0.04045)));
+}
+
+// 8x8 ordered thresholds. An identical value for all channels keeps
+// neutral ramps neutral and a fixed pattern prevents idle-frame shimmer.
+float threshold(uvec2 p)
+{
+    uint cell = 0u;
+    for (uint i = 0u; i < 3u; ++i) {
+        uint x = (p.x >> i) & 1u, y = (p.y >> i) & 1u;
+        cell = (cell << 2) | ((x ^ y) << 1) | y;
+    }
+    return (float(cell) + 0.5) / 64.;
+}
+
+vec3 signalFor(vec3 rgb)
+{
+    // D65 matrices, in column-major order. Never clip extended sRGB
+    // values before converting to the requested primaries.
+    if (outputColor.space == 2u)
+        rgb = mat3(0.822462,0.033194,0.017083, 0.177538,0.966806,0.072397, 0.,0.,0.910520) * rgb;
+    else if (outputColor.space == 3u)
+        rgb = mat3(0.627404,0.069097,0.016391, 0.329283,0.919540,0.088013, 0.043313,0.011363,0.895596) * rgb;
+    if (outputColor.hdr != 0u) {
+        vec3 p = pow(clamp(203. * rgb, 0., 1000.) / 10000., vec3(2610./16384.));
+        return pow((3424./4096. + (2413./128.) * p) / (1. + (2392./128.) * p), vec3(2523./32.));
+    }
+    rgb = clamp(rgb, 0., 1.);
+    if (outputColor.space == 3u)
+        return mix(1.0993 * pow(rgb,vec3(0.45)) - 0.0993, 4.5 * rgb, lessThan(rgb,vec3(0.0181)));
+    return mix(1.055 * pow(rgb,vec3(1./2.4)) - 0.055, 12.92 * rgb, lessThanEqual(rgb,vec3(0.0031308)));
+}
+
+void main()
+{
+    ivec2 size = textureSize(scene, 0), pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec3 rgb = linearSRGB(texelFetch(scene, pixel, 0).rgb);
+    uint bits = outputColor.depth;
+    float levels = float((1u << bits) - 1u);
+    float t = (outputColor.flags & 1u) != 0u ? threshold(uvec2(pixel)) : 0.5;
+    uvec3 code = uvec3(floor(clamp(signalFor(rgb), 0., 1.) * levels + t));
+    // DRM XB30/AB30 have R in the low ten bits. XR30/AR30 use B.
+    if ((outputColor.flags & 2u) != 0u) code = code.bgr;
+    uint opaque = bits == 10u ? 0xc0000000u : 0xff000000u;
+    words[pixel.y * size.x + pixel.x] = opaque | (code.r << (2u * bits)) | (code.g << bits) | code.b;
+}

@@ -1,0 +1,168 @@
+From: Ready maintainers
+Subject: Prefer GPU-only resources on a small private local heap
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://github.com/HansKristian-Work/vkd3d-proton.git
+Revision: 16ff748bd71a8662ac993fdf66f79370357608c4
+
+Ready hides CPU access to local memory across an external link. A second,
+small private heap can still serve GPU-only resources. Leaving it unused
+can put CPU-written command data across that link instead. Use a bounded
+share of the heap, respecting each resource's type mask and falling back
+to the original allocator on failure.
+
+Keep the upstream notices in each file. Original authors include Philip
+Rebohle for Valve Corporation, Józef Kucia and Conor McCarthy for CodeWeavers.
+
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -869,6 +869,7 @@
+ {
+     VkDeviceMemory vk_memory;
+     uint32_t vk_memory_type;
++    bool local_window_reserved;
+     VkDeviceSize size;
+ };
+
+@@ -4722,6 +4723,10 @@
+     VkDeviceSize rebar_current;
+
+     bool has_gpu_upload_heap;
++
++    uint32_t local_window_mask;
++    VkDeviceSize local_window_limit;
++    VkDeviceSize local_window_bytes;
+
+     /* Only used for debug logging. */
+     VkDeviceSize type_current[VK_MAX_MEMORY_TYPES];
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -11041,6 +11041,47 @@
+     return true;
+ }
+
++/* Ready can expose a small local heap as device-only. Keep space
++ * available for other users. Never steer CPU uploads, UMA allocations,
++ * public host-visible heaps or multi-instance heaps here. */
++static void vkd3d_memory_info_init_local_window(struct vkd3d_memory_info *info,
++        const struct vkd3d_memory_topology *topology, const struct d3d12_device *device)
++{
++    const VkPhysicalDeviceMemoryProperties *props = &device->memory_properties;
++    uint32_t heap, i, mask = 0;
++    VkDeviceSize size;
++
++    info->local_window_mask = 0;
++    info->local_window_bytes = 0;
++    info->local_window_limit = 0;
++    if (topology->device_local_heap_count != 2 || vkd3d_memory_topology_is_uma_like(topology))
++        return;
++
++    for (heap = 0; heap < props->memoryHeapCount; ++heap)
++    {
++        if (heap == topology->largest_device_local_heap_index ||
++                props->memoryHeaps[heap].flags != VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++            continue;
++
++        size = props->memoryHeaps[heap].size;
++        if (size < (128ull << 20) || size > topology->largest_device_local_heap_size / 8)
++            return;
++
++        for (i = 0; i < props->memoryTypeCount; ++i)
++        {
++            if (props->memoryTypes[i].heapIndex != heap)
++                continue;
++            if (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++                return;
++            if (props->memoryTypes[i].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++                mask |= 1u << i;
++        }
++        info->local_window_mask = mask;
++        info->local_window_limit = min(size / 2, 128ull << 20);
++        return;
++    }
++}
++
+ static void vkd3d_memory_info_init_budgets(struct vkd3d_memory_info *info,
+         const struct vkd3d_memory_topology *topology,
+         struct d3d12_device *device)
+@@ -11148,6 +11189,7 @@
+     info->descriptor_heap_memory_properties =
+             vkd3d_memory_info_descriptor_heap_memory_properties(&topology, device);
+     vkd3d_memory_info_init_budgets(info, &topology, device);
++    vkd3d_memory_info_init_local_window(info, &topology, device);
+     info->has_used_gpu_upload_heap = 0;
+
+     if (pthread_mutex_init(&info->budget_lock, NULL) != 0)
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -897,6 +897,14 @@
+     }
+ }
+
++static void vkd3d_release_local_window(struct vkd3d_memory_info *info, VkDeviceSize size)
++{
++    pthread_mutex_lock(&info->budget_lock);
++    assert(info->local_window_bytes >= size);
++    info->local_window_bytes -= size;
++    pthread_mutex_unlock(&info->budget_lock);
++}
++
+ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_device_memory_allocation *allocation)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -910,6 +918,8 @@
+     }
+
+     VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
++    if (allocation->local_window_reserved)
++        vkd3d_release_local_window(&device->memory_info, allocation->size);
+     rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
+
+     if (rebar_budget || VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
+@@ -1155,6 +1165,7 @@
+     if (vr != VK_SUCCESS)
+         return E_OUTOFMEMORY;
+
++    allocation->local_window_reserved = false;
+     allocation->vk_memory_type = allocate_info.memoryTypeIndex;
+     allocation->size = size;
+     return S_OK;
+@@ -1165,7 +1176,36 @@
+         void *pNext, bool respect_budget, struct vkd3d_device_memory_allocation *allocation)
+ {
+     const VkMemoryPropertyFlags optional_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++    struct vkd3d_memory_info *info = &device->memory_info;
++    uint32_t local_types = type_mask & info->local_window_mask;
+     HRESULT hr;
++
++    /* Only use compatible device-only types. Prefer medium allocations
++     * so one large heap cannot monopolize the window. Reserve under the
++     * existing lock, but never hold it over a Vulkan call. */
++    if (local_types && type_flags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT &&
++            size >= (2ull << 20) && size <= info->local_window_limit / 2)
++    {
++        bool fits;
++
++        pthread_mutex_lock(&info->budget_lock);
++        fits = size <= info->local_window_limit - info->local_window_bytes;
++        if (fits)
++            info->local_window_bytes += size;
++        pthread_mutex_unlock(&info->budget_lock);
++
++        if (fits)
++        {
++            hr = vkd3d_try_allocate_device_memory(device, size, type_flags,
++                    local_types, pNext, respect_budget, allocation);
++            if (SUCCEEDED(hr))
++            {
++                allocation->local_window_reserved = true;
++                return hr;
++            }
++            vkd3d_release_local_window(info, size);
++        }
++    }
+
+     hr = vkd3d_try_allocate_device_memory(device, size, type_flags,
+             type_mask, pNext, respect_budget, allocation);

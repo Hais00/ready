@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>ready</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.ready.launcher</string>
+	<key>CFBundleName</key>
+	<string>ready</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>GCSupportsGameMode</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.games</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSSupportsGameMode</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Ready aggiunge alle registrazioni il suono dei giochi e delle app web che avvia. Il microfono e le altre app non vengono registrati.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Ready usa il Bluetooth per collegare controller, cuffie, tastiere e mouse dal suo pannello. Cerca i dispositivi vicini solo mentre il pannello è aperto.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Ready richiede il consenso per le funzioni fotocamera dei giochi. La configurazione dei permessi non apre la fotocamera.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Ready e i giochi avviati accedono a Documenti per configurazioni e salvataggi.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>Ready richiede la localizzazione per mostrare i nomi delle reti Wi-Fi vicine e della rete attiva.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Ready richiede la localizzazione per mostrare i nomi delle reti Wi-Fi vicine e della rete attiva.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Ready usa la rete locale per le funzionalità LAN dei giochi e la ricerca dei dispositivi supportati.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Ready richiede il consenso per i giochi con chat vocale o funzioni microfono. La configurazione dei permessi non apre il microfono.</string>
+</dict>
+</plist>

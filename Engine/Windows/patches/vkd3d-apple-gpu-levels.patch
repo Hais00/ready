@@ -1,0 +1,38 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9821,16 +9821,21 @@
+     const VkPhysicalDeviceFeatures *features = &device->device_info.features2.features;
+     const struct vkd3d_vulkan_info *vk_info = &device->vk_info;
+     struct d3d12_caps *caps = &device->d3d12_caps;
++    bool tiled_resources;
+ 
+     caps->max_feature_level = D3D_FEATURE_LEVEL_11_0;
+ 
++    /* KosmicKrisp has no sparse images yet. Games ask for the level to start and for the tier before
++     * they create a tiled resource, so the level does not wait for them; the tier stays unsupported. */
++    tiled_resources = caps->options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2 ||
++            device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP;
++
+     if (caps->options.OutputMergerLogicOp && features->vertexPipelineStoresAndAtomics &&
+             vk_info->device_limits.maxPerStageDescriptorStorageBuffers >= D3D12_UAV_SLOT_COUNT &&
+             vk_info->device_limits.maxPerStageDescriptorStorageImages >= D3D12_UAV_SLOT_COUNT)
+         caps->max_feature_level = D3D_FEATURE_LEVEL_11_1;
+ 
+-    if (caps->max_feature_level >= D3D_FEATURE_LEVEL_11_1 &&
+-            caps->options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2 &&
++    if (caps->max_feature_level >= D3D_FEATURE_LEVEL_11_1 && tiled_resources &&
+             caps->options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2 &&
+             caps->options.TypedUAVLoadAdditionalFormats)
+         caps->max_feature_level = D3D_FEATURE_LEVEL_12_0;
+@@ -9972,6 +9977,11 @@
+                         device->device_info.vulkan_1_2_properties.shaderDenormPreserveFloat32;
+             }
+         }
++
++        /* Metal always flushes them, and says so by not offering a choice. A shader that asks for
++         * the other behavior gets this one: no reason to refuse everything after SM 6.0. */
++        if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP)
++            denorm_behavior = true;
+ 
+         if (denorm_behavior)
+         {

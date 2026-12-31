@@ -1,0 +1,8 @@
+{
+  "llvm-mingw": {
+    "description": "PE cross compilers (aarch64, arm64ec, i686) for Wine's Windows side and FEX",
+    "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-macos-universal.tar.xz",
+    "file": "llvm-mingw-20261202-ucrt-macos-universal.tar.xz",
+    "sha256": "cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa"
+  }
+}

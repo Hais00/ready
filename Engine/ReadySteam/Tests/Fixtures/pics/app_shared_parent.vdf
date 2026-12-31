@@ -1,0 +1,30 @@
+"appinfo"
+{
+	"appid"		"220"
+	"common"
+	{
+		"name"		"Steamworks Common Redistributables"
+		"type"		"Tool"
+		"oslist"		"windows"
+	}
+	"depots"
+	{
+		"228981"
+		{
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"999999999999999999"
+					"size"		"104857600"
+					"download"		"52428800"
+				}
+			}
+		}
+	}
+}

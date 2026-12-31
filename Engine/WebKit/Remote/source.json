@@ -1,0 +1,32 @@
+{
+  "@svta/cml-id3": {
+    "version": "1.0.6",
+    "license": "Apache-2.0",
+    "url": "https://registry.npmjs.org/@svta/cml-id3/-/cml-id3-1.0.6.tgz",
+    "sha256": "afc4eee2189755f13e8448c8b3e3d80b04196e590a63396dfc15c00160d5f179"
+  },
+  "eventemitter3": {
+    "version": "5.0.4",
+    "license": "MIT",
+    "url": "https://registry.npmjs.org/eventemitter3/-/eventemitter3-5.0.4.tgz",
+    "sha256": "21d4a36175672b9e6640c39a68613af73f9a4c47a4a4da39993e8cd085564eb6"
+  },
+  "hls.js": {
+    "version": "1.7.5",
+    "license": "Apache-2.0",
+    "url": "https://registry.npmjs.org/hls.js/-/hls.js-1.7.5.tgz",
+    "sha256": "abcddc768851c45d70afb3edade9b3e5a2307e2d8380232446b0d51073e1a14e"
+  },
+  "mp4box": {
+    "version": "2.6.0",
+    "license": "BSD-3-Clause",
+    "url": "https://registry.npmjs.org/mp4box/-/mp4box-2.6.0.tgz",
+    "sha256": "d5c0f7d88fe910df9f478efa85eddcf9aaf20a952b9c7c602e3835d9aeaa5406"
+  },
+  "url-toolkit": {
+    "version": "2.2.5",
+    "license": "Apache-2.0",
+    "url": "https://registry.npmjs.org/url-toolkit/-/url-toolkit-2.2.5.tgz",
+    "sha256": "88709aef71d9a9c2d2d4b42f3531181b101f35bdbdd76a295437c4eede36752e"
+  }
+}

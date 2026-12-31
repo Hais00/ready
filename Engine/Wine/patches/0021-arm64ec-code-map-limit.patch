@@ -1,0 +1,23 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, https://gitlab.winehq.org/wine/wine.git
+Based on revision 42c95e676ec8d00245af5839d39ba330dc6576d0.
+ARM64EC signal handling routines, Copyright 1999, 2005, 2023 Alexandre Julliard
+
+An error in macOS code that ARM64EC code called directly is unwound without
+unwind data, so any value can come up as the next pc. RtlIsEcCode() read its
+map past the end for one above the user address space: that second error was
+dispatched the same way, until the stack was full and the process hung.
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1471,6 +1471,9 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
+ {
+     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+     ULONG_PTR page = ptr / page_size;
++
++    /* The map ends with the user address space, and unwinding code without unwind data gives any value. */
++    if (ptr >> 47) return FALSE;
+     return (map[page / 64] >> (page & 63)) & 1;
+ }
+ 

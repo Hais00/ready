@@ -1,0 +1,175 @@
+SPDX-License-Identifier: GPL-3.0-only
+Voile-LKD, Zagrios and contributors
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810 (branch source/lkd, from Zagrios/voile-lkd)
+Apply after lkd-resident.patch. Ready: scope GPU host mappings to their owner.
+
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -342,4 +342,7 @@
+ void mm_watch_lock(void);                /* recursive; before the VMA lock, never across guest code, */
+ void mm_watch_unlock(void);              /* ops->invalidate_code or a copy that may hit a watched page */
++int ready_mm_borrowed(uint64_t start, uint64_t end);
++void ready_mm_reset_aliases(int fork_child);
++int ready_lkd_alias(uint64_t a, uint64_t size, void *source, int attach);
+ void ready_mm_forget(uint64_t start, uint64_t end); /* under the watch lock */
+ int mm_watched(uint64_t host_page_gva);
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -191,4 +191,5 @@
+     struct mm_inval iv = { 0 };
+     mm_lock(mm);
++    ready_mm_reset_aliases(0);
+     mm_unmap_locked(mm, mm_win.g_lo, mm_win.g_hi, &iv);
+     mm_unlock(mm);
+@@ -249,4 +250,5 @@
+     struct mm_inval iv = { 0 };
+     mm_lock(mm);
++    ready_mm_reset_aliases(0);
+     mm_unmap_locked(mm, mm_win.g_lo, mm_win.g_hi, &iv);
+     mm->start_brk = mm->brk = 0;
+@@ -564,4 +566,5 @@
+ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *iv)
+ {
++    if (ready_mm_borrowed(start, end)) return -LX_EBUSY;
+     if (start >= end) return 0;
+     mm_vma *v = vt_first_end_after(&mm->vt, start);
+@@ -848,4 +851,5 @@
+ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, struct mm_inval *iv)
+ {
++    if (ready_mm_borrowed(start, end)) return -LX_EBUSY;
+     mm_vma *v = vt_find(&mm->vt, start);
+     if (!v) return -LX_ENOMEM;
+@@ -1580,4 +1584,5 @@
+     struct mm_inval iv = { 0 };
+     mm_lock(mm);
++    ready_mm_reset_aliases(1);
+     mm_shm_fork_child(mm);
+     for (mm_vma *v = vt_first(&mm->vt); v;) {
+diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
+--- a/lkd/src/mm/sys.c
++++ b/lkd/src/mm/sys.c
+@@ -522,4 +522,5 @@
+     int err = 0, unmapped = 0;
+     mm_lock(mm);
++    if (ready_mm_borrowed(start, end)) { mm_unlock(mm); return -LX_EBUSY; }
+     if (b == LX_MADV_POPULATE_READ || b == LX_MADV_POPULATE_WRITE) {
+         for (uint64_t cur = start; cur < end && !err;) {
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -267,4 +267,8 @@
+     int r;
+     mm_lock(mm);
++    if (addr > UINT64_MAX - old_len || ready_mm_borrowed(addr, addr + (old_len ? old_len : 1))) {
++        mm_unlock(mm);
++        return -LX_EBUSY;
++    }
+     mm_vma *v = vt_find(&mm->vt, addr);
+     if (!v) { ret = -LX_EFAULT; goto out; }
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -198,4 +198,94 @@
+ }
+ 
++#include <string.h>
++#include <unistd.h>
++/* Private Vulkan mappings. The native source comes from the owner's
++ * vkMapMemory only. Never accept a native address on the guest wire.
++ * Entries are protected by the owning mm lock. A GPU without memory of its
++ * own shares every allocation that a game maps, so there can be thousands. */
++struct ready_alias { uint64_t start, end; void *source; };
++static struct ready_alias aliases[8192]; /* by address, none overlaps another */
++static unsigned alias_count;
++
++/* The first one that ends after this address. */
++static unsigned alias_after(uint64_t a)
++{
++    unsigned low = 0, high = alias_count;
++    while (low < high) {
++        const unsigned middle = (low + high) / 2;
++        if (aliases[middle].end > a) high = middle;
++        else low = middle + 1;
++    }
++    return low;
++}
++
++int ready_mm_borrowed(uint64_t a, uint64_t b)
++{
++    const unsigned i = alias_after(a);
++    return i < alias_count && aliases[i].start < b;
++}
++
++static int replace_anon(uint64_t a, uint64_t size)
++{
++    return mmap(mm_h(a), size, PROT_READ | PROT_WRITE,
++                MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) != MAP_FAILED;
++}
++
++void ready_mm_reset_aliases(int fork_child)
++{
++    /* Mach does not inherit these aliases. Give a fork child private zero
++     * pages in their place before any guest threads can resume. At exec or
++     * mm destruction the entire guest window is about to be unmapped. */
++    if (fork_child) {
++        for (unsigned i = 0; i < alias_count; ++i)
++            if (!replace_anon(aliases[i].start, aliases[i].end - aliases[i].start)) _exit(125);
++    }
++    alias_count = 0;
++}
++
++int ready_lkd_alias(uint64_t a, uint64_t size, void *source, int attach)
++{
++    lkd_task *task = lkd_current();
++    lkd_mm *mm = task ? task->mm : NULL;
++    if (!mm && !attach && !mm_win.owner && !alias_count) return 1;
++    uintptr_t src = (uintptr_t)source;
++    if (!mm || mm != mm_win.owner || mm_hps != 4096 || mm_win.identity || !src || !size ||
++        !in_window(a) || a < mm_win.min_addr || size > mm_win.g_hi - a || src > UINT64_MAX - size ||
++        ((src | a | size) & 4095) ||
++        (src < mm_win.host_lo + mm_win.size && src + size > mm_win.host_lo)) return 0;
++    int result = 0;
++    mm_lock(mm);
++    mm_watch_lock();
++    mrw_rdlock(&mm->vlock);
++    const unsigned i = alias_after(a);
++    if (!attach) {
++        if (i < alias_count && aliases[i].start == a && aliases[i].end == a + size && aliases[i].source == source &&
++            replace_anon(a, size)) {
++            memmove(aliases + i, aliases + i + 1, (--alias_count - i) * sizeof(*aliases));
++            result = 1;
++        }
++    } else if (alias_count < sizeof(aliases) / sizeof(aliases[0]) &&
++               !ready_mm_borrowed(a, a + size) && ready_private(mm, a, a + size)) {
++        vm_prot_t current = 0, maximum = 0;
++        mach_vm_address_t dst = (uintptr_t)mm_h(a);
++        const kern_return_t kr = mach_vm_remap(mach_task_self(), &dst, size, 0,
++            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), src, FALSE,
++            &current, &maximum, VM_INHERIT_NONE);
++        if (kr == KERN_SUCCESS) {
++            if (current != (VM_PROT_READ | VM_PROT_WRITE)) {
++                if (!replace_anon(a, size)) abort();
++            } else {
++                memmove(aliases + i + 1, aliases + i, (alias_count++ - i) * sizeof(*aliases));
++                aliases[i] = (struct ready_alias){a, a + size, source};
++                result = 1;
++            }
++        }
++    }
++    mrw_rdunlock(&mm->vlock);
++    mm_watch_unlock();
++    mm_unlock(mm);
++    return result;
++}
++
+ /* Verify the actual host VM as well as the Linux permission bits before
+  * telling the decoder it can skip a read. Any hole or uncertainty is dirty. */
+@@ -244,5 +334,5 @@
+     }
+     if (!w) goto out;
+-    if (!ready_private(mm, a, b)) {
++    if (ready_mm_borrowed(a, b) || !ready_private(mm, a, b)) {
+         if (op) ready_drop(w, UINT64_MAX);
+         goto out;

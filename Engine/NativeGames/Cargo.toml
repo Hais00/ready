@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "ready-native-metal"
+version = "0.1.0"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.98"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ash = { version = "=0.38.0", default-features = false, features = ["std", "loaded"] }
+metal2vulkan-runtime = { path = "../metal2vulkan/crates/metal2vulkan-runtime" }
+metal2vulkan = { path = "../metal2vulkan/crates/metal2vulkan", features = ["ash"] }
+libc = "0.2"

@@ -1,0 +1,61 @@
+diff --git a/FEXCore/Source/Interface/Core/CPUID.cpp b/FEXCore/Source/Interface/Core/CPUID.cpp
+index 0a23574..bb8d78f 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.cpp
++++ b/FEXCore/Source/Interface/Core/CPUID.cpp
+@@ -430,6 +430,15 @@ void CPUIDEmu::SetupHostHybridFlag() {
+       }
+     }
+   }
++
++  // A core FEX cannot name gets the host's own processor name, when the host reports one.
++  if (CTX->HostFeatures.CPUProductName[0]) {
++    for (auto& Data : PerCPUData) {
++      if (Data.ProductName == ProductNames::ARM_UNKNOWN) {
++        Data.ProductName = CTX->HostFeatures.CPUProductName;
++      }
++    }
++  }
+ }
+ 
+ #else
+diff --git a/FEXCore/include/FEXCore/Core/HostFeatures.h b/FEXCore/include/FEXCore/Core/HostFeatures.h
+index c25d4a4..923f4c8 100644
+--- a/FEXCore/include/FEXCore/Core/HostFeatures.h
++++ b/FEXCore/include/FEXCore/Core/HostFeatures.h
+@@ -132,6 +132,10 @@ struct HostFeatures {
+   // Also used for determining number of CPU cores for CPUID
+   fextl::vector<uint32_t> CPUMIDRs;
+ 
++  // The host's own processor name (Windows' ProcessorNameString), used as the CPUID brand
++  // string of cores whose MIDR FEX does not know (Apple Silicon under Wine on macOS has none).
++  char CPUProductName[49] {};
++
+   // The Linux PID of this process. Useful for punching through perf-top information.
+   uint32_t ProcessPID {};
+   uint32_t pad2 {};
+diff --git a/Source/Windows/Common/CPUFeatures.cpp b/Source/Windows/Common/CPUFeatures.cpp
+index 2546b6b..1b552f0 100644
+--- a/Source/Windows/Common/CPUFeatures.cpp
++++ b/Source/Windows/Common/CPUFeatures.cpp
+@@ -90,6 +90,21 @@ FEXCore::HostFeatures CPUFeatures::FetchHostFeatures(bool IsWine, FEXCore::HostF
+   uint64_t MIDR = ReadRegU64(Key, "CP 4000");
+ 
+   FEXCore::HostFeatures HostFeatures = {};
++  {
++    // FEX's own RegGetValueA (only ntdll is loaded yet) takes no flags and returns the raw UTF-16.
++    WCHAR Name[64] {};
++    DWORD Type = 0, Size = sizeof(Name) - sizeof(WCHAR);
++    if (!RegGetValueA(Key, nullptr, "ProcessorNameString", 0, &Type, Name, &Size) && Type == REG_SZ) {
++      size_t Out = 0;
++      for (size_t i = 0; i < Size / sizeof(WCHAR) && Name[i] && Out + 1 < sizeof(HostFeatures.CPUProductName); ++i) {
++        HostFeatures.CPUProductName[Out++] = Name[i] < 0x80 ? static_cast<char>(Name[i]) : '?';
++      }
++      while (Out && HostFeatures.CPUProductName[Out - 1] == ' ') {
++        --Out;
++      }
++      HostFeatures.CPUProductName[Out] = '\0';
++    }
++  }
+ 
+   for (uint32_t Idx = 0; Key; Key = OpenProcessorKey(++Idx)) {
+     // Truncate to 32-bits, top 32-bits are all reserved in MIDR

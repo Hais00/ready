@@ -1,0 +1,720 @@
+From: Ready maintainers
+Subject: Keep descriptor heaps in device memory without a CPU window to it
+SPDX-License-Identifier: Zlib
+Upstream: https://github.com/doitsujin/dxvk.git
+Revision: 83247ae03db742faee609d31619a86dcdbfe0a3e
+
+DXVK writes descriptors straight into memory that is both on the card and
+writable by the CPU. A card without that kind of memory (an NVIDIA card
+without a resizable BAR behind Ready's driver, an AMD card behind an external
+link) got its heaps in the Mac's memory instead: every descriptor a shader
+misses in its caches crossed the link, 4.2 us instead of 0.33 us.
+
+Keep the heaps in device-only memory and let the CPU write to a copy in its
+own memory. Each submission first copies the descriptors its command list
+wrote, and the samplers created since the last one, and only then runs.
+Covers descriptor heaps and descriptor buffers. Upstream's path stays in use
+when the card has memory the CPU can write, and with
+dxvk.enableDescriptorHeapUploads = False.
+
+Keep the upstream notices in each file. Original authors include Philip
+Rebohle and Joshua Ashton.
+
+diff --git a/dxvk.conf b/dxvk.conf
+index bf65586a..4bbbca7c 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -462,6 +462,20 @@
+ # dxvk.enableDescriptorBuffer = Auto
+ 
+ 
++# Controls descriptor heap location
++#
++# If enabled, descriptor heaps and descriptor buffers are placed in device memory
++# that the CPU cannot access. Descriptors are written to system memory, and are
++# copied to device memory when submitting the commands that use them.
++#
++# Supported values:
++# - Auto: Enable if there is no device memory that the CPU can write to
++# - True: Always enable
++# - False: Always disable
++
++# dxvk.enableDescriptorHeapUploads = Auto
++
++
+ # Controls image layout path
+ #
+ # Can be used to disable VK_KHR_unified_image_layouts usage on systems that
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 1a5b3ad6..48cc2d76 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -251,6 +251,19 @@ namespace dxvk {
+     // Wait for pending descriptor copies to finish
+     m_descriptorSync.synchronize();
+ 
++    // Copy descriptors to device memory as necessary. Doing this late ensures that
++    // we find all samplers that any command list submitted up to this point can use.
++    VkCommandBuffer descriptorUploadCmd = VK_NULL_HANDLE;
++
++    if (m_device->perfHints().useDescriptorHeapUploads) {
++      try {
++        descriptorUploadCmd = recordDescriptorUploads();
++      } catch (const DxvkError& e) {
++        Logger::err(e.message());
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++    }
++
+     VkResult status = VK_SUCCESS;
+ 
+     static const std::array<DxvkCmdBuffer, 2> SdmaCmdBuffers =
+@@ -297,6 +310,10 @@ namespace dxvk {
+           timelines.graphics, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+       }
+ 
++      // Upload descriptors before anything that may access them
++      if (isFirst && descriptorUploadCmd)
++        m_commandSubmission.executeCommandBuffer(descriptorUploadCmd);
++
+       // Execute transfer command buffer, if any
+       for (auto cmdBuffer : SdmaCmdBuffers) {
+         if (cmd.cmdBuffers[uint32_t(cmdBuffer)])
+@@ -312,8 +329,11 @@ namespace dxvk {
+         if ((status = m_commandSubmission.submit(m_device, transfer.queueHandle)))
+           return status;
+ 
++        // Descriptors in the heap are only visible to the stages of this wait
+         m_commandSubmission.waitSemaphore(semaphores.transfer,
+-          timelines.transfer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
++          timelines.transfer, isFirst && descriptorUploadCmd
++            ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
++            : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+       }
+ 
+       // We promise to never do weird stuff to WSI images on
+@@ -394,7 +414,7 @@ namespace dxvk {
+     // reset the descriptor range to not keep it alive for too
+     // long. Descriptor ranges are tracked when bound.
+     if (m_device->canUseDescriptorHeap() || m_device->canUseDescriptorBuffer()) {
+-      countDescriptorStats(m_descriptorRange, m_descriptorOffset);
++      finishDescriptorRange();
+ 
+       m_descriptorRange = nullptr;
+       m_descriptorHeap = nullptr;
+@@ -485,6 +505,8 @@ namespace dxvk {
+     m_cmdSubmissions.clear();
+     m_cmdSparseBinds.clear();
+ 
++    m_descriptorUploads.clear();
++
+     m_wsiSemaphores = PresenterSync();
+ 
+     // Reset actual command buffers and pools
+@@ -846,7 +868,7 @@ namespace dxvk {
+ 
+ 
+   bool DxvkCommandList::createDescriptorRange() {
+-    countDescriptorStats(m_descriptorRange, m_descriptorOffset);
++    finishDescriptorRange();
+ 
+     auto oldBaseAddress = m_descriptorRange
+       ? m_descriptorRange->getHeapInfo().gpuAddress
+@@ -932,6 +954,8 @@ namespace dxvk {
+     if (m_descriptorHeap == heap)
+       return;
+ 
++    finishDescriptorRange();
++
+     m_descriptorHeap = std::move(heap);
+     m_descriptorRange = m_descriptorHeap->getRange();
+     m_descriptorOffset = m_descriptorRange->getAllocationOffset();
+@@ -1041,6 +1065,72 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkCommandList::finishDescriptorRange() {
++    countDescriptorStats(m_descriptorRange, m_descriptorOffset);
++
++    if (m_descriptorRange) {
++      auto upload = m_descriptorRange->getUpload(m_descriptorOffset);
++
++      if (upload.size)
++        m_descriptorUploads.push_back(upload);
++    }
++  }
++
++
++  VkCommandBuffer DxvkCommandList::recordDescriptorUploads() {
++    m_device->takeSamplerDescriptorUploads(m_descriptorUploads);
++
++    if (m_descriptorUploads.empty())
++      return VK_NULL_HANDLE;
++
++    // If there is a dedicated transfer queue, this executes there, and
++    // all graphics work is going to wait for it. Otherwise, this will
++    // be the very first command buffer on the graphics queue.
++    auto vk = m_device->vkd();
++
++    VkCommandBuffer cmdBuffer = m_transferPool->getCommandBuffer(DxvkCmdBuffer::SdmaBuffer);
++
++    for (const auto& upload : m_descriptorUploads) {
++      VkBufferCopy2 region = { VK_STRUCTURE_TYPE_BUFFER_COPY_2 };
++      region.srcOffset = upload.srcOffset;
++      region.dstOffset = upload.dstOffset;
++      region.size = upload.size;
++
++      VkCopyBufferInfo2 copyInfo = { VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2 };
++      copyInfo.srcBuffer = upload.srcBuffer;
++      copyInfo.dstBuffer = upload.dstBuffer;
++      copyInfo.regionCount = 1u;
++      copyInfo.pRegions = &region;
++
++      vk->vkCmdCopyBuffer2(cmdBuffer, &copyInfo);
++    }
++
++    // Subsequent submissions may write the same sampler or range again
++    VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++
++    if (!m_device->hasDedicatedTransferQueue()) {
++      barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++      barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
++      barrier.dstAccessMask |= m_device->canUseDescriptorHeap()
++        ? VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT | VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT
++        : VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
++    }
++
++    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++    depInfo.memoryBarrierCount = 1u;
++    depInfo.pMemoryBarriers = &barrier;
++
++    vk->vkCmdPipelineBarrier2(cmdBuffer, &depInfo);
++
++    endCommandBuffer(cmdBuffer);
++    return cmdBuffer;
++  }
++
++
+   void DxvkCommandList::countDescriptorStats(
+     const Rc<DxvkResourceDescriptorRange>& range,
+           VkDeviceSize                  baseOffset) {
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 585d1c15..4c6dd3d8 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -1386,6 +1386,8 @@ namespace dxvk {
+     Rc<DxvkResourceDescriptorRange> m_descriptorRange;
+     VkDeviceSize                    m_descriptorOffset = 0u;
+ 
++    std::vector<DxvkDescriptorHeapUpload> m_descriptorUploads;
++
+     std::vector<DxvkGraphicsPipeline*> m_pipelines;
+ 
+     bool m_descriptorHeapInvalidated = false;
+@@ -1459,6 +1461,10 @@ namespace dxvk {
+ 
+     VkCommandBuffer allocateCommandBuffer(DxvkCmdBuffer type);
+ 
++    void finishDescriptorRange();
++
++    VkCommandBuffer recordDescriptorUploads();
++
+     void countDescriptorStats(
+       const Rc<DxvkResourceDescriptorRange>& range,
+             VkDeviceSize                  baseOffset);
+diff --git a/src/dxvk/dxvk_descriptor_heap.cpp b/src/dxvk/dxvk_descriptor_heap.cpp
+index 37e07ab7..9f9bf47e 100644
+--- a/src/dxvk/dxvk_descriptor_heap.cpp
++++ b/src/dxvk/dxvk_descriptor_heap.cpp
+@@ -6,17 +6,20 @@ namespace dxvk {
+   DxvkResourceDescriptorRange::DxvkResourceDescriptorRange(
+           DxvkResourceDescriptorHeap*         heap,
+           Rc<DxvkBuffer>                      gpuBuffer,
++          Rc<DxvkBuffer>                      hostBuffer,
+           VkDeviceSize                        rangeSize,
+           VkDeviceSize                        rangeIndex,
+           VkDeviceSize                        reservedSize)
+   : m_heap        (heap),
+     m_gpuBuffer   (std::move(gpuBuffer)),
++    m_hostBuffer  (std::move(hostBuffer)),
+     m_rangeOffset (rangeSize * rangeIndex + reservedSize),
+     m_rangeSize   (rangeSize),
+     m_reservedSize(reservedSize),
+     m_bufferSize  (m_gpuBuffer->info().size),
+     m_rangeInfo   (m_gpuBuffer->getSliceInfo(m_rangeOffset, m_rangeSize)) {
+-
++    if (m_hostBuffer)
++      m_rangeInfo.mapPtr = m_hostBuffer->mapPtr(m_rangeOffset);
+   }
+ 
+ 
+@@ -95,11 +98,15 @@ namespace dxvk {
+ 
+     // Create buffer and add ranges all using one slice of that new buffer
+     Rc<DxvkBuffer> buffer = createBuffer(sliceSize * SliceCount);
++    Rc<DxvkBuffer> hostBuffer = nullptr;
++
++    if (m_device->perfHints().useDescriptorHeapUploads)
++      hostBuffer = createHostBuffer(sliceSize * SliceCount);
+ 
+     DxvkResourceDescriptorRange* first = nullptr;
+ 
+     for (uint32_t i = 0u; i < SliceCount; i++) {
+-      auto& range = m_ranges.emplace_back(this, buffer, sliceSize, i, m_reservedSize);
++      auto& range = m_ranges.emplace_back(this, buffer, hostBuffer, sliceSize, i, m_reservedSize);
+ 
+       if (!first)
+         first = &range;
+@@ -125,11 +132,34 @@ namespace dxvk {
+                                       | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                       | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+ 
++    if (m_device->perfHints().useDescriptorHeapUploads) {
++      info.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      memoryFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++    }
++
+     Logger::info(str::format("Creating resource descriptor heap (", info.size >> 10u, " kB)"));
+ 
+     m_device->addStatCtr(DxvkStatCounter::DescriptorHeapSize, info.size);
+     m_device->addStatCtr(DxvkStatCounter::DescriptorHeapCount, 1u);
+-    return m_device->createBuffer(info, memoryFlags);
++
++    // The heap address is baked into command buffers, and unlike mapped
++    // buffers, those in device memory can get relocated by default.
++    Rc<DxvkBuffer> buffer = m_device->createBuffer(info, memoryFlags);
++    buffer->enableStableAddress();
++    return buffer;
++  }
++
++
++  Rc<DxvkBuffer> DxvkResourceDescriptorHeap::createHostBuffer(VkDeviceSize baseSize) {
++    DxvkBufferCreateInfo info = { };
++    info.size = baseSize + m_reservedSize;
++    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++    info.debugName = "Resource heap (host)";
++
++    return m_device->createBuffer(info,
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++      VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+   }
+ 
+ }
+diff --git a/src/dxvk/dxvk_descriptor_heap.h b/src/dxvk/dxvk_descriptor_heap.h
+index 17772e52..55a2eda2 100644
+--- a/src/dxvk/dxvk_descriptor_heap.h
++++ b/src/dxvk/dxvk_descriptor_heap.h
+@@ -24,6 +24,23 @@ namespace dxvk {
+   };
+ 
+ 
++  /**
++   * \brief Descriptor heap upload
++   *
++   * If descriptor heaps are located in device memory that the CPU cannot
++   * write to, descriptors are written to a host buffer with the same layout
++   * instead. This stores one region of that buffer that must be copied before
++   * the GPU can use the descriptors within.
++   */
++  struct DxvkDescriptorHeapUpload {
++    VkBuffer        srcBuffer     = VK_NULL_HANDLE;
++    VkBuffer        dstBuffer     = VK_NULL_HANDLE;
++    VkDeviceSize    srcOffset     = 0u;
++    VkDeviceSize    dstOffset     = 0u;
++    VkDeviceSize    size          = 0u;
++  };
++
++
+   /**
+    * \brief Resource descriptor range
+    *
+@@ -39,6 +56,7 @@ namespace dxvk {
+     DxvkResourceDescriptorRange(
+             DxvkResourceDescriptorHeap*         heap,
+             Rc<DxvkBuffer>                      gpuBuffer,
++            Rc<DxvkBuffer>                      hostBuffer,
+             VkDeviceSize                        rangeSize,
+             VkDeviceSize                        rangeIndex,
+             VkDeviceSize                        reservedSize);
+@@ -95,6 +113,30 @@ namespace dxvk {
+       return m_gpuBuffer->getSliceInfo(m_rangeOffset, m_rangeSize);
+     }
+ 
++    /**
++     * \brief Queries region that needs to be copied to the GPU buffer
++     *
++     * \param [in] baseOffset Allocation offset to start from
++     * \returns Region that covers all allocations made since the allocation
++     *    offset was equal to \c baseOffset. The size will be zero if there
++     *    are none, or if descriptors are written to the GPU buffer directly.
++     */
++    DxvkDescriptorHeapUpload getUpload(VkDeviceSize baseOffset) const {
++      DxvkDescriptorHeapUpload result = { };
++
++      if (m_hostBuffer && m_allocationOffset > baseOffset) {
++        auto hostInfo = m_hostBuffer->getSliceInfo(m_rangeOffset, m_rangeSize);
++
++        result.srcBuffer = hostInfo.buffer;
++        result.dstBuffer = m_rangeInfo.buffer;
++        result.srcOffset = hostInfo.offset + baseOffset;
++        result.dstOffset = m_rangeInfo.offset + baseOffset;
++        result.size = m_allocationOffset - baseOffset;
++      }
++
++      return result;
++    }
++
+     /**
+      * \brief Checks whether the range can service an allocation
+      *
+@@ -138,6 +180,7 @@ namespace dxvk {
+     std::atomic<uint32_t>   m_useCount = { 0u };
+ 
+     Rc<DxvkBuffer>          m_gpuBuffer = nullptr;
++    Rc<DxvkBuffer>          m_hostBuffer = nullptr;
+ 
+     VkDeviceSize            m_rangeOffset = 0u;
+     VkDeviceSize            m_rangeSize   = 0u;
+@@ -226,6 +269,8 @@ namespace dxvk {
+ 
+     Rc<DxvkBuffer> createBuffer(VkDeviceSize baseSize);
+ 
++    Rc<DxvkBuffer> createHostBuffer(VkDeviceSize baseSize);
++
+   };
+ 
+ 
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 0ac710cf..c609a8c8 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -725,10 +725,36 @@ namespace dxvk {
+                                      || m_adapter->matchesDriver(VK_DRIVER_ID_AMD_OPEN_SOURCE)
+                                      || m_adapter->matchesDriver(VK_DRIVER_ID_AMD_PROPRIETARY);
+ 
++    // If the CPU cannot write to device memory, descriptor heaps would end up in
++    // system memory, and any descriptor that is not in one of the GPU's caches
++    // needs a round trip over the bus. This is especially slow if the GPU is on
++    // an external link. Keep heaps in device memory and copy descriptors instead.
++    bool descriptorHeapUploads = !canWriteDeviceMemory();
++
++    applyTristate(descriptorHeapUploads, m_options.enableDescriptorHeapUploads);
++    hints.useDescriptorHeapUploads = descriptorHeapUploads
++      && (canUseDescriptorHeap() || canUseDescriptorBuffer());
++
+     return hints;
+   }
+ 
+ 
++  bool DxvkDevice::canWriteDeviceMemory() const {
++    constexpr VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
++                                          | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
++                                          | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++    const auto& memory = m_adapter->memoryProperties();
++
++    for (uint32_t i = 0u; i < memory.memoryTypeCount; i++) {
++      if ((memory.memoryTypes[i].propertyFlags & flags) == flags)
++        return true;
++    }
++
++    return false;
++  }
++
++
+   void DxvkDevice::recycleCommandList(const Rc<DxvkCommandList>& cmdList) {
+     m_recycledCommandLists.returnObject(cmdList);
+   }
+@@ -887,7 +913,8 @@ namespace dxvk {
+     else if (canUseDescriptorBuffer())
+       descriptorModel = "Descriptor buffer";
+ 
+-    Logger::info(str::format("Binding model: ", descriptorModel));
++    Logger::info(str::format("Binding model: ", descriptorModel,
++      m_perfHints.useDescriptorHeapUploads ? " (with uploads)" : ""));
+   }
+ 
+ }
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index a394c831..c108e4bc 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -45,6 +45,7 @@ namespace dxvk {
+     VkBool32 preferComputeMipGen        : 1;
+     VkBool32 preferDescriptorByteOffsets: 1;
+     VkBool32 preferCachedMemory         : 1;
++    VkBool32 useDescriptorHeapUploads   : 1;
+   };
+   
+   /**
+@@ -604,6 +605,17 @@ namespace dxvk {
+       return m_objects.samplerPool().getDescriptorHeapInfo();
+     }
+ 
++    /**
++     * \brief Queries sampler descriptors to copy to device memory
++     *
++     * Must only be called when submitting a command list.
++     * \param [out] uploads Upload list to append to
++     */
++    void takeSamplerDescriptorUploads(
++            std::vector<DxvkDescriptorHeapUpload>& uploads) {
++      m_objects.samplerPool().takeDescriptorUploads(uploads);
++    }
++
+     /**
+      * \brief Retreves current frame ID
+      * \returns Current frame ID
+@@ -775,6 +787,8 @@ namespace dxvk {
+ 
+     DxvkDevicePerfHints getPerfHints();
+ 
++    bool canWriteDeviceMemory() const;
++
+     void recycleCommandList(
+       const Rc<DxvkCommandList>& cmdList);
+ 
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index ed52368e..23cce633 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -9,6 +9,7 @@ namespace dxvk {
+     enableGraphicsPipelineLibrary = config.getOption<Tristate>("dxvk.enableGraphicsPipelineLibrary", Tristate::Auto);
+     enableDescriptorHeap  = config.getOption<Tristate>("dxvk.enableDescriptorHeap",   Tristate::Auto);
+     enableDescriptorBuffer = config.getOption<Tristate>("dxvk.enableDescriptorBuffer", Tristate::Auto);
++    enableDescriptorHeapUploads = config.getOption<Tristate>("dxvk.enableDescriptorHeapUploads", Tristate::Auto);
+     enableDescriptorUpdateTemplates = config.getOption<bool>("dxvk.enableDescriptorUpdateTemplates", false);
+     enableUnifiedImageLayout = config.getOption<bool> ("dxvk.enableUnifiedImageLayouts", true);
+     enableImplicitResolves = config.getOption<bool>   ("dxvk.enableImplicitResolves", true);
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index 994fa9ea..726dcb7a 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -30,6 +30,9 @@ namespace dxvk {
+     /// Enable descriptor buffer
+     Tristate enableDescriptorBuffer = Tristate::Auto;
+ 
++    /// Enable descriptor heaps in device-only memory
++    Tristate enableDescriptorHeapUploads = Tristate::Auto;
++
+     /// Enable unified image layout path
+     bool enableUnifiedImageLayout = true;
+ 
+diff --git a/src/dxvk/dxvk_sampler.cpp b/src/dxvk/dxvk_sampler.cpp
+index 8f2ecde6..a6b52e34 100644
+--- a/src/dxvk/dxvk_sampler.cpp
++++ b/src/dxvk/dxvk_sampler.cpp
+@@ -255,7 +255,7 @@ namespace dxvk {
+       }
+ 
+       VkHostAddressRangeEXT hostRange = { };
+-      hostRange.address = m_heap.buffer->mapPtr(m_heap.reservedSize + m_heap.descriptorSize * index);
++      hostRange.address = getDescriptorPtr(m_heap.descriptorOffset + m_heap.descriptorSize * index);
+       hostRange.size = m_heap.descriptorSize;
+ 
+       VkResult vr = vk->vkWriteSamplerDescriptorsEXT(vk->device(), 1u, &samplerInfo, &hostRange);
+@@ -264,13 +264,17 @@ namespace dxvk {
+         freeBorderColor(index);
+         throw DxvkError(str::format("Failed to write Vulkan sampler descriptor: ", vr));
+       }
++
++      markForUpload(index);
+     } else if (m_device->canUseDescriptorBuffer()) {
+       VkDescriptorGetInfoEXT info = { VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT };
+       info.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+       info.data.pSampler = &descriptor.samplerObject;
+ 
+       vk->vkGetDescriptorEXT(vk->device(), &info, m_heap.descriptorSize,
+-        m_heap.buffer->mapPtr(m_heap.descriptorOffset + m_heap.descriptorSize * index));
++        getDescriptorPtr(m_heap.descriptorOffset + m_heap.descriptorSize * index));
++
++      markForUpload(index);
+     } else {
+       VkDescriptorImageInfo samplerInfo = { };
+       samplerInfo.sampler = descriptor.samplerObject;
+@@ -300,6 +304,67 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkSamplerDescriptorHeap::takeUploads(
++          std::vector<DxvkDescriptorHeapUpload>& uploads) {
++    if (!m_heap.hostBuffer)
++      return;
++
++    std::lock_guard lock(m_uploads.mutex);
++
++    if (!m_uploads.any)
++      return;
++
++    auto hostInfo = m_heap.hostBuffer->getSliceInfo();
++    auto gpuInfo = m_heap.buffer->getSliceInfo();
++
++    // Consecutive samplers go into the same region
++    uint32_t nextIndex = ~0u;
++
++    for (size_t i = 0u; i < m_uploads.masks.size(); i++) {
++      uint64_t mask = std::exchange(m_uploads.masks[i], uint64_t(0u));
++
++      while (mask) {
++        uint32_t index = uint32_t(i) * 64u + bit::tzcnt(mask);
++        mask &= mask - 1u;
++
++        if (index != nextIndex) {
++          VkDeviceSize offset = m_heap.descriptorOffset + m_heap.descriptorSize * index;
++
++          auto& upload = uploads.emplace_back();
++          upload.srcBuffer = hostInfo.buffer;
++          upload.dstBuffer = gpuInfo.buffer;
++          upload.srcOffset = hostInfo.offset + offset;
++          upload.dstOffset = gpuInfo.offset + offset;
++        }
++
++        uploads.back().size += m_heap.descriptorSize;
++        nextIndex = index + 1u;
++      }
++    }
++
++    m_uploads.any = false;
++  }
++
++
++  void* DxvkSamplerDescriptorHeap::getDescriptorPtr(VkDeviceSize offset) const {
++    return m_heap.hostBuffer
++      ? m_heap.hostBuffer->mapPtr(offset)
++      : m_heap.buffer->mapPtr(offset);
++  }
++
++
++  void DxvkSamplerDescriptorHeap::markForUpload(uint16_t index) {
++    if (!m_heap.hostBuffer)
++      return;
++
++    // The descriptor must already be written at this point. If a copy of an
++    // older version is still in flight, the next submission overwrites it.
++    std::lock_guard lock(m_uploads.mutex);
++    m_uploads.masks.at(index / 64u) |= uint64_t(1u) << (index % 64u);
++    m_uploads.any = true;
++  }
++
++
+   void DxvkSamplerDescriptorHeap::initDescriptorLayout() {
+     auto vk = m_device->vkd();
+ 
+@@ -375,6 +440,7 @@ namespace dxvk {
+       // Descriptor size may be smaller than the required alignment, be sure to pad
+       m_heap.descriptorSize = align(properties.samplerDescriptorSize, properties.samplerDescriptorAlignment);
+       m_heap.reservedSize = properties.minSamplerHeapReservedRange;
++      m_heap.descriptorOffset = m_heap.reservedSize;
+ 
+       bufferInfo.usage |= VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT;
+       bufferInfo.size = m_heap.reservedSize + m_heap.descriptorSize * m_descriptorCount;
+@@ -390,10 +456,29 @@ namespace dxvk {
+ 
+     Logger::info(str::format("Creating sampler descriptor heap (", bufferInfo.size >> 10u, " kB)"));
+ 
+-    m_heap.buffer = m_device->createBuffer(bufferInfo,
+-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+-      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++    VkMemoryPropertyFlags memoryFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
++                                      | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
++                                      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++    if (m_device->perfHints().useDescriptorHeapUploads) {
++      DxvkBufferCreateInfo hostInfo = { };
++      hostInfo.size = bufferInfo.size;
++      hostInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++      hostInfo.debugName = "Sampler heap (host)";
++
++      m_heap.hostBuffer = m_device->createBuffer(hostInfo,
++        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++        VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++
++      m_uploads.masks.resize((m_descriptorCount + 63u) / 64u);
++
++      bufferInfo.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      memoryFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++    }
++
++    m_heap.buffer = m_device->createBuffer(bufferInfo, memoryFlags);
++    m_heap.buffer->enableStableAddress();
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_sampler.h b/src/dxvk/dxvk_sampler.h
+index 239237de..f1039e5c 100644
+--- a/src/dxvk/dxvk_sampler.h
++++ b/src/dxvk/dxvk_sampler.h
+@@ -306,6 +306,17 @@ namespace dxvk {
+     void freeSampler(
+             DxvkSamplerDescriptor sampler);
+ 
++    /**
++     * \brief Queries regions that must be copied to the GPU buffer
++     *
++     * Retrieves all sampler descriptors that were written since the last
++     * call. The caller \e must copy these before the next submission that
++     * executes on the graphics queue.
++     * \param [out] uploads Upload list to append to
++     */
++    void takeUploads(
++            std::vector<DxvkDescriptorHeapUpload>& uploads);
++
+   private:
+ 
+     DxvkDevice* m_device          = nullptr;
+@@ -320,6 +331,7 @@ namespace dxvk {
+ 
+     struct {
+       Rc<DxvkBuffer>        buffer    = nullptr;
++      Rc<DxvkBuffer>        hostBuffer = nullptr;
+ 
+       VkDeviceSize          descriptorOffset  = 0u;
+       VkDeviceSize          descriptorSize    = 0u;
+@@ -333,12 +345,22 @@ namespace dxvk {
+       std::vector<DxvkBorderColor>  infos;
+     } m_borderColors;
+ 
++    struct {
++      dxvk::mutex                   mutex;
++      std::vector<uint64_t>         masks;
++      bool                          any = false;
++    } m_uploads;
++
+     void initDescriptorLayout();
+ 
+     void initDescriptorPool();
+ 
+     void initDescriptorHeap();
+ 
++    void* getDescriptorPtr(VkDeviceSize offset) const;
++
++    void markForUpload(uint16_t index);
++
+     uint32_t registerBorderColor(
+       const VkSamplerCustomBorderColorCreateInfoEXT*  borderColor);
+ 
+@@ -404,6 +426,17 @@ namespace dxvk {
+       return m_descriptorHeap.getDescriptorHeapInfo();
+     }
+ 
++    /**
++     * \brief Queries sampler descriptors to copy to the GPU buffer
++     *
++     * Must only be called when submitting a command list.
++     * \param [out] uploads Upload list to append to
++     */
++    void takeDescriptorUploads(
++            std::vector<DxvkDescriptorHeapUpload>& uploads) {
++      m_descriptorHeap.takeUploads(uploads);
++    }
++
+     /**
+      * \brief Retrieves sampler statistics
+      *

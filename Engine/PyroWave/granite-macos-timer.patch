@@ -1,0 +1,26 @@
+diff --git a/util/timer.cpp b/util/timer.cpp
+index a140835..8f26130 100644
+--- a/util/timer.cpp
++++ b/util/timer.cpp
+@@ -145,8 +145,21 @@ void sleep_until_nsecs(int64_t timepoint)
+ 	ts.tv_nsec = timepoint % 1000000000ll;
+ 	// Linux does not support clock_nanosleep with MONOTONIC_RAW :(
+ 	int ret;
++#ifdef __APPLE__
++	// Darwin has no clock_nanosleep: sleep for the remaining interval.
++	(void)ts;
++	for (;;) {
++		int64_t now = get_current_time_nsecs();
++		if (now >= timepoint) break;
++		struct timespec rel = { time_t((timepoint - now) / 1000000000ll), long((timepoint - now) % 1000000000ll) };
++		ret = nanosleep(&rel, nullptr);
++		if (ret == 0) break;
++	}
++	(void)timebase;
++#else
+ 	while ((ret = clock_nanosleep(timebase, TIMER_ABSTIME, &ts, nullptr)) == EINTR) {}
+ #endif
++#endif
+ }
+ 
+ void Timer::start()

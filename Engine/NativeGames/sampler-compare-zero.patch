@@ -1,0 +1,36 @@
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -31,6 +31,22 @@
+     let mut why = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler));
+     why.cause = Some(crate::error::Cause::Sampler(cause));
+     why.into()
++}
++
++// Ready: Apple M4 returned identical depth-compare results for words 0 and
++// 1 in the current air.sample_compare_depth_2d_array.f32 ABI (explicit LOD
++// and implicit LOD). No equivalence is assumed for other texture operations.
++fn accepts_zero_depth_word(t: &Texture) -> bool {
++    matches!(t.op, TexOp::Sample { compare: true, .. })
++        && t.image.dim == ImageDim::D2
++        && t.image.depth
++        && t.image.array
++        && !t.image.ms
++        && !t.coord16
++        && t.status
++        && t.states_access
++        && t.texel
++            .is_some_and(|x| x.ty.elem == crate::air::intrinsics::Elem::F32 && x.ty.lanes == 1)
+ }
+ 
+ /// A bicubic form no Metal reading establishes.
+@@ -1696,9 +1712,9 @@
+         return Err(refuse(crate::error::SamplerCause::ImageAccess));
+     }
+     if let Some(w) = ops.get(TexRole::DepthWord) {
+-        // The depth word's only observed value is 1; any other is not modelled.
+         match cx.entry.module.int(w) {
+             Some(1) => {}
++            Some(0) if accepts_zero_depth_word(t) => {}
+             Some(value) => return Err(refuse(crate::error::SamplerCause::OtherDepthWord(value))),
+             None => return Err(refuse(crate::error::SamplerCause::DynamicDepthWord)),
+         }

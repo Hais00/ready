@@ -1,0 +1,334 @@
+--- a/crates/metal2vulkan/src/lower/access/dynamic.rs
++++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
+@@ -232,6 +232,8 @@
+         base: ValueId,
+         konst: u64,
+         terms: WideGepTerms,
++        /// The entire byte displacement is nonnegative and fits in a `u32`.
++        small_offset: bool,
+         /// Whether the terms are added in two parts: a step of a pointer a loop walks by what counts
+         /// up itself (`arith::running`).
+         running: bool,
+@@ -332,9 +334,10 @@
+     /// An upper estimate of the SPIR-V words one use emits.
+     pub fn words(&self) -> u32 {
+         match self {
+-            DynStrategy::Gep { terms, running, .. } => {
++            DynStrategy::Gep { terms, running, small_offset, .. } => {
+                 let term = if *running { 70u32 } else { 20 };
+-                16u32.saturating_add(term.saturating_mul(terms.len() as u32))
++                let head = if *small_offset { 48u32 } else { 16 };
++                head.saturating_add(term.saturating_mul(terms.len() as u32))
+             }
+             DynStrategy::Copy { .. } => 2,
+             DynStrategy::Select { .. } => 6,
+@@ -612,12 +615,15 @@
+             ..
+         } if result_wide => {
+             let base = wide_operand(cx, *base)?;
+-            let (konst, terms) = super::gep_offset_wide(cx, *src_ty, indices)?;
++            let (konst, indexed) = super::gep_offset_indexed(cx, *src_ty, indices)?;
+             let running = cx.families.arith.running.contains_key(&at);
++            let small_offset = !running && small_gep_offset(cx, konst, &indexed);
++            let terms = indexed.into_iter().map(|t| (t.index, t.stride, t.form)).collect();
+             DynStrategy::Gep {
+                 base,
+                 konst,
+                 terms,
++                small_offset,
+                 running,
+             }
+         }
+@@ -907,6 +913,48 @@
+ 
+ // ---- Emission ----
+ 
++/// Whether the constant plus all signed, scaled GEP indices is a non-wrapping `u32`.
++/// Use the AIR values before index representation selection can erase their sizes.
++fn small_gep_offset(cx: &SelectCx<'_>, konst: u64, terms: &[super::IndexedTerm]) -> bool {
++    if terms.is_empty() || (terms.len() == 1 && terms[0].stride == 1 && konst == 0) {
++        return false;
++    }
++    let Ok(konst) = u32::try_from(konst) else {
++        return false;
++    };
++    terms.iter().try_fold(konst, |sum, term| {
++        let index = super::pointer::u32_index_max(cx, term.operand)?;
++        let stride = u32::try_from(term.stride).ok()?;
++        sum.checked_add(index.checked_mul(stride)?)
++    }).is_some()
++}
++
++/// Add a proven `u32` byte displacement to the wide base with one carry into the high word.
++/// This is still a wrapping `u64` address, including any wrap at the end of the address space.
++fn small_gep(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    base: SValue,
++    konst: u32,
++    terms: &[(ValueId, u64, IndexForm)],
++) -> BResult<SValue> {
++    let mut offset = fb.u32_value(konst)?;
++    for &(value, stride, form) in terms {
++        let index = cx.operand(fb, value)?;
++        let mut term = super::emit::index_u32(fb, index, form)?;
++        if stride != 1 {
++            let stride = fb.u32_value(stride as u32)?;
++            term = fb.binary(BinOp::IMul, term, stride)?;
++        }
++        offset = fb.binary(BinOp::IAdd, offset, term)?;
++    }
++    let u32_ = fb.uint_ty(32)?;
++    let pair = fb.vec_of(u32_, 2)?;
++    let words = fb.convert(ConvOp::Bitcast, base, pair)?;
++    let base = super::psb::split(fb, words)?;
++    super::psb::add_slot_offset(fb, base, offset)
++}
++
+ /// The index operand `x` (held in `form`) as its 64-bit value.
+ fn index_u64(fb: &mut FunctionBuilder<'_>, x: SValue, form: IndexForm) -> BResult<SValue> {
+     let u64_ = fb.uint_ty(64)?;
+@@ -1103,32 +1151,38 @@
+             base,
+             konst,
+             terms,
++            small_offset,
+             running,
+         } => {
+-            let mut at = cx.operand(fb, *base)?;
+-            if *konst != 0 {
+-                let c = fb.u64_value(*konst)?;
+-                at = fb.binary(BinOp::IAdd, at, c)?;
+-            }
+-            for (v, stride, form) in terms {
+-                let x = cx.operand(fb, *v)?;
+-                let mut x = index_u64(fb, x, *form)?;
+-                if *stride != 1 {
+-                    let s = fb.u64_value(*stride)?;
+-                    x = fb.binary(BinOp::IMul, x, s)?;
++            let base = cx.operand(fb, *base)?;
++            if *small_offset {
++                small_gep(cx, fb, base, *konst as u32, terms)?
++            } else {
++                let mut at = base;
++                if *konst != 0 {
++                    let c = fb.u64_value(*konst)?;
++                    at = fb.binary(BinOp::IAdd, at, c)?;
+                 }
+-                at = match running {
+-                    true => {
+-                        let held = Held::Int {
+-                            bits: 64,
+-                            container: 64,
+-                        };
+-                        sum_in_parts(fb, Form { held, lanes: 1 }, at, x)?
++                for (v, stride, form) in terms {
++                    let x = cx.operand(fb, *v)?;
++                    let mut x = index_u64(fb, x, *form)?;
++                    if *stride != 1 {
++                        let s = fb.u64_value(*stride)?;
++                        x = fb.binary(BinOp::IMul, x, s)?;
+                     }
+-                    false => fb.binary(BinOp::IAdd, at, x)?,
+-                };
+-            }
+-            at
++                    at = match running {
++                        true => {
++                            let held = Held::Int {
++                                bits: 64,
++                                container: 64,
++                            };
++                            sum_in_parts(fb, Form { held, lanes: 1 }, at, x)?
++                        }
++                        false => fb.binary(BinOp::IAdd, at, x)?,
++                    };
++                }
++                at
++            }
+         }
+         DynStrategy::Copy { of } => cx.operand(fb, *of)?,
+         DynStrategy::Select { c, t, f } => {
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -393,7 +393,9 @@
+                 }
+                 for &i in indices {
+                     m.tick(1)?;
+-                    if cx.entry.module.signed_int(i).is_none() && !not_negative(cx, i, OPERANDS) {
++                    if cx.entry.module.signed_int(i).is_none()
++                        && !not_negative(cx, i, OPERANDS, true)
++                    {
+                         return Ok(false);
+                     }
+                 }
+@@ -420,11 +422,22 @@
+ 
+ /// Whether integer `v` is proven, within `depth` operands of it, not negative, read as signed: its
+ /// top bit is clear.
+-fn not_negative(cx: &SelectCx<'_>, v: Value, depth: u32) -> bool {
+-    match (significant(cx, v, depth), width(cx, v)) {
++fn not_negative(cx: &SelectCx<'_>, v: Value, depth: u32, follow_freeze: bool) -> bool {
++    match (significant(cx, v, depth, follow_freeze), width(cx, v)) {
+         (Some(bits), Some(width)) => bits < width,
+         _ => false,
+     }
++}
++
++/// An upper bound for a signed AIR GEP index proven nonnegative and representable in a
++/// `u32`. A freeze of poison can choose arbitrary bits, so the wide GEP does not inherit
++/// a bound across a freeze.
++pub(super) fn u32_index_max(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
++    let bits = significant(cx, v, OPERANDS, false)?;
++    if bits > 32 || bits >= width(cx, v)? {
++        return None;
++    }
++    Some(((1u64 << bits) - 1) as u32)
+ }
+ 
+ /// The width of integer `v`; `None` for a value of another type.
+@@ -437,7 +450,7 @@
+ 
+ /// A number of low bits that hold integer `v`, read as unsigned: its width where nothing smaller is
+ /// proven within `depth` operands of it; `None` for a value of another type.
+-fn significant(cx: &SelectCx<'_>, v: Value, depth: u32) -> Option<u32> {
++fn significant(cx: &SelectCx<'_>, v: Value, depth: u32, follow_freeze: bool) -> Option<u32> {
+     let width = width(cx, v)?;
+     if let Some(k) = cx.entry.module.signed_int(v) {
+         return Some(match u64::try_from(k) {
+@@ -448,17 +461,17 @@
+     let (Value::Inst(id), Some(depth)) = (v, depth.checked_sub(1)) else {
+         return Some(width);
+     };
+-    let of = |v: Value| significant(cx, v, depth);
++    let of = |v: Value| significant(cx, v, depth, follow_freeze);
+     let bits = match cx.body.insts.get(id).map(|i| &i.kind) {
+         Some(InstKind::Cast {
+             op: CastOp::ZExt | CastOp::Trunc,
+             v,
+-        })
+-        | Some(InstKind::Freeze(v)) => of(*v)?,
++        }) => of(*v)?,
++        Some(InstKind::Freeze(v)) if follow_freeze => of(*v)?,
+         Some(InstKind::Cast {
+             op: CastOp::SExt,
+             v,
+-        }) if not_negative(cx, *v, depth) => of(*v)?,
++        }) if not_negative(cx, *v, depth, follow_freeze) => of(*v)?,
+         Some(InstKind::Select { t, f, .. }) => of(*t)?.max(of(*f)?),
+         Some(InstKind::BinOp { op, a, b, .. }) => match op {
+             AirBin::And | AirBin::URem => of(*a)?.min(of(*b)?),
+--- a/crates/metal2vulkan/src/tests/engine_identity_pointers.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity_pointers.rs
+@@ -545,6 +545,111 @@
+             .filter(|(op, _)| *op == COMPARE)
+             .count();
+         assert_eq!(compares, 0, "{stem}");
++    }
++}
++
++/// A stored Device pointer is the base of a scaled GEP; the index expression varies by test.
++fn scaled_loaded_gep(index: &str) -> Vec<u8> {
++    use crate::pipeline::testing::HEADER;
++    const BODY: &str = r#"
++define void @scaled_loaded_gep(ptr addrspace(2) %record, ptr addrspace(1) %out, i32 %i) {
++  %base = load ptr addrspace(1), ptr addrspace(2) %record, align 8
++  INDEX
++  %at = getelementptr i32, ptr addrspace(1) %base, i64 %index
++  %v = load i32, ptr addrspace(1) %at, align 4
++  %out_at = getelementptr i32, ptr addrspace(1) %out, i32 %i
++  store i32 %v, ptr addrspace(1) %out_at, align 4
++  ret void
++}
++!air.kernel = !{!0}
++!air.version = !{!6}
++!air.language_version = !{!7}
++!0 = !{ptr @scaled_loaded_gep, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"pointer", !"air.arg_name", !"record"}
++!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
++!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"i"}
++!6 = !{i32 2, i32 8, i32 0}
++!7 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++    llvm_assemble_text(&format!("{HEADER}{}", BODY.replace("INDEX", index)))
++}
++
++const BOUNDED_GEP_INDEX: &str = "%next = add i32 %i, 2
++  %masked = and i32 %next, 65535
++  %index = zext i32 %masked to i64";
++
++/// The masked index's scaled displacement fits in the low word. Even zero-extending an
++/// unrestricted `i32` cannot prove this after scaling, sign extension can be negative, and
++/// a freeze of the masked value can choose arbitrary bits if the shift produced poison.
++#[test]
++fn a_proven_narrow_wide_gep_uses_a_carry_but_wide_and_signed_indices_do_not() {
++    use super::engine_identity_contain::insts;
++    const CARRY: u32 = crate::spv::Op::IAddCarry as u32;
++    let kernels = [
++        scaled_loaded_gep(BOUNDED_GEP_INDEX),
++        scaled_loaded_gep("%index = zext i32 %i to i64"),
++        scaled_loaded_gep("%index = sext i32 %i to i64"),
++        scaled_loaded_gep(
++            "%shifted = lshr i32 -1, %i
++  %masked = and i32 %shifted, 65535
++  %frozen = freeze i32 %masked
++  %index = zext i32 %frozen to i64",
++        ),
++    ];
++    for (stem, p) in identity_profiles() {
++        let counts = kernels.each_ref().map(|bc| {
++            let (a, _, _) = compile_kept(bc, "scaled_loaded_gep", &p)
++                .unwrap_or_else(|e| panic!("{stem}: {e}"));
++            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
++            insts(&a.module.words).filter(|(op, _)| *op == CARRY).count()
++        });
++        assert!(counts[0] > counts[1], "{stem}: {counts:?}");
++        assert!(counts[0] > counts[2], "{stem}: {counts:?}");
++        assert!(counts[0] > counts[3], "{stem}: {counts:?}");
++    }
++}
++
++/// A carry across the low word must land in the next 4 GiB. At the null floor, lanes on
++/// opposite sides must keep different results; a full address wrap lands below the floor.
++#[test]
++fn a_narrow_wide_gep_preserves_carry_wrap_and_the_final_null_floor() {
++    use crate::lower::access::dynamic::NULL_FLOOR;
++    let bc = scaled_loaded_gep(BOUNDED_GEP_INDEX);
++    let cross = 0x8_ffff_fff4u64;
++    let data = words((0..THREADS as u32).map(|i| 101 + i));
++    let out = vec![0xEE; data.len()];
++    let zeros = [0u8; 64];
++    let mut at_floor = data.clone();
++    at_floor[..4].fill(0);
++    for (stem, p) in identity_profiles() {
++        let (plan, module) = compiled(&bc, ("scaled_loaded_gep", true), &stem, &p);
++        for (base, mapped, want) in [
++            (cross, Some((cross + 8, data.as_slice())), data.as_slice()),
++            (NULL_FLOOR - 12, Some((NULL_FLOOR, &data[4..])), at_floor.as_slice()),
++            (u64::MAX - 7, None, &zeros[..data.len()]),
++        ] {
++            let holder = addresses(&[base]);
++            let slots = [(SLOT0, 0, holder.len()), (SLOT1, 0, out.len())];
++            let mut placed = vec![(SLOT0, holder.as_slice()), (SLOT1, out.as_slice()), (ZERO_MAPPED, &zeros[..])];
++            placed.extend(mapped);
++            // The interpreter takes the first mapping containing an address.
++            let mut ranges: Vec<_> = placed.iter()
++                .map(|(address, bytes)| (*address, *address + bytes.len() as u64))
++                .collect();
++            ranges.sort_unstable();
++            assert!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
++                    "{stem}: overlapping fixture address ranges at base {base:#x}");
++            let res = Resources {
++                push: with_zero_mapped(&plan, push(&plan, &stem, &slots)),
++                buffers: buffers(&placed),
++                spec: spec(),
++            };
++            let got = run(&module, &config(), res)
++                .unwrap_or_else(|e| panic!("{stem}: base {base:#x}: {e}"));
++            assert_eq!(got.buffers[1], want, "{stem}: base {base:#x}");
++        }
+     }
+ }
+ 

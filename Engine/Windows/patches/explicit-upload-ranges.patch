@@ -1,0 +1,1138 @@
+Subject: Stage only explicit D3D12 copy reads on discrete NVIDIA and RADV
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://github.com/HansKristian-Work/vkd3d-proton.git
+Revision: 16ff748bd71a8662ac993fdf66f79370357608c4
+
+Apply after cached-upload-staging.patch. Use cached staging in both Wine
+runtimes. Preserve the heap restrictions, upload ring, descriptor mirror
+and transfer queue synchronization. Resolve overlapping copies before
+polling their source pages. Keep the full scan for indirect consumers,
+interop and unsupported copies. Retain the original notices in all files.
+
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+index 86c4784..73c1618 100644
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -82,3 +82,4 @@ VKD3D_DECL_CONFIG("nv_upload_staging", NV_UPLOAD_STAGING)
+ VKD3D_DECL_CONFIG("nv_upload_staging_cached", NV_UPLOAD_STAGING_CACHED)
+ VKD3D_DECL_CONFIG("upload_staging", UPLOAD_STAGING)
+ VKD3D_DECL_CONFIG("no_upload_staging", NO_UPLOAD_STAGING)
++VKD3D_DECL_CONFIG("no_upload_ranges", NO_UPLOAD_RANGES)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+index 4a579c4..6b7e746 100644
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@ struct vkd3d_config_flags_bitfield
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 14;
++	uint32_t reserved0 : 13;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index bf205ad..b8d73dd 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -6635,6 +6635,7 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
+         vkd3d_free(list->subresource_tracking);
+         vkd3d_free(list->query_resolves);
+         vkd3d_free(list->dgc_batch.draws);
++        vkd3d_free(list->upload_reads.ranges);
+         hash_map_free(&list->query_resolve_lut);
+         d3d12_command_list_free_rtas_batch(list);
+ 
+@@ -6907,6 +6908,8 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
+         list->allocator = NULL;
+     }
+ 
++    if (!list->upload_reads.full)
++        vkd3d_upload_merge(&list->upload_reads);
+     list->is_recording = false;
+     vkd3d_queue_timeline_trace_close_command_list(&list->device->queue_timeline_trace, list->timeline_cookie);
+ 
+@@ -7246,6 +7249,10 @@ static void d3d12_command_list_reset_state(struct d3d12_command_list *list,
+ {
+     d3d12_command_list_reset_api_state(list, initial_pipeline_state);
+     d3d12_command_list_reset_internal_state(list);
++    list->upload_reads.count = 0;
++    list->upload_reads.copied = false;
++    list->upload_reads.full = initial_pipeline_state ||
++            !vkd3d_use_upload_ranges(list->device->memory_transfers.upload_mode);
+ }
+ 
+ void d3d12_command_list_invalidate_all_state(struct d3d12_command_list *list)
+@@ -9146,11 +9153,21 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
+     return true;
+ }
+ 
++/* Draws, shader dispatches, indirect commands and extensions can read
++ * arbitrary UPLOAD addresses. This flag is sticky until Reset, including
++ * across ClearState. Never try to infer reads from the last bound state. */
++static inline struct d3d12_command_list *d3d12_command_list_untracked_reads(d3d12_command_list_iface *iface)
++{
++    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    list->upload_reads.full = true;
++    return list;
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
+         UINT vertex_count_per_instance, UINT instance_count, UINT start_vertex_location,
+         UINT start_instance_location)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+ 
+@@ -9219,7 +9236,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_comm
+         UINT index_count_per_instance, UINT instance_count, UINT start_vertex_location,
+         INT base_vertex_location, UINT start_instance_location)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+ 
+@@ -9393,7 +9410,7 @@ static void d3d12_command_list_check_compute_barrier(struct d3d12_command_list *
+ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_iface *iface,
+         UINT x, UINT y, UINT z)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+     const VkPhysicalDeviceLimits *limits;
+@@ -9461,6 +9478,51 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
+     d3d12_command_list_check_compute_barrier(list);
+ }
+ 
++/* A placed resource inherits the allocation's shadow. Its Vulkan copy
++ * offset already includes the heap and any suballocation. A sparse binding
++ * can change after recording, so a VkBuffer alone is insufficient there. */
++static void d3d12_command_list_track_upload_copy(struct d3d12_command_list *list,
++        const struct d3d12_resource *dst, const struct d3d12_resource *src,
++        uint64_t offset, uint64_t bytes, const struct vkd3d_image_copy_info *image)
++{
++    struct vkd3d_upload_reads *reads = &list->upload_reads;
++    const struct vkd3d_upload_shadow *shadow = src->mem.upload;
++    uint64_t buffer, limit;
++
++    if (reads->full)
++        return;
++
++    reads->copied = true;
++    if (((src->flags | dst->flags) & (VKD3D_RESOURCE_RESERVED | VKD3D_RESOURCE_EXTERNAL)) ||
++            dst->mem.upload || (image && image->needs_conversion))
++    {
++        reads->full = true;
++        return;
++    }
++    if (!shadow)
++        return;
++    if (!d3d12_resource_is_buffer(src) || src->res.vk_buffer != shadow->buffer ||
++            src->mem.offset >= shadow->size || src->desc.Width > shadow->size - src->mem.offset)
++    {
++        reads->full = true;
++        return;
++    }
++
++    buffer = (uint64_t)shadow->buffer;
++    limit = src->mem.offset + src->desc.Width;
++    if (image)
++    {
++        const struct vkd3d_format *format = image->dst_format;
++        const VkBufferImageCopy2 *copy = &image->copy.buffer_image;
++        reads->full = image->batch_type != VKD3D_BATCH_TYPE_COPY_BUFFER_TO_IMAGE ||
++                format->is_emulated || format->plane_count != 1 || copy->bufferOffset < src->mem.offset ||
++                !vkd3d_upload_append_image(reads, buffer, copy, format->block_width, format->block_height,
++                        format->byte_count * format->block_byte_count, limit);
++    }
++    else
++        reads->full = offset < src->mem.offset || !vkd3d_upload_append(reads, buffer, offset, bytes, limit);
++}
++
+ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_list_iface *iface,
+         ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src, UINT64 src_offset, UINT64 byte_count)
+ {
+@@ -9498,6 +9560,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyBufferRegion(d3d12_command_
+     buffer_copy.srcOffset = src_offset + src_resource->mem.offset;
+     buffer_copy.dstOffset = dst_offset + dst_resource->mem.offset;
+     buffer_copy.size = byte_count;
++    d3d12_command_list_track_upload_copy(list, dst_resource, src_resource,
++            buffer_copy.srcOffset, buffer_copy.size, NULL);
+ 
+     copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+     copy_info.pNext = NULL;
+@@ -10528,6 +10592,7 @@ static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_lis
+         out->writes_full_subresource = false;
+     }
+ 
++    d3d12_command_list_track_upload_copy(list, dst_resource, src_resource, 0, 0, out);
+     return true;
+ }
+ 
+@@ -11315,6 +11380,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
+         vk_buffer_copy.srcOffset = src_resource->mem.offset;
+         vk_buffer_copy.dstOffset = dst_resource->mem.offset;
+         vk_buffer_copy.size = dst_resource->desc.Width;
++        d3d12_command_list_track_upload_copy(list, dst_resource, src_resource,
++                vk_buffer_copy.srcOffset, vk_buffer_copy.size, NULL);
+ 
+         copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+         copy_info.pNext = NULL;
+@@ -11335,6 +11402,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
+     else
+     {
+         bool has_barriers = false;
++        d3d12_command_list_track_upload_copy(list, dst_resource, src_resource, 0, 0, NULL);
+         layer_count = d3d12_resource_desc_get_layer_count(&dst_resource->desc);
+         level_count = d3d12_resource_desc_get_active_level_count(&dst_resource->desc);
+         plane_count = 1;
+@@ -11749,7 +11817,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
+         const D3D12_TILE_REGION_SIZE *region_size, ID3D12Resource *buffer, UINT64 buffer_offset,
+         D3D12_TILE_COPY_FLAGS flags)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct d3d12_resource *tiled_res, *linear_res;
+     VkImageMemoryBarrier2 vk_image_barrier;
+@@ -12853,7 +12921,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresource(d3d12_comman
+         ID3D12Resource *dst, UINT dst_sub_resource_idx,
+         ID3D12Resource *src, UINT src_sub_resource_idx, DXGI_FORMAT format)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     struct d3d12_resource *dst_resource, *src_resource;
+     VkImageResolve2 vk_image_resolve;
+ 
+@@ -14411,6 +14479,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(d3d12_command_lis
+         return;
+     }
+ 
++    d3d12_command_list_untracked_reads(iface);
+     d3d12_bundle_execute(bundle, iface);
+ }
+ 
+@@ -14597,7 +14666,7 @@ static void d3d12_command_list_set_descriptor_heaps_sets(struct d3d12_command_li
+ static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(d3d12_command_list_iface *iface,
+         UINT heap_count, ID3D12DescriptorHeap *const *heaps)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     UINT i;
+ 
+     TRACE("iface %p, heap_count %u, heaps %p.\n", iface, heap_count, heaps);
+@@ -14642,7 +14711,7 @@ static void d3d12_command_list_set_root_signature(struct d3d12_command_list *lis
+ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootSignature(d3d12_command_list_iface *iface,
+         ID3D12RootSignature *root_signature)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+ 
+     TRACE("iface %p, root_signature %p.\n", iface, root_signature);
+ 
+@@ -14657,7 +14726,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootSignature(d3d12_c
+ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRootSignature(d3d12_command_list_iface *iface,
+         ID3D12RootSignature *root_signature)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+ 
+     TRACE("iface %p, root_signature %p.\n", iface, root_signature);
+ 
+@@ -15224,7 +15293,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
+ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list_iface *iface,
+         UINT start_slot, UINT view_count, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *views)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_unique_resource *resource;
+     unsigned int i;
+ 
+@@ -17941,7 +18010,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
+ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_list_iface *iface,
+         ID3D12Resource *buffer, UINT64 aligned_buffer_offset, D3D12_PREDICATION_OP operation)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     struct d3d12_resource *resource = impl_from_ID3D12Resource(buffer);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     const struct vkd3d_predicate_ops *predicate_ops = &list->device->meta_ops.predicate;
+@@ -18839,7 +18908,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
+     struct d3d12_command_signature *sig_impl = impl_from_ID3D12CommandSignature(command_signature);
+     struct d3d12_resource *count_impl = impl_from_ID3D12Resource(count_buffer);
+     struct d3d12_resource *arg_impl = impl_from_ID3D12Resource(arg_buffer);
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     const D3D12_COMMAND_SIGNATURE_DESC *signature_desc = &sig_impl->desc;
+     const D3D12_INDIRECT_ARGUMENT_DESC *last_arg_desc;
+@@ -20039,7 +20108,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
+         ID3D12Resource *src, UINT src_sub_resource_idx,
+         D3D12_RECT *src_rect, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     struct d3d12_resource *dst_resource, *src_resource;
+     struct d3d12_command_list_barrier_batch barriers;
+     VkImageSubresourceLayers src_subresource;
+@@ -20929,7 +20998,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
+         UINT rt_count, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *render_targets,
+         const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *depth_stencil, D3D12_RENDER_PASS_FLAGS flags)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     struct d3d12_rtv_desc *rtv_desc;
+     VkImageAspectFlags dsv_aspects;
+     bool relaxed_attachment_op;
+@@ -21274,7 +21343,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_InitializeMetaCommand(d3d12_com
+         ID3D12MetaCommand *meta_command, const void *parameter_data, SIZE_T parameter_size)
+ {
+     struct d3d12_meta_command *meta_command_object = impl_from_ID3D12MetaCommand(meta_command);
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+ 
+     TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
+             iface, meta_command, parameter_data, parameter_size);
+@@ -21296,7 +21365,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteMetaCommand(d3d12_comman
+         ID3D12MetaCommand *meta_command, const void *parameter_data, SIZE_T parameter_size)
+ {
+     struct d3d12_meta_command *meta_command_object = impl_from_ID3D12MetaCommand(meta_command);
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+ 
+     TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
+             iface, meta_command, parameter_data, parameter_size);
+@@ -21957,7 +22026,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BuildRaytracingAccelerationStru
+         const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *desc, UINT num_postbuild_info_descs,
+         const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *postbuild_info_descs)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     struct d3d12_rtas_batch_state *rtas_batch = &list->rtas_batch;
+     bool assume_hazard;
+ 
+@@ -22021,7 +22090,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
+     VkDeviceSize stride =
+             desc->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION ?
+             2 * sizeof(uint64_t) : sizeof(uint64_t);
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     uint32_t i;
+ 
+     TRACE("iface %p, desc %p, num_acceleration_structures %u, src_data %p\n",
+@@ -22060,7 +22129,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
+         D3D12_GPU_VIRTUAL_ADDRESS dst_data, D3D12_GPU_VIRTUAL_ADDRESS src_data,
+         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     VkAccelerationStructureKHR src_as;
+     enum vkd3d_rtas_kind rtas_kind;
+ 
+@@ -22172,7 +22241,7 @@ static VkStridedDeviceAddressRegionKHR convert_strided_range(
+ static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list_iface *iface,
+         const D3D12_DISPATCH_RAYS_DESC *desc)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     const VkPhysicalDeviceRayTracingPipelinePropertiesKHR *props;
+     VkStridedDeviceAddressRegionKHR callable_table;
+@@ -22357,7 +22426,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetShadingRateImage(d3d12_com
+ 
+ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh(d3d12_command_list_iface *iface, UINT x, UINT y, UINT z)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+     struct vkd3d_scratch_allocation scratch;
+ 
+@@ -23157,7 +23226,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBufferStripCutValue(d
+ static void STDMETHODCALLTYPE d3d12_command_list_SetProgram(
+         d3d12_command_list_iface *iface, const D3D12_SET_PROGRAM_DESC *desc)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     struct d3d12_wg_state_object *wg_state;
+     uint32_t wg_state_program_index;
+     TRACE("iface %p, desc %p\n", iface, desc);
+@@ -23199,7 +23268,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetProgram(
+ static void STDMETHODCALLTYPE d3d12_command_list_DispatchGraph(
+         d3d12_command_list_iface *iface, const D3D12_DISPATCH_GRAPH_DESC *desc)
+ {
+-    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
++    struct d3d12_command_list *list = d3d12_command_list_untracked_reads(iface);
+     TRACE("iface %p, desc %p\n", iface, desc);
+     d3d12_command_list_flush_dgc_batch(list);
+     d3d12_command_list_workgraph_dispatch(list, desc);
+@@ -24068,6 +24137,51 @@ static uint64_t d3d12_command_queue_latency_frame_id(struct d3d12_command_queue
+     return id;
+ }
+ 
++/* Resolve the entire submission before polling or resetting a single
++ * watch. Replayed command lists share no mutable submission state. */
++static HRESULT d3d12_command_queue_flush_transfers(struct d3d12_command_queue *queue,
++        UINT count, ID3D12CommandList *const *lists)
++{
++    struct vkd3d_memory_transfer_queue *transfers = &queue->device->memory_transfers;
++    struct vkd3d_upload_reads merged = {0};
++    struct d3d12_command_list *list;
++    const struct vkd3d_upload_reads *reads;
++    unsigned int i;
++    HRESULT hr;
++
++    if (!vkd3d_use_upload_ranges(transfers->upload_mode))
++        return vkd3d_memory_transfer_queue_flush(transfers, NULL);
++
++    for (i = 0; i < count; i++)
++    {
++        list = d3d12_command_list_from_iface(lists[i]);
++        if (!list || list->device != queue->device || list->is_recording || !list->is_valid ||
++                !list->submit_allocator || list->upload_reads.full || !list->upload_reads.copied)
++            goto full;
++
++        reads = &list->upload_reads;
++        if (count == 1)
++            return vkd3d_memory_transfer_queue_flush(transfers, reads);
++        if (!reads->count)
++            continue;
++        if (reads->count > VKD3D_UPLOAD_RANGE_LIMIT - merged.count ||
++                !vkd3d_array_reserve((void **)&merged.ranges, &merged.capacity,
++                        merged.count + reads->count, sizeof(*merged.ranges)))
++            goto full;
++        memcpy(merged.ranges + merged.count, reads->ranges, reads->count * sizeof(*merged.ranges));
++        merged.count += reads->count;
++    }
++
++    vkd3d_upload_merge(&merged);
++    hr = vkd3d_memory_transfer_queue_flush(transfers, &merged);
++    vkd3d_free(merged.ranges);
++    return hr;
++
++full:
++    vkd3d_free(merged.ranges);
++    return vkd3d_memory_transfer_queue_flush(transfers, NULL);
++}
++
+ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
+         UINT command_list_count, ID3D12CommandList * const *command_lists)
+ {
+@@ -24097,7 +24211,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+     if (!command_list_count)
+         return;
+ 
+-    if (FAILED(hr = vkd3d_memory_transfer_queue_flush(&command_queue->device->memory_transfers)))
++    if (FAILED(hr = d3d12_command_queue_flush_transfers(command_queue, command_list_count, command_lists)))
+     {
+         d3d12_device_mark_as_removed(command_queue->device, hr,
+                 "Failed to execute pending memory clears.\n");
+diff --git a/libs/vkd3d/command_list_vkd3d_ext.c b/libs/vkd3d/command_list_vkd3d_ext.c
+index d91a42e..500e9a2 100644
+--- a/libs/vkd3d/command_list_vkd3d_ext.c
++++ b/libs/vkd3d/command_list_vkd3d_ext.c
+@@ -60,6 +60,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_vkd3d_ext_GetVulkanHandle(d3
+     if (!pVkCommandBuffer)
+         return E_INVALIDARG;
+ 
++    command_list->upload_reads.full = true;
+     *pVkCommandBuffer = command_list->cmd.vk_command_buffer;
+     /* TODO: Do we need to block any attempt to split command buffers here?
+      * Might be a problem if DLSS implementation caches the VkCommandBuffer across DLSS invocations. */
+@@ -85,6 +86,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_vkd3d_ext_LaunchCubinShaderE
+     TRACE("iface %p, handle %p, block_x %u, block_y %u, block_z %u, smem_size %u, params %p, param_size %u, raw_params %p, raw_params_count %u\n",
+            iface, handle, block_x, block_y, block_z, smem_size, params, param_size, raw_params, raw_params_count);
+ 
++    command_list->upload_reads.full = true;
+     d3d12_command_list_flush_dgc_batch(command_list);
+     d3d12_command_list_update_global_descriptor_heap(command_list);
+ 
+diff --git a/libs/vkd3d/device_vkd3d_ext.c b/libs/vkd3d/device_vkd3d_ext.c
+index 18f8998..4ac1c2d 100644
+--- a/libs/vkd3d/device_vkd3d_ext.c
++++ b/libs/vkd3d/device_vkd3d_ext.c
+@@ -1068,7 +1068,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_dxvk_interop_device_LockCommandQueue(d3d1
+     /* Flushing the transfer queue adds a wait to all other queues, and the
+      * acquire operation will drain the queue, ensuring that any pending clear
+      * or upload happens before D3D11 submissions on the GPU timeline. */
+-    vkd3d_memory_transfer_queue_flush(&device->memory_transfers);
++    vkd3d_memory_transfer_queue_flush(&device->memory_transfers, NULL);
+     vkd3d_acquire_vk_queue(queue);
+     ID3D12CommandQueue_Release(queue);
+     return S_OK;
+@@ -1147,6 +1147,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_dxvk_interop_device_BeginVkCommandBufferI
+     d3d12_command_list_decay_tracked_state(cmd_list);
+     d3d12_command_list_invalidate_all_state(cmd_list);
+ 
++    cmd_list->upload_reads.full = true;
+     *cmdBuf = cmd_list->cmd.vk_command_buffer;
+ 
+     return S_OK;
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 4582654..56a6235 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -291,22 +291,8 @@ HRESULT vkd3d_memory_transfer_queue_init(struct vkd3d_memory_transfer_queue *que
+ 
+     queue->device = device;
+ #ifdef _WIN32
+-    {
+-        /* ReadyWineLauncher sets this before entering Darwin Wine. The
+-         * x64 Linux guest does not receive a Darwin GPU profile. */
+-        const char *profile = NULL;
+-#ifdef __arm64ec__
+-        const bool arm64ec = true;
+-#else
+-        const bool arm64ec = false;
+-        char value[16];
+-
+-        if (vkd3d_get_env_var("READY_GPU_PROFILE", value, sizeof(value)))
+-            profile = value;
+-#endif
+-        queue->upload_mode = vkd3d_select_upload_mode(device->device_info.vulkan_1_2_properties.driverID,
+-                device->device_info.properties2.properties.deviceType, arm64ec, profile);
+-    }
++    queue->upload_mode = vkd3d_select_upload_mode(device->device_info.vulkan_1_2_properties.driverID,
++            device->device_info.properties2.properties.deviceType);
+ #endif
+     queue->vkd3d_queue = d3d12_device_allocate_vkd3d_queue(
+             device->queue_families[VKD3D_QUEUE_FAMILY_INTERNAL_COMPUTE], NULL);
+@@ -756,8 +742,12 @@ static HRESULT vkd3d_upload_submit(struct vkd3d_memory_transfer_queue *queue)
+ #endif
+     hr = vkd3d_memory_transfer_queue_flush_locked(queue);
+     if (SUCCEEDED(hr))
++    {
++        if (VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
++            INFO("Submitted %zu UPLOAD bytes in %zu regions.\n", queue->upload_size, queue->upload_count);
+         for (i = 0; i < queue->upload_count; i++)
+             queue->upload_targets[i]->last_copy = queue->next_signal_value - 1;
++    }
+     queue->upload_count = queue->upload_size = 0;
+     return hr;
+ }
+@@ -848,7 +838,7 @@ static HRESULT vkd3d_upload_copy(struct vkd3d_memory_transfer_queue *queue, stru
+  * write fault. Compare all bytes against the previous transfer, never a
+  * hash. Re-arm an idle page before comparing its contents one final
+  * time. Retain the slot until that comparison is complete. */
+-enum upload_action { UPLOAD_REARM, UPLOAD_CACHE, UPLOAD_SKIP, UPLOAD_EXPIRE, UPLOAD_PARTIAL };
++enum upload_action { UPLOAD_REARM, UPLOAD_CACHE, UPLOAD_SKIP, UPLOAD_EXPIRE, UPLOAD_PARTIAL, UPLOAD_EDGE };
+ 
+ /* Compare only complete 64-byte lines of a live 4 KiB snapshot. Admission
+  * and expiry stay on their original path. No watch is reset here. */
+@@ -938,6 +928,7 @@ static enum upload_action vkd3d_upload_action(struct vkd3d_upload_cache *cache,
+         {
+             cache->pending[slot - 1] = 0;
+             page->slot = slot;
++            cache->snapshots[slot - 1].owner = page;
+             page->hits = 3;
+             page->last = cache->serial;
+             elapsed = 0;
+@@ -946,6 +937,11 @@ static enum upload_action vkd3d_upload_action(struct vkd3d_upload_cache *cache,
+ 
+     if (page->slot)
+     {
++        struct vkd3d_upload_snapshot *snapshot = &cache->snapshots[page->slot - 1];
++        snapshot->visited = cache->serial;
++        if (snapshot->begin || snapshot->end != 4096)
++            return UPLOAD_EDGE;
++
+         /* A flat timeout evicts every page of a repeatedly identical
+          * upload together. Split live slots into 64 cohorts of 64 pages
+          * each at 16 MiB. No more than 256 KiB then expire per poll.
+@@ -966,6 +962,7 @@ static enum upload_action vkd3d_upload_action(struct vkd3d_upload_cache *cache,
+     if (page->hits < 3 || !cache->available)
+         return UPLOAD_REARM;
+     page->slot = cache->slots[--cache->available];
++    cache->snapshots[page->slot - 1] = (struct vkd3d_upload_snapshot){page, cache->serial, 0, 4096};
+     return UPLOAD_CACHE;
+ }
+ 
+@@ -995,6 +992,7 @@ static HRESULT vkd3d_expire_upload(struct vkd3d_memory_transfer_queue *queue,
+             cache->slots[cache->available++] = page->slot;
+             page->hits = 2;
+         }
++        cache->snapshots[page->slot - 1].owner = NULL;
+         page->slot = 0;
+         page->last = cache->serial;
+         if (equal)
+@@ -1007,88 +1005,231 @@ static HRESULT vkd3d_expire_upload(struct vkd3d_memory_transfer_queue *queue,
+     return first < end ? vkd3d_upload_copy(queue, shadow, first, end - first) : S_OK;
+ }
+ 
+-/* The queue mutex covers the list, the dirty-page snapshot and submission.
+- * Applications may keep UPLOAD buffers mapped. GetWriteWatch resets the
+- * observed pages and reports later writes on the next ExecuteCommandLists.
+- * Split long runs at the staging limit and continue beyond a full page list. */
+-static HRESULT vkd3d_flush_uploads(struct vkd3d_memory_transfer_queue *queue)
++/* A partial page stays watched and dirty. Never re-arm it or treat its
++ * untouched bytes as a valid snapshot. Remember one contiguous interval
++ * per slot. A gap loses cache coverage, never the pending CPU write. */
++static HRESULT vkd3d_upload_edge(struct vkd3d_memory_transfer_queue *queue, struct vkd3d_upload_shadow *shadow,
++        size_t pos, size_t begin, size_t end)
++{
++    struct vkd3d_upload_page *page = &shadow->pages[pos / 4096];
++    struct vkd3d_upload_cache *cache = queue->upload_cache;
++    struct vkd3d_upload_snapshot *snapshot;
++    size_t left, right;
++    HRESULT hr;
++
++    if (!page->slot)
++    {
++        if (!cache->available)
++            return vkd3d_upload_copy(queue, shadow, begin, end - begin);
++
++        page->slot = cache->slots[--cache->available];
++        page->hits = 3;
++        page->last = cache->serial;
++        cache->snapshots[page->slot - 1] = (struct vkd3d_upload_snapshot){page, cache->serial, begin - pos, end - pos};
++        return vkd3d_upload_copy(queue, shadow, begin, end - begin);
++    }
++
++    snapshot = &cache->snapshots[page->slot - 1];
++    snapshot->visited = cache->serial;
++    left = max(begin, pos + snapshot->begin);
++    right = min(end, pos + snapshot->end);
++    if (left > right)
++    {
++        snapshot->begin = begin - pos;
++        snapshot->end = end - pos;
++    }
++    else
++    {
++        snapshot->begin = min(begin - pos, snapshot->begin);
++        snapshot->end = max(end - pos, snapshot->end);
++        if (left < right && !memcmp(cache->bytes[page->slot - 1] + (left - pos), shadow->base + left, right - left))
++        {
++            if (left == begin && right == end)
++                return S_OK;
++            page->last = cache->serial;
++            if (begin < left && FAILED(hr = vkd3d_upload_copy(queue, shadow, begin, left - begin)))
++                return hr;
++            return right < end ? vkd3d_upload_copy(queue, shadow, right, end - right) : S_OK;
++        }
++    }
++
++    page->last = cache->serial;
++    return vkd3d_upload_copy(queue, shadow, begin, end - begin);
++}
++
++/* Query each watched page once, even when several pitched rows or
++ * disjoint copies use it. Windows reports whole pages in address order. */
++static HRESULT vkd3d_upload_scan(struct vkd3d_memory_transfer_queue *queue, struct vkd3d_upload_shadow *shadow,
++        const struct vkd3d_upload_range *ranges, size_t range_count, size_t offset, size_t limit)
+ {
+-    struct vkd3d_upload_shadow *shadow;
+     ULONG_PTR count, i;
+     ULONG granule;
+     void *pages[512];
+-    size_t offset, start, end;
+-    HRESULT hr;
++    size_t start, end, r = 0, edge = 0;
+     enum upload_action actions[ARRAY_SIZE(pages)];
++    HRESULT hr;
+ 
+-    if (queue->upload_cache)
+-        queue->upload_cache->serial++;
+-    for (shadow = queue->uploads; shadow; shadow = shadow->next)
++    while (offset < limit)
+     {
+-        for (offset = 0; offset < shadow->size; )
++        count = ARRAY_SIZE(pages);
++        if (GetWriteWatch(shadow->pages ? 0 : WRITE_WATCH_FLAG_RESET, shadow->base + offset,
++                limit - offset, pages, &count, &granule) || !granule || granule > VKD3D_UPLOAD_BYTES)
+         {
+-            count = ARRAY_SIZE(pages);
+-            if (GetWriteWatch(shadow->pages ? 0 : WRITE_WATCH_FLAG_RESET, shadow->base + offset,
+-                    shadow->size - offset, pages, &count, &granule) || !granule || granule > VKD3D_UPLOAD_BYTES)
+-            {
+-                ERR("Failed to query UPLOAD writes.\n");
++            ERR("Failed to query UPLOAD writes.\n");
++            return E_FAIL;
++        }
++        if (!count)
++            break;
++        if (shadow->pages)
++        {
++            if (granule != 4096)
+                 return E_FAIL;
+-            }
+-            if (!count)
+-                break;
+-            if (shadow->pages)
++            for (i = 0; i < count; i++)
+             {
+-                if (granule != 4096)
++                size_t pos = (uintptr_t)pages[i] - (uintptr_t)shadow->base;
++                if (pos < offset || pos >= limit || pos % 4096)
+                     return E_FAIL;
+-                for (i = 0; i < count; i++)
++                if (ranges)
+                 {
+-                    size_t pos = (uintptr_t)pages[i] - (uintptr_t)shadow->base;
+-                    if (pos < offset || pos >= shadow->size || pos % 4096)
++                    while (r < range_count && ranges[r].end <= pos)
++                        r++;
++                    if (r == range_count || ranges[r].begin >= pos + 4096)
+                         return E_FAIL;
+-                    actions[i] = vkd3d_upload_action(queue->upload_cache, shadow, pos);
++                    if (ranges[r].begin > pos || ranges[r].end < pos + 4096)
++                    {
++                        actions[i] = UPLOAD_EDGE;
++                        continue;
++                    }
+                 }
++                actions[i] = vkd3d_upload_action(queue->upload_cache, shadow, pos);
+             }
+-            for (i = 0; i < count;)
++        }
++        for (i = 0; i < count;)
++        {
++            enum upload_action action = shadow->pages ? actions[i] : UPLOAD_REARM;
++            start = (uintptr_t)pages[i++] - (uintptr_t)shadow->base;
++            if (start < offset || start >= limit || granule > limit - start)
++                return E_FAIL;
++            end = start + granule;
++            if (action == UPLOAD_EDGE)
+             {
+-                enum upload_action action = shadow->pages ? actions[i] : UPLOAD_REARM;
+-                start = (uintptr_t)pages[i++] - (uintptr_t)shadow->base;
+-                if (start < offset || start >= shadow->size || granule > shadow->size - start)
+-                    return E_FAIL;
+-                end = start + granule;
+-                while (i < count && (!shadow->pages || actions[i] == action) && granule <= shadow->size - end &&
+-                        pages[i] == shadow->base + end &&
+-                        end - start + granule <= VKD3D_UPLOAD_BYTES)
+-                {
+-                    end += granule;
+-                    i++;
+-                }
+-                /* On Wine, resetting a whole mapping can walk and re-protect
+-                 * hundreds of MiB per submit, even when no page changed.
+-                 * Re-arm only contiguous cold or expiring pages. Reset before
+-                 * reading: earlier writes are in the copy, later writes will
+-                 * also be reported next time. Never reset gaps between runs. */
+-                if (shadow->pages && (action == UPLOAD_REARM || action == UPLOAD_EXPIRE) &&
+-                        ResetWriteWatch(shadow->base + start, end - start))
+-                {
+-                    ERR("Failed to re-arm UPLOAD write tracking.\n");
+-                    return E_FAIL;
+-                }
+-                if (action == UPLOAD_EXPIRE)
++                if (!ranges)
+                 {
+-                    if (FAILED(hr = vkd3d_expire_upload(queue, shadow, start, end)))
++                    if (FAILED(hr = vkd3d_upload_edge(queue, shadow, start, start, end)))
+                         return hr;
+                 }
+-                else if (action == UPLOAD_PARTIAL)
++                else
+                 {
+-                    if (FAILED(hr = vkd3d_upload_partial(queue, shadow, start, end)))
+-                        return hr;
++                    while (edge < range_count && ranges[edge].end <= start)
++                        edge++;
++                    while (edge < range_count && ranges[edge].begin < end)
++                    {
++                        if (FAILED(hr = vkd3d_upload_edge(queue, shadow, start, max(start, ranges[edge].begin),
++                                min(end, ranges[edge].end))))
++                            return hr;
++                        if (ranges[edge].end > end)
++                            break;
++                        edge++;
++                    }
+                 }
+-                else if (action != UPLOAD_SKIP && FAILED(hr = vkd3d_upload_copy(queue, shadow, start, end - start)))
+-                    return hr;
+                 offset = end;
++                continue;
+             }
+-            if (count < ARRAY_SIZE(pages))
+-                break;
++            while (i < count && (!shadow->pages || actions[i] == action) && granule <= limit - end &&
++                    pages[i] == shadow->base + end &&
++                    end - start + granule <= VKD3D_UPLOAD_BYTES)
++            {
++                end += granule;
++                i++;
++            }
++            /* On Wine, resetting a whole mapping can walk and re-protect
++             * hundreds of MiB per submit, even when no page changed.
++             * Re-arm only contiguous cold or expiring pages. Reset before
++             * reading: earlier writes are in the copy, later writes will
++             * also be reported next time. Never reset gaps between runs. */
++            if (shadow->pages && (action == UPLOAD_REARM || action == UPLOAD_EXPIRE) &&
++                    ResetWriteWatch(shadow->base + start, end - start))
++            {
++                ERR("Failed to re-arm UPLOAD write tracking.\n");
++                return E_FAIL;
++            }
++            if (action == UPLOAD_EXPIRE)
++            {
++                if (FAILED(hr = vkd3d_expire_upload(queue, shadow, start, end)))
++                    return hr;
++            }
++            else if (action == UPLOAD_PARTIAL)
++            {
++                if (FAILED(hr = vkd3d_upload_partial(queue, shadow, start, end)))
++                    return hr;
++            }
++            else if (action != UPLOAD_SKIP && FAILED(hr = vkd3d_upload_copy(queue, shadow, start, end - start)))
++                return hr;
++            offset = end;
++        }
++        if (count < ARRAY_SIZE(pages))
++            break;
++    }
++    return S_OK;
++}
++
++/* Validate all handles and limits under the transfer mutex before clearing
++ * any watch. A missing allocation or unavailable page metadata takes the
++ * same path as an indirect read. Do not retain a shadow across unlock. */
++static bool vkd3d_upload_can_filter(struct vkd3d_memory_transfer_queue *queue,
++        const struct vkd3d_upload_reads *reads)
++{
++    struct vkd3d_upload_shadow *shadow;
++    size_t n = 0, i;
++
++    for (shadow = queue->uploads; shadow && n < reads->count; shadow = shadow->next)
++    {
++        uint64_t buffer = (uint64_t)shadow->buffer;
++        for (i = vkd3d_upload_first(reads, buffer); i < reads->count && reads->ranges[i].buffer == buffer; i++)
++        {
++            if (!shadow->pages || reads->ranges[i].end > shadow->size)
++                return false;
++            n++;
++        }
++    }
++    return n == reads->count;
++}
++
++static HRESULT vkd3d_flush_uploads(struct vkd3d_memory_transfer_queue *queue, const struct vkd3d_upload_reads *reads)
++{
++    struct vkd3d_upload_shadow *shadow;
++    size_t i, first, begin, end;
++    HRESULT hr;
++
++    if (reads && !vkd3d_upload_can_filter(queue, reads))
++        reads = NULL;
++    if (reads && VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
++        INFO("Checking %zu explicit UPLOAD ranges.\n", reads->count);
++    if (queue->upload_cache)
++        queue->upload_cache->serial++;
++    for (shadow = queue->uploads; shadow; shadow = shadow->next)
++    {
++        uint64_t buffer = (uint64_t)shadow->buffer;
++        if (!reads)
++        {
++            if (FAILED(hr = vkd3d_upload_scan(queue, shadow, NULL, 0, 0, shadow->size)))
++                return hr;
++            continue;
++        }
++
++        /* Coalesce watch queries across adjacent pages, never across a
++         * whole unrequested page. Keep exact byte ranges for the edges. */
++        i = vkd3d_upload_first(reads, buffer);
++        while (i < reads->count && reads->ranges[i].buffer == buffer)
++        {
++            first = i;
++            begin = reads->ranges[i].begin & ~4095u;
++            do
++                end = (reads->ranges[i++].end + 4095u) & ~4095u;
++            while (i < reads->count && reads->ranges[i].buffer == buffer &&
++                    (reads->ranges[i].begin & ~4095u) <= end);
++            if (FAILED(hr = vkd3d_upload_scan(queue, shadow, &reads->ranges[first], i - first, begin, end)))
++                return hr;
+         }
+     }
+     if (queue->upload_cache)
+@@ -1098,17 +1239,30 @@ static HRESULT vkd3d_flush_uploads(struct vkd3d_memory_transfer_queue *queue)
+         unsigned int block, j;
+         for (block = ((cache->serial - 1u) & 63u) * 64u; block < VKD3D_UPLOAD_CACHE_PAGES; block += 4096)
+             for (j = block; j < min(block + 64u, VKD3D_UPLOAD_CACHE_PAGES); j++)
++            {
++                struct vkd3d_upload_snapshot *snapshot = &cache->snapshots[j];
+                 if (cache->pending[j])
+                 {
+                     cache->slots[cache->available++] = j + 1u;
+                     cache->pending[j] = 0;
+                 }
++                /* A skipped allocation can otherwise pin every slot forever.
++                 * Relinquish idle snapshots under pressure without resetting
++                 * their dirty watches or touching the application mapping. */
++                else if (cache->available < 64 && snapshot->owner && cache->serial - snapshot->visited > 128)
++                {
++                    snapshot->owner->slot = snapshot->owner->hits = 0;
++                    snapshot->owner = NULL;
++                    cache->slots[cache->available++] = j + 1u;
++                }
++            }
+     }
+     return vkd3d_upload_submit(queue);
+ }
+ #endif
+ 
+-HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue)
++HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue,
++        const struct vkd3d_upload_reads *reads)
+ {
+     HRESULT hr;
+ 
+@@ -1120,7 +1274,7 @@ HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *qu
+ #ifdef _WIN32
+     if (SUCCEEDED(hr) && queue->uploads)
+     {
+-        hr = vkd3d_flush_uploads(queue);
++        hr = vkd3d_flush_uploads(queue, reads);
+         if (FAILED(hr))
+             queue->upload_count = queue->upload_size = 0;
+     }
+@@ -1971,7 +2125,10 @@ static void vkd3d_memory_allocation_free(const struct vkd3d_memory_allocation *a
+             size_t i;
+             for (i = 0; i < shadow->size / 4096; i++)
+                 if (shadow->pages[i].slot)
++                {
++                    queue->upload_cache->snapshots[shadow->pages[i].slot - 1].owner = NULL;
+                     queue->upload_cache->slots[queue->upload_cache->available++] = shadow->pages[i].slot;
++                }
+             vkd3d_free(shadow->pages);
+         }
+         pthread_mutex_unlock(&queue->mutex);
+@@ -2414,6 +2571,7 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
+                     uint32_t i;
+                     cache->serial = 0;
+                     memset(cache->pending, 0, sizeof(cache->pending));
++                    memset(cache->snapshots, 0, sizeof(cache->snapshots));
+                     cache->available = VKD3D_UPLOAD_CACHE_PAGES;
+                     for (i = 0; i < cache->available; i++)
+                         cache->slots[i] = i + 1;
+diff --git a/libs/vkd3d/ready_upload.h b/libs/vkd3d/ready_upload.h
+index eac7c6c..eeb06f8 100644
+--- a/libs/vkd3d/ready_upload.h
++++ b/libs/vkd3d/ready_upload.h
+@@ -9,10 +9,9 @@ enum vkd3d_upload_mode
+     VKD3D_UPLOAD_CACHED,
+ };
+ 
+-/* The native ARM64EC DLL is only shipped with Darwin Wine. Windows
+- * launchers can discard the inherited environment when spawning a game. */
+-static inline enum vkd3d_upload_mode vkd3d_select_upload_mode(VkDriverId driver,
+-        VkPhysicalDeviceType type, bool arm64ec, const char *profile)
++/* Ready uses these Windows libraries in both Wine runtimes. Decide from
++ * the Vulkan device even when the game replaces the launch environment. */
++static inline enum vkd3d_upload_mode vkd3d_select_upload_mode(VkDriverId driver, VkPhysicalDeviceType type)
+ {
+     const bool nvidia = driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+     const bool radv = driver == VK_DRIVER_ID_MESA_RADV;
+@@ -29,11 +28,12 @@ static inline enum vkd3d_upload_mode vkd3d_select_upload_mode(VkDriverId driver,
+     if (nvidia && VKD3D_CONFIG_FLAG_IS_SET(NV_UPLOAD_STAGING))
+         return VKD3D_UPLOAD_STAGED;
+ 
+-    if (arm64ec || (profile && !strcmp(profile, nvidia ? "nvidia" : "amd")))
+-        return VKD3D_UPLOAD_CACHED;
++    return VKD3D_UPLOAD_CACHED;
++}
+ 
+-    /* Keep automatic, uncached RADV staging in the Linux guest. */
+-    return radv ? VKD3D_UPLOAD_STAGED : VKD3D_UPLOAD_DIRECT;
++static inline bool vkd3d_use_upload_ranges(enum vkd3d_upload_mode mode)
++{
++    return mode == VKD3D_UPLOAD_CACHED && !VKD3D_CONFIG_FLAG_IS_SET(NO_UPLOAD_RANGES);
+ }
+ 
+ /* Return only compatible, private device-local types. If the CPU can
+diff --git a/libs/vkd3d/ready_upload_ranges.h b/libs/vkd3d/ready_upload_ranges.h
+new file mode 100644
+index 0000000..287385f
+--- /dev/null
++++ b/libs/vkd3d/ready_upload_ranges.h
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef VKD3D_READY_UPLOAD_RANGES_H
++#define VKD3D_READY_UPLOAD_RANGES_H
++
++/* Half-open byte ranges in the global VkBuffer, including placement and
++ * suballocation offsets. Never keep resource or shadow pointers in a list.
++ * Stop collecting on overflow or OOM and use the original full scan. */
++#define VKD3D_UPLOAD_RANGE_LIMIT 4096u
++
++struct vkd3d_upload_range
++{
++    uint64_t buffer;
++    uint32_t begin, end;
++};
++
++struct vkd3d_upload_reads
++{
++    struct vkd3d_upload_range *ranges;
++    size_t count, capacity;
++    bool full, copied;
++};
++
++static inline bool vkd3d_upload_append(struct vkd3d_upload_reads *reads, uint64_t buffer,
++        uint64_t begin, uint64_t bytes, uint64_t limit)
++{
++    struct vkd3d_upload_range *last;
++    uint32_t end;
++
++    if (!bytes || begin >= limit || limit > UINT32_MAX || bytes > limit - begin)
++        return false;
++    end = begin + bytes;
++    if (reads->count)
++    {
++        last = &reads->ranges[reads->count - 1];
++        if (last->buffer == buffer && last->begin <= end && last->end >= begin)
++        {
++            if (begin < last->begin)
++                last->begin = begin;
++            if (end > last->end)
++                last->end = end;
++            return true;
++        }
++    }
++
++    if (reads->count == VKD3D_UPLOAD_RANGE_LIMIT || !vkd3d_array_reserve((void **)&reads->ranges,
++            &reads->capacity, reads->count + 1, sizeof(*reads->ranges)))
++        return false;
++    reads->ranges[reads->count++] = (struct vkd3d_upload_range){buffer, begin, end};
++    return true;
++}
++
++/* Use the final Vulkan geometry, after box offsets and clipping. Skip row
++ * and slice padding. Only ordinary single-plane colour copies get here. */
++static inline bool vkd3d_upload_append_image(struct vkd3d_upload_reads *reads, uint64_t buffer,
++        const VkBufferImageCopy2 *copy, uint32_t bw, uint32_t bh, uint32_t block_bytes, uint64_t limit)
++{
++    uint64_t pitch, stride, width, rows, height, offset;
++    uint32_t z, y;
++
++    if (!bw || !bh || !block_bytes || !copy->imageExtent.width || !copy->imageExtent.height ||
++            !copy->imageExtent.depth || copy->imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
++            copy->imageSubresource.layerCount != 1 || !copy->bufferRowLength || !copy->bufferImageHeight ||
++            copy->bufferRowLength % bw || copy->bufferImageHeight % bh || limit > UINT32_MAX)
++        return false;
++
++    width = ((copy->imageExtent.width + (uint64_t)bw - 1) / bw) * block_bytes;
++    rows = (copy->imageExtent.height + (uint64_t)bh - 1) / bh;
++    pitch = (uint64_t)(copy->bufferRowLength / bw) * block_bytes;
++    height = copy->bufferImageHeight / bh;
++    if (pitch > UINT32_MAX || width > pitch || rows > height || copy->bufferOffset >= limit)
++        return false;
++
++    /* All factors fit in 32 bits. Check the last slice before multiplying
++     * its stride by depth, then the last row before forming end offsets. */
++    stride = pitch * height;
++    offset = copy->bufferOffset;
++    if (copy->imageExtent.depth - 1 > (limit - offset) / stride ||
++            (rows - 1) * pitch + width > limit - offset - (copy->imageExtent.depth - 1) * stride)
++        return false;
++
++    if (pitch == width && rows == height)
++        return vkd3d_upload_append(reads, buffer, offset, stride * copy->imageExtent.depth, limit);
++
++    if (pitch == width)
++    {
++        width *= rows;
++        rows = 1;
++    }
++    for (z = 0; z < copy->imageExtent.depth; z++)
++        for (y = 0; y < rows; y++)
++            if (!vkd3d_upload_append(reads, buffer, offset + z * stride + y * pitch, width, limit))
++                return false;
++    return true;
++}
++
++static inline int vkd3d_upload_compare(const void *pa, const void *pb)
++{
++    const struct vkd3d_upload_range *a = pa, *b = pb;
++    if (a->buffer != b->buffer)
++        return a->buffer < b->buffer ? -1 : 1;
++    return (a->begin > b->begin) - (a->begin < b->begin);
++}
++
++/* Once per recording, and again for the union of a multi-list submit.
++ * No staging writes may overlap, including through aliases of one heap. */
++static inline void vkd3d_upload_merge(struct vkd3d_upload_reads *reads)
++{
++    size_t i, n;
++    if (reads->count < 2)
++        return;
++
++    qsort(reads->ranges, reads->count, sizeof(*reads->ranges), vkd3d_upload_compare);
++    for (i = n = 1; i < reads->count; i++)
++    {
++        struct vkd3d_upload_range *last = &reads->ranges[n - 1];
++        struct vkd3d_upload_range r = reads->ranges[i];
++        if (r.buffer != last->buffer || r.begin > last->end)
++            reads->ranges[n++] = r;
++        else if (r.end > last->end)
++            last->end = r.end;
++    }
++    reads->count = n;
++}
++
++static inline size_t vkd3d_upload_first(const struct vkd3d_upload_reads *reads, uint64_t buffer)
++{
++    size_t lo = 0, hi = reads->count;
++    while (lo < hi)
++    {
++        size_t mid = lo + (hi - lo) / 2;
++        if (reads->ranges[mid].buffer < buffer)
++            lo = mid + 1;
++        else
++            hi = mid;
++    }
++    return lo;
++}
++
++#endif
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 1d0c9d6..90e32fc 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -45,6 +45,7 @@
+ #include "config_flags.h"
+ #include "copy_utils.h"
+ #include "ready_upload.h"
++#include "ready_upload_ranges.h"
+ #include <assert.h>
+ #include <inttypes.h>
+ #include <limits.h>
+@@ -964,8 +965,16 @@ struct vkd3d_upload_page
+ };
+ 
+ #define VKD3D_UPLOAD_CACHE_PAGES 4096
++struct vkd3d_upload_snapshot
++{
++    struct vkd3d_upload_page *owner;
++    uint32_t visited;
++    uint16_t begin, end;
++};
++
+ struct vkd3d_upload_cache
+ {
++    struct vkd3d_upload_snapshot snapshots[VKD3D_UPLOAD_CACHE_PAGES];
+     uint8_t bytes[VKD3D_UPLOAD_CACHE_PAGES][4096];
+     uint32_t serial;
+     unsigned int available;
+@@ -1028,7 +1037,8 @@ struct vkd3d_memory_transfer_queue
+ 
+ void vkd3d_memory_transfer_queue_cleanup(struct vkd3d_memory_transfer_queue *queue);
+ HRESULT vkd3d_memory_transfer_queue_init(struct vkd3d_memory_transfer_queue *queue, struct d3d12_device *device);
+-HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue);
++HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue,
++        const struct vkd3d_upload_reads *reads);
+ void vkd3d_memory_transfer_queue_wait_value(struct vkd3d_memory_transfer_queue *queue, uint64_t value);
+ HRESULT vkd3d_memory_transfer_queue_write_subresource(struct vkd3d_memory_transfer_queue *queue,
+         struct d3d12_resource *resource, uint32_t subresource_idx, VkOffset3D offset, VkExtent3D extent);
+@@ -3562,6 +3572,7 @@ struct d3d12_command_list
+     bool debug_capture;
+     bool has_replaced_shaders;
+ 
++    struct vkd3d_upload_reads upload_reads;
+     struct vkd3d_index_buffer index_buffer;
+     struct vkd3d_dgc_batch dgc_batch;
+ 

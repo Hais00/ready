@@ -1,0 +1,211 @@
+nvidia-uvm: managed memory of a client from that client's reserve
+
+Ready runs the driver in its own process and serves other processes (clients) from it.
+A client's managed memory (cudaMallocManaged) is mapped in a Linux address space of its
+own (asm/client_mm.h of Ready's kernel, Engine/Kernel/client-mm.patch), and its CPU
+pages are lent to that process one by one. They must come from that client's part of
+the exportable reserve (asm/export.h) and from nowhere else, whoever needs them: the
+client's CPU fault, the GPU fault service thread, a migration or an eviction.
+
+The VA space records the export scope of the address space of its first managed mmap
+(another address space then gets EPERM). Every CPU chunk of a managed block is
+allocated through block_alloc_cpu_chunk(), which now passes that scope to the page
+allocation itself, not to the chunk's bookkeeping. Without CONFIG_LKL nothing changes.
+Applies to the kernel-open and kernel flavours of NVIDIA 620.85.02 (MIT/GPL-2.0).
+
+diff -ru a/nvidia-uvm/uvm.c b/nvidia-uvm/uvm.c
+--- a/nvidia-uvm/uvm.c	2026-12-21 22:12:41
++++ b/nvidia-uvm/uvm.c	2026-12-21 22:13:15
+@@ -40,7 +40,24 @@
+ #include "uvm_mem.h"
+ #include "uvm_kvmalloc.h"
+ #include "uvm_test_file.h"
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++#include <asm/client_mm.h>
+ 
++// Ready's in-process kernel: the managed ranges of a VA space all live in one
++// address space, the first one to map the file, and its export scope backs
++// their CPU pages (uvm_va_space.h). Another address space gets EPERM.
++static bool uvm_lkl_scope_take(uvm_va_space_t *va_space)
++{
++    NvU32 scope = lkl_mm_export_scope(current->mm);
++
++    if (!va_space->lkl_scope_fixed) {
++        va_space->lkl_scope = scope;
++        va_space->lkl_scope_fixed = true;
++    }
++    return va_space->lkl_scope == scope;
++}
++#endif
++
+ #define NVIDIA_UVM_DEVICE_NAME          "nvidia-uvm"
+ 
+ static dev_t g_uvm_base_dev;
+@@ -863,6 +880,14 @@
+     // path where we don't have this mm for sure, so we have to lock the VA
+     // space directly.
+     uvm_va_space_down_write(va_space);
++
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++    if (!uvm_lkl_scope_take(va_space)) {
++        uvm_va_space_up_write(va_space);
++        ret = -EPERM;
++        goto out;
++    }
++#endif
+ 
+     // uvm_va_range_create_mmap will catch collisions. Below are some example
+     // cases which can cause collisions. There may be others.
+diff -ru a/nvidia-uvm/uvm_pmm_sysmem.c b/nvidia-uvm/uvm_pmm_sysmem.c
+--- a/nvidia-uvm/uvm_pmm_sysmem.c	2026-12-21 22:12:41
++++ b/nvidia-uvm/uvm_pmm_sysmem.c	2026-12-21 22:13:15
+@@ -26,6 +26,9 @@
+ #include "uvm_kvmalloc.h"
+ #include "uvm_va_block.h"
+ #include "uvm_va_space.h"
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++#include <asm/export.h>
++#endif
+ 
+ #define DMA_ADDR_INVALID (~(dma_addr_t)0)
+ 
+@@ -535,10 +538,14 @@
+ 
+ static struct page *uvm_cpu_chunk_alloc_page(uvm_chunk_size_t alloc_size,
+                                              int nid,
+-                                             uvm_cpu_chunk_alloc_flags_t alloc_flags)
++                                             uvm_cpu_chunk_alloc_flags_t alloc_flags,
++                                             NvU32 scope)
+ {
+     gfp_t kernel_alloc_flags;
+     struct page *page;
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++    unsigned int saved = 0;
++#endif
+ 
+     UVM_ASSERT(is_power_of_2(alloc_size));
+     UVM_ASSERT(alloc_size & uvm_cpu_chunk_get_allocation_sizes());
+@@ -567,6 +574,14 @@
+     if (alloc_flags & UVM_CPU_CHUNK_ALLOC_FLAGS_ZERO)
+         kernel_alloc_flags |= __GFP_ZERO;
+ 
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++    // Only this allocation, not the chunk's own bookkeeping.
++    if (scope)
++        saved = lkl_export_enter(scope);
++#else
++    UVM_ASSERT(!scope);
++#endif
++
+     if (nid == NUMA_NO_NODE) {
+         page = alloc_pages(kernel_alloc_flags, get_order(alloc_size));
+     }
+@@ -575,6 +590,11 @@
+         page = alloc_pages_node(nid, kernel_alloc_flags, get_order(alloc_size));
+     }
+ 
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++    if (scope)
++        lkl_export_leave(saved);
++#endif
++
+     if (page) {
+         if (alloc_flags & UVM_CPU_CHUNK_ALLOC_FLAGS_STRICT)
+             UVM_ASSERT(page_to_nid(page) == nid);
+@@ -606,12 +626,21 @@
+                               int nid,
+                               uvm_cpu_chunk_t **new_chunk)
+ {
++    return uvm_cpu_chunk_alloc_scoped(alloc_size, alloc_flags, nid, 0, new_chunk);
++}
++
++NV_STATUS uvm_cpu_chunk_alloc_scoped(uvm_chunk_size_t alloc_size,
++                                     uvm_cpu_chunk_alloc_flags_t alloc_flags,
++                                     int nid,
++                                     NvU32 scope,
++                                     uvm_cpu_chunk_t **new_chunk)
++{
+     uvm_cpu_physical_chunk_t *chunk;
+     struct page *page;
+ 
+     UVM_ASSERT(new_chunk);
+ 
+-    page = uvm_cpu_chunk_alloc_page(alloc_size, nid, alloc_flags);
++    page = uvm_cpu_chunk_alloc_page(alloc_size, nid, alloc_flags, scope);
+     if (!page)
+         return NV_ERR_NO_MEMORY;
+ 
+diff -ru a/nvidia-uvm/uvm_pmm_sysmem.h b/nvidia-uvm/uvm_pmm_sysmem.h
+--- a/nvidia-uvm/uvm_pmm_sysmem.h	2026-12-21 22:12:41
++++ b/nvidia-uvm/uvm_pmm_sysmem.h	2026-12-21 22:13:15
+@@ -204,6 +204,15 @@
+                               int nid,
+                               uvm_cpu_chunk_t **new_chunk);
+ 
++// The same, with the pages taken from the reserve of an export scope of
++// Ready's in-process kernel (asm/export.h) when scope is not 0, and from
++// nowhere else: NV_ERR_NO_MEMORY when that reserve has no room.
++NV_STATUS uvm_cpu_chunk_alloc_scoped(uvm_chunk_size_t alloc_size,
++                                     uvm_cpu_chunk_alloc_flags_t flags,
++                                     int nid,
++                                     NvU32 scope,
++                                     uvm_cpu_chunk_t **new_chunk);
++
+ // Allocate a HMM CPU chunk.
+ //
+ // HMM chunks differ from normal CPU chunks in that the kernel has already
+diff -ru a/nvidia-uvm/uvm_va_block.c b/nvidia-uvm/uvm_va_block.c
+--- a/nvidia-uvm/uvm_va_block.c	2026-12-21 22:12:41
++++ b/nvidia-uvm/uvm_va_block.c	2026-12-21 22:13:15
+@@ -1525,6 +1525,14 @@
+     NV_STATUS status = NV_ERR_NO_MEMORY;
+     uvm_chunk_size_t alloc_size;
+     bool numa_fallback = false;
++    // Every path that needs CPU pages for managed memory comes here with its
++    // block: a CPU fault, the GPU fault service, a migration, an eviction for
++    // another allocation. The block's VA space names the reserve.
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++    NvU32 scope = uvm_va_block_get_va_space(block)->lkl_scope;
++#else
++    NvU32 scope = 0;
++#endif
+ 
+     if (block_test) {
+         // Return out of memory error if the tests have requested it. As opposed
+@@ -1543,14 +1551,14 @@
+     }
+ 
+     for_each_chunk_size_rev(alloc_size, cpu_allocation_sizes) {
+-        status = uvm_cpu_chunk_alloc(alloc_size, flags, nid, chunk);
++        status = uvm_cpu_chunk_alloc_scoped(alloc_size, flags, nid, scope, chunk);
+         if (status == NV_OK)
+             break;
+ 
+         if ((flags & UVM_CPU_CHUNK_ALLOC_FLAGS_STRICT) && (num_possible_nodes() > 1)) {
+             flags &= ~UVM_CPU_CHUNK_ALLOC_FLAGS_STRICT;
+             numa_fallback = true;
+-            status = uvm_cpu_chunk_alloc(alloc_size, flags, NUMA_NO_NODE, chunk);
++            status = uvm_cpu_chunk_alloc_scoped(alloc_size, flags, NUMA_NO_NODE, scope, chunk);
+             if (status == NV_OK)
+                 break;
+         }
+diff -ru a/nvidia-uvm/uvm_va_space.h b/nvidia-uvm/uvm_va_space.h
+--- a/nvidia-uvm/uvm_va_space.h	2026-12-21 22:12:41
++++ b/nvidia-uvm/uvm_va_space.h	2026-12-21 22:13:15
+@@ -432,6 +432,16 @@
+ 
+     // Queue item for deferred f_ops->release() handling
+     nv_kthread_q_item_t deferred_release_q_item;
++
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++    // Ready's in-process kernel: the export scope of the client process whose
++    // address space holds this VA space's managed mappings (asm/client_mm.h),
++    // fixed by the first mmap. Every CPU page of its managed memory comes from
++    // that client's reserve and from nowhere else (asm/export.h). 0 is the
++    // host's own address space, which allocates as upstream does.
++    NvU32 lkl_scope;
++    bool lkl_scope_fixed;
++#endif
+ };
+ 
+ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va_space_ptr, NvU64 flags);

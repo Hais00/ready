@@ -1,0 +1,49 @@
+// Synthetic Valve VDF fixture for Phase 1 offline parser tests
+"appinfo"
+{
+	"appid"		"440"
+	"common"
+	{
+		"name"		"Team Fortress 2"
+		"type"		"Game"
+		"oslist"		"windows,macos,linux"
+		"icon"		"e3f595a92552da3d664ad00277fad2107345f743"
+		"steam_release_date"		"1191974400"
+		"short_description"		"Nine distinct classes provide a broad range of <b>tactical</b> abilities."
+		"library_assets"
+		{
+			"library_capsule"		"en"
+			"header"		"header.jpg"
+		}
+		"associations"
+		{
+			"0"
+			{
+				"type"		"developer"
+				"name"		"Valve"
+			}
+			"1"
+			{
+				"type"		"publisher"
+				"name"		"Valve"
+			}
+		}
+	}
+	"config"
+	{
+		"launch"
+		{
+			"0"
+			{
+				"executable"		"tf.exe"
+				"arguments"		"-steam"
+				"type"		"default"
+				"config"
+				{
+					"oslist"		"windows"
+					"osarch"		"64"
+				}
+			}
+		}
+	}
+}

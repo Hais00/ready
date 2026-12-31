@@ -1,0 +1,18 @@
+From: Ready contributors
+Subject: [PATCH] lkd: include missing guest paths in opt-in syscall traces
+
+Under LKD_TRACE, report the guest path for ENOENT from open/openat/creat.
+This uses the already copied path and leaves normal syscall behavior intact.
+License: GPL-3.0-only
+
+diff --git a/lkd/src/fs/sys_open.c b/lkd/src/fs/sys_open.c
+--- a/lkd/src/fs/sys_open.c
++++ b/lkd/src/fs/sys_open.c
+@@ -115,6 +115,7 @@
+     if (n == 0) return -LX_ENOENT;
+     lkd_fdobj *o;
+     int rc = lkd_vfs_open(t, dirfd, path, fl, mode, &o);
++    if (rc == -LX_ENOENT && lkd_trace_level()) lkd_log("openat missing path %s", path);
+     if (rc < 0) return rc;
+     int fd = lkd_fd_alloc(t, o, 0, (fl & LX_O_CLOEXEC) != 0);
+     lkd_fdobj_put(o);

@@ -1,0 +1,25 @@
+nvidia-drm: build without DRM fbdev emulation
+
+Ready's in-process Linux kernel has CONFIG_DRM_FBDEV_EMULATION disabled: there is no
+console. drm_fb_helper_* is then not declared, but the conftest still enables the
+fbdev paths when the setup helpers exist. Disable them when the emulation is off.
+Applies to the kernel-open and kernel flavours of NVIDIA 620.85.02 (MIT/GPL-2.0).
+
+--- a/nvidia-drm/nvidia-drm-conftest.h
++++ b/nvidia-drm/nvidia-drm-conftest.h
+@@ -87,7 +87,15 @@
+ #endif
+ #endif
+ 
++/* drm_fb_helper_* is only declared with CONFIG_DRM_FBDEV_EMULATION. */
++#if !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION)
++#undef NV_DRM_FBDEV_AVAILABLE
++#undef NV_DRM_FBDEV_GENERIC_AVAILABLE
++#undef NV_DRM_FBDEV_TTM_AVAILABLE
++#undef NV_DRM_CLIENT_AVAILABLE
++#endif
+ 
++
+ /*
+  * DRM color pipeline support (drm_colorop) was added by commit cfc27680ee20
+  * ("drm/colorop: Introduce new drm_colorop mode object") in Linux v6.19-rc1.

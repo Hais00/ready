@@ -1,0 +1,271 @@
+#version 450
+#ifdef READY_PLANES
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
+// SPDX-License-Identifier: GPL-3.0-only
+// One invocation owns one pixel. Tiles list the overlapping commands in
+// paint order. Walk them front to back so opaque content hides earlier work.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Job { uint width, height, columns, table, color; } job;
+layout(std430, binding = 0) readonly buffer Commands { uint data[]; };
+layout(std430, binding = 1) writeonly buffer Page { uint pixels[]; };
+
+vec4 rect(uint base)
+{
+    return uintBitsToFloat(uvec4(data[base], data[base + 1], data[base + 2], data[base + 3]));
+}
+
+vec4 imageAt(uint base, uvec2 size, vec2 uv)
+{
+    vec2 p = clamp(uv * vec2(size) - 0.5, vec2(0), vec2(size - 1u));
+    uvec2 lo = uvec2(p), hi = min(lo + 1u, size - 1u);
+    uint top = base + lo.y * size.x, bottom = base + hi.y * size.x;
+    vec2 f = fract(p);
+    return mix(mix(unpackUnorm4x8(data[top + lo.x]), unpackUnorm4x8(data[top + hi.x]), f.x),
+               mix(unpackUnorm4x8(data[bottom + lo.x]), unpackUnorm4x8(data[bottom + hi.x]), f.x), f.y);
+}
+
+// A float or P010 layer activates linear BT.2020 compositing. Output
+// 0 = legacy BGRA, 1 = SDR tone map, 2 = PQ AB30, 3 = SDR AB3S,
+// 4 = wide SDR clipped to BGRA when no ten-bit page port is available.
+vec4 linearTexel(uint offset)
+{
+    vec4 c = vec4(unpackHalf2x16(data[offset]), unpackHalf2x16(data[offset+1]));
+    if (any(isnan(c)) || any(isinf(c))) return vec4(0);
+    return clamp(c, vec4(-16.,-16.,-16.,0.), vec4(16.,16.,16.,1.));
+}
+vec4 readLinear(uint base, uvec2 size, vec2 uv)
+{
+    if (all(equal(size,uvec2(1)))) return linearTexel(base);
+    vec2 p = clamp(uv * vec2(size) - 0.5, vec2(0), vec2(size - 1u));
+    uvec2 lo = uvec2(p), hi = min(lo + 1u, size - 1u);
+    uint top = base + 2u * lo.y * size.x, bottom = base + 2u * hi.y * size.x;
+    vec2 f = fract(p);
+    return mix(mix(linearTexel(top + 2u * lo.x), linearTexel(top + 2u * hi.x), f.x),
+               mix(linearTexel(bottom + 2u * lo.x), linearTexel(bottom + 2u * hi.x), f.x), f.y);
+}
+vec3 linearTo2020(vec3 rgb)
+{
+    return 203. * (mat3(0.627404,0.069097,0.016391, 0.329283,0.919540,0.088013, 0.043313,0.011363,0.895596) * rgb);
+}
+vec3 gammaSDR(vec3 rgb)
+{
+    rgb = clamp(rgb, 0., 1.);
+    return mix(1.055*pow(rgb,vec3(1./2.4))-0.055,12.92*rgb,lessThanEqual(rgb,vec3(0.0031308)));
+}
+vec3 eotfPQ(vec3 v)
+{
+    vec3 p = pow(clamp(v, 0., 1.), vec3(32. / 2523.));
+    return 10000. * pow(max(p - 3424./4096., 0.) / (2413./128. - (2392./128.) * p), vec3(16384./2610.));
+}
+vec3 toPQ(vec3 nits)
+{
+    vec3 p = pow(clamp(nits, 0., 1000.) / 10000., vec3(2610./16384.));
+    return pow((3424./4096. + (2413./128.) * p) / (1. + (2392./128.) * p), vec3(2523./32.));
+}
+vec3 eotfHLG(vec3 v)
+{
+    vec3 scene = mix((exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12., v*v/3., lessThanEqual(v, vec3(0.5)));
+    return 1000. * scene * pow(dot(scene, vec3(0.2627, 0.6780, 0.0593)), 0.2);
+}
+vec3 fromSRGB(vec3 s)
+{
+    vec3 linear = mix(pow((s+0.055)/1.055,vec3(2.4)), s/12.92, lessThanEqual(s,vec3(0.04045)));
+    return linearTo2020(linear);
+}
+vec3 toSDR(vec3 nits, bool toneMap)
+{
+    vec3 rgb = max(mat3(1.660491,-0.124550,-0.018151, -0.587641,1.132900,-0.100579, -0.072850,-0.008350,1.118730) * nits,0.) / 203.;
+    float peak = max(rgb.r,max(rgb.g,rgb.b));
+    if (toneMap && peak > 0.75) rgb *= (1. - 0.25*exp(-4.*(peak-0.75))) / peak;
+    return mix(1.055*pow(rgb,vec3(1./2.4))-0.055,12.92*rgb,lessThanEqual(rgb,vec3(0.0031308)));
+}
+vec3 readP010(uint base, uvec2 size, uvec2 pos)
+{
+    uint word = data[base + (pos.y * size.x + pos.x) / 2u];
+    uint uv = data[base + (size.y + pos.y/2u)*(size.x/2u) + pos.x/2u];
+    return vec3((word >> (6u + (pos.x & 1u)*16u)) & 1023u, (uv >> 6u) & 1023u, uv >> 22u);
+}
+vec3 videoAt(uint base, uvec2 size, vec2 uv, uint transfer)
+{
+    vec2 p = clamp(uv*vec2(size) - 0.5, vec2(0), vec2(size - 1u));
+    uvec2 a = uvec2(p), b = min(a + 1u, size - 1u);
+    vec2 f = fract(p);
+    vec3 codes = mix(mix(readP010(base,size,a), readP010(base,size,uvec2(b.x,a.y)),f.x),
+                     mix(readP010(base,size,uvec2(a.x,b.y)), readP010(base,size,b),f.x), f.y);
+    vec3 yuv = (codes - vec3(64.,512.,512.)) / vec3(876.,896.,896.);
+    vec3 v = clamp(yuv.xxx + vec3(1.4746*yuv.z, -0.164553*yuv.y - 0.571353*yuv.z, 1.8814*yuv.y), 0., 1.);
+    return transfer == 1u ? eotfPQ(v) : eotfHLG(v);
+}
+
+#ifdef READY_RESIDENT
+// Static descriptor selection works even without dynamic or non-uniform
+// storage buffer indexing. Every slot is bound, unused slots alias Commands.
+layout(std430, binding = 2) readonly buffer VideoFrame { uint words[]; } frames[8];
+
+// Fetch all four bilinear taps in a single descriptor selection. This
+// avoids multiplying the control-flow graph by each component and tap.
+#define FRAME_WORDS(slot, offsets) uvec4( \
+    frames[slot].words[offsets.x / 4u], frames[slot].words[offsets.y / 4u], \
+    frames[slot].words[offsets.z / 4u], frames[slot].words[offsets.w / 4u])
+#define FRAME_CASE(slot) case slot: luma = FRAME_WORDS(slot, ys); pair = FRAME_WORDS(slot, uvs); break
+
+#ifdef READY_PLANES
+// The decoder owns the image and exposes its planes individually. Fetch
+// unfiltered to keep siting and scaling identical to the storage path.
+layout(binding = 3) uniform texture2D planes[16];
+#define PLANE_SAMPLE(slot, pos) vec3(texelFetch(planes[slot * 2], pos, 0).r, texelFetch(planes[slot * 2 + 1], pos / 2, 0).rg)
+#define PLANE_CASE(slot) case slot: return mix( \
+    mix(PLANE_SAMPLE(slot, a), PLANE_SAMPLE(slot, ivec2(b.x,a.y)), f.x), \
+    mix(PLANE_SAMPLE(slot, ivec2(a.x,b.y)), PLANE_SAMPLE(slot, b), f.x), f.y)
+
+vec3 samplePlanes(uint slot, ivec2 a, ivec2 b, vec2 f)
+{
+    switch (slot) {
+    PLANE_CASE(0u);
+    PLANE_CASE(1u);
+    PLANE_CASE(2u);
+    PLANE_CASE(3u);
+    PLANE_CASE(4u);
+    PLANE_CASE(5u);
+    PLANE_CASE(6u);
+    PLANE_CASE(7u);
+    default: return vec3(0);
+    }
+}
+#endif
+
+vec3 bufferCodes(uint slot, uint pitch, uint chroma, bool high, uvec2 a, uvec2 b, vec2 f)
+{
+    uvec4 x = uvec4(a.x,b.x,a.x,b.x), y = uvec4(a.y,a.y,b.y,b.y);
+    // NV12 rows need not end on a four-byte boundary. The last word of the
+    // allocation includes padding. The CPU validated both plane extents.
+    uvec4 ys = y * pitch + x * (high ? 2u : 1u);
+    uvec4 uvs = chroma + (y / 2u) * pitch + (x / 2u) * (high ? 4u : 2u);
+    uvec4 luma, pair;
+    switch (slot) {
+    FRAME_CASE(0u);
+    FRAME_CASE(1u);
+    FRAME_CASE(2u);
+    FRAME_CASE(3u);
+    FRAME_CASE(4u);
+    FRAME_CASE(5u);
+    FRAME_CASE(6u);
+    FRAME_CASE(7u);
+    default: return vec3(0);
+    }
+    const uint shift10 = 6u;
+    uint shift = high ? shift10 : 0u, mask = high ? 1023u : 255u;
+    luma >>= (ys & 3u) * 8u + shift;
+    pair >>= (uvs & 3u) * 8u + shift;
+    vec4 weights = vec4(vec2(1. - f.x, f.x) * (1. - f.y), vec2(1. - f.x, f.x) * f.y);
+    return vec3(dot(vec4(luma & mask), weights), dot(vec4(pair & mask), weights),
+                      dot(vec4((pair >> (high ? 16u : 8u)) & mask), weights));
+}
+
+vec3 residentVideo(uint base, uvec2 size, vec2 uv, uint transfer)
+{
+    uint slot = data[base], pitch = data[base + 1], chroma = data[base + 2];
+    bool high = (transfer >= 6u && transfer <= 9u) || transfer == 11u;
+    vec2 p = clamp(uv*vec2(size) - 0.5, vec2(0), vec2(size - 1u));
+    uvec2 a = uvec2(p), b = min(a + 1u, size - 1u);
+    vec3 codes;
+#ifdef READY_PLANES
+    if (data[base + 3] != 0u)
+        codes = samplePlanes(slot, ivec2(a), ivec2(b), fract(p)) * (high ? 65535. / 64. : 255.);
+    else
+#endif
+        codes = bufferCodes(slot, pitch, chroma, high, a, b, fract(p));
+    vec3 yuv = (codes / (high ? 4. : 1.) - vec3(16.,128.,128.)) / vec3(219.,224.,224.);
+    bool rec601 = transfer == 5u || transfer == 11u;
+    bool rec709 = transfer == 4u || transfer == 8u;
+    vec4 k = rec601 ? vec4(1.402,-0.344136,-0.714136,1.772)
+           : rec709 ? vec4(1.5748,-0.187324,-0.468124,1.8556)
+                    : vec4(1.4746,-0.164553,-0.571353,1.8814);
+    vec3 v = clamp(yuv.xxx + vec3(k.x*yuv.z, dot(k.yz,yuv.yz), k.w*yuv.y), 0., 1.);
+    if (transfer == 6u || transfer == 12u) return eotfPQ(v);
+    if (transfer == 7u || transfer == 13u) return eotfHLG(v);
+    // Invert the SDR video transfer, then blend in the same linear-light
+    // space as the other page layers. The final pass applies sRGB or PQ.
+    vec3 linear = mix(pow((v+0.099)/1.099,vec3(1./0.45)),v/4.5,lessThan(v,vec3(0.081)));
+    return rec601 || rec709 ? linearTo2020(linear) : 203. * linear;
+}
+#endif
+
+void main()
+{
+    uvec2 pixel = gl_GlobalInvocationID.xy;
+    if (pixel.x >= job.width || pixel.y >= job.height)
+        return;
+
+    uint cell = job.table + pixel.x / 16u + (pixel.y / 16u) * job.columns;
+    vec2 p = vec2(pixel), center = p + 0.5;
+    vec4 result = vec4(0);
+    float remaining = 1.0;
+    uint first = data[cell];
+    for (uint end = data[cell + 1]; end > first && remaining > 0.0; --end) {
+        uint at = data[end - 1];
+        vec4 box = rect(at), clip = rect(at + 4);
+        vec2 lower = max(p, max(box.xy, clip.xy));
+        vec2 upper = min(p + 1.0, min(box.xy + box.zw, clip.xy + clip.zw));
+        vec2 extent = upper - lower;
+        if (min(extent.x, extent.y) <= 0.0)
+            continue;
+        float coverage = extent.x * extent.y;
+        vec2 radius = uintBitsToFloat(uvec2(data[at + 8], data[at + 9]));
+        if (min(radius.x, radius.y) > 0.0) {
+            // Integrate the intersection of the clipped pixel and the
+            // elliptical corner. Test the nearest/farthest corners first.
+            vec2 mid = box.xy + box.zw * 0.5;
+            vec2 inner = box.zw * 0.5 - radius;
+            vec2 q = abs((upper + lower) * 0.5 - mid) - inner;
+            vec2 nearEdge = max(q - extent * 0.5, 0.0) / radius;
+            if (dot(nearEdge, nearEdge) >= 1.0)
+                continue;
+            vec2 farEdge = max(q + extent * 0.5, 0.0) / radius;
+            if (dot(farEdge, farEdge) > 1.0) {
+                float samples = 0.0;
+                for (int i = 0; i < 16; ++i) {
+                    vec2 samplePoint = lower + (vec2(i % 4, i / 4) + 0.5) * (extent * 0.25);
+                    vec2 distance = max(abs(samplePoint - mid) - inner, 0.0) / radius;
+                    samples += float(dot(distance, distance) <= 1.0);
+                }
+                coverage *= samples / 16.0;
+            }
+        }
+        // Both packed ARGB and the bitmap's bytes unpack to B,G,R,A.
+        vec4 source = unpackUnorm4x8(data[at + 10]);
+        source.rgb *= source.a;
+        uvec2 imageSize = uvec2(data[at + 11], data[at + 12]);
+        uint transfer = data[at + 14];
+#ifdef READY_RESIDENT
+        if (transfer >= 4u)
+            source = vec4(residentVideo(at+16, imageSize, (center-box.xy)/box.zw, transfer), 1.);
+        else
+#endif
+        if (transfer == 3u) {
+            source = readLinear(at+16, imageSize, (center-box.xy)/box.zw);
+            // The input is already premultiplied in linear light.
+            source.rgb = linearTo2020(source.rgb);
+        } else if (transfer != 0u)
+            source = vec4(videoAt(at+16, imageSize, (center-box.xy)/box.zw, transfer), 1.);
+        else {
+            if (imageSize.x != 0u)
+                source *= imageAt(at + 16, imageSize, (center - box.xy) / box.zw);
+            if (job.color != 0u && source.a > 0.)
+                source.rgb = fromSRGB(source.bgr / source.a) * source.a;
+        }
+        result += source * (coverage * remaining);
+        // Copy replaces covered pixels regardless of source opacity.
+        remaining *= 1.0 - coverage * (data[at + 13] == 1u ? 1.0 : source.a);
+    }
+    if (job.color == 2u || job.color == 3u) {
+        vec3 encoded = job.color == 2u ? toPQ(result.rgb) : gammaSDR(result.rgb / 203.);
+        uvec3 code = uvec3(round(clamp(encoded,0.,1.) * 1023.));
+        pixels[pixel.y * job.width + pixel.x] = 0xc0000000u | code.r | (code.g << 10) | (code.b << 20);
+    } else {
+        if ((job.color == 1u || job.color == 4u) && result.a > 0.)
+            result.rgb = toSDR(result.rgb / result.a, job.color == 1u).bgr * result.a;
+        pixels[pixel.y * job.width + pixel.x] = packUnorm4x8(result);
+    }
+}

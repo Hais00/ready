@@ -1,0 +1,14 @@
+Ready StoreBridge original code is GPL-3.0-only.
+
+Protocol implementations were reconstructed from the publicly available GameNative
+source at eaa715cf38fddfea6f8d1278c7dd89c0bb50e063:
+https://github.com/utkarshdalal/GameNative
+GameNative is GPL-3.0, copyright its respective contributors. In particular,
+Amazon device-auth request structure, entitlement pagination, and public launcher
+identifiers follow service/amazon and service/gog. Closed GameNative libraries
+are neither used nor redistributed. The remaining download adapters use heroic-gogdl
+and Nile. See dependencies.lock.json for attribution and source archives.
+For Steam and Epic see the separate native engine notices.
+
+Storefront metadata only proves macOS availability, not Apple Silicon support.
+Mach-O inspection is mandatory before labelling a downloaded macOS build native.

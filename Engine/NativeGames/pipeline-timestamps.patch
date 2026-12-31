@@ -1,0 +1,384 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2352,6 +2352,12 @@
+     /// hazard barrier, in nanoseconds. Neither interval measures a stall a later consumer pays.
+     pub fn ready_barrier_sample(&self) -> Option<(u64, u64)> {
+         self.state().ready_results.as_ref()?.barrier
++    }
++
++    /// GPU completion-frontier delta for one sampled launch, in nanoseconds.
++    /// Available only after successful retirement. Zero is a valid measurement.
++    pub fn ready_pipeline_ns(&self) -> Option<u64> {
++        self.state().ready_results.as_ref()?.pipeline_ns
+     }
+ 
+     /// For the device tests: how many of its pair of timestamp queries its retirement reset
+@@ -2666,7 +2672,60 @@
+             Ok(())
+         } else {
+             Err(Error::Refused(Refusal::OtherDevice))
++        }
++    }
++
++    pub(crate) fn arm_pipeline_sample(&mut self) -> bool {
++        if self.gpu.ready.is_none() {
++            self.gpu.ready = ReadyQueries::new(self.device.core(), false).map(Box::new);
+         }
++        self.gpu
++            .ready
++            .as_mut()
++            .is_some_and(|ready| ready.arm_pipeline())
++    }
++
++    pub(crate) fn reject_pipeline_sample(&mut self) {
++        if let Some(ready) = &mut self.gpu.ready {
++            ready.reject_pipeline();
++        }
++    }
++
++    pub(crate) fn finish_pipeline_sample(&mut self) -> bool {
++        self.gpu.ready.as_mut().is_some_and(|ready| ready.finish_pipeline())
++    }
++
++    /// # Safety
++    /// `record` records the existing launch in `command`, leaving it open.
++    #[inline]
++    pub(crate) unsafe fn ready_pipeline_work(
++        &mut self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        eligible: bool,
++        record: impl FnOnce(),
++    ) {
++        let Some(ready) = self
++            .gpu
++            .ready
++            .as_mut()
++            .filter(|ready| ready.pipeline_pending())
++        else {
++            record();
++            return;
++        };
++        let eligible = eligible
++            && self.gpu.late.is_none()
++            && self
++                .gpu
++                .segments
++                .last()
++                .is_some_and(|segment| segment.command == Some(command))
++            && self.open_pass.as_ref().is_none_or(|open| {
++                open.command == command && open.pass.layers == 1 && open.pass.objects.is_none()
++            });
++        // SAFETY: the checks restrict timestamp commands to an inline current primary.
++        unsafe { ready.pipeline_work(device, command, eligible, record) };
+     }
+ 
+     pub(crate) fn ready_mark_existing(&mut self) -> bool {
+@@ -5942,8 +6001,11 @@
+         // Ahead copies run in a separate primary, before any mark in the primary they lead.
+         // Their physical time is outside a same-primary interval, although the local tally can
+         // count them inside the logical interval (`ReadyMark::copies_ahead`).
+-        (gpu.parts.is_empty() && (!result.marks.is_empty() || result.barrier.is_some()))
+-            .then(|| Box::new(result))
++        (gpu.parts.is_empty()
++            && (!result.marks.is_empty()
++                || result.barrier.is_some()
++                || result.pipeline_ns.is_some()))
++        .then(|| Box::new(result))
+     });
+     let stages = {
+         let mut state = lock(&inner.state);
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -764,6 +764,19 @@
+ }
+ 
+ impl ComputeCommandEncoder {
++    /// Request a diagnostic timestamp pair for the next single direct launch. Call
++    /// `finish_pipeline_sample` after that operation. No commands are recorded here.
++    pub fn arm_pipeline_sample(&mut self) -> bool {
++        self.building
++            .as_deref_mut()
++            .is_some_and(Building::arm_pipeline_sample)
++    }
++
++    /// End the diagnostic request. True if exactly one eligible launch was bracketed.
++    pub fn finish_pipeline_sample(&mut self) -> bool {
++        self.building.as_deref_mut().is_some_and(Building::finish_pipeline_sample)
++    }
++
+     /// An encoder, `serial` or concurrent, that records into `building`, of `command_buffer`, which
+     /// is open.
+     // Inlined: a program's encoder is made and ended with no call between.
+@@ -4722,14 +4735,16 @@
+             if !push.is_empty() && self.push_needed(push) {
+                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+             }
+-            match *launch {
+-                Launch::Direct(groups) => {
+-                    device.cmd_dispatch(command, groups[0], groups[1], groups[2]);
++            self.ready_pipeline_work(device, command, matches!(launch, Launch::Direct(_)), || {
++                match *launch {
++                    Launch::Direct(groups) => {
++                        device.cmd_dispatch(command, groups[0], groups[1], groups[2]);
++                    }
++                    Launch::Indirect(buffer, offset) => {
++                        device.cmd_dispatch_indirect(command, buffer, offset);
++                    }
+                 }
+-                Launch::Indirect(buffer, offset) => {
+-                    device.cmd_dispatch_indirect(command, buffer, offset);
+-                }
+-            }
++            });
+         }
+         Ok(())
+     }
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2719,6 +2719,19 @@
+ }
+ 
+ impl RenderCommandEncoder {
++    /// Request a diagnostic timestamp pair for the next single direct launch. Call
++    /// `finish_pipeline_sample` after that operation. No commands are recorded here.
++    pub fn arm_pipeline_sample(&mut self) -> bool {
++        self.building
++            .as_deref_mut()
++            .is_some_and(Building::arm_pipeline_sample)
++    }
++
++    /// End the diagnostic request. True if exactly one eligible launch was bracketed.
++    pub fn finish_pipeline_sample(&mut self) -> bool {
++        self.building.as_deref_mut().is_some_and(Building::finish_pipeline_sample)
++    }
++
+     fn building(&mut self) -> &mut Building {
+         recording(&mut self.building)
+     }
+@@ -7456,6 +7469,8 @@
+                     if let Some(stated) = call.stated([instance_count, base_instance]) {
+                         let stated = (stated, index.is_some());
+                         let state = (strides, core.capabilities.feedback_loop, discards);
++                        // This records alternatives whose selection happens at submission.
++                        building.reject_pipeline_sample();
+                         draw_either(core, building, command, stated, (twin, state))?;
+                         continue;
+                     }
+@@ -7519,11 +7534,21 @@
+                         tasks.cmd_draw_mesh_tasks_indirect(command, records, at, 1, stride)
+                     }
+                     Call::Commands { .. } | Call::Mesh(..) | Call::MeshCommand(_) => {}
+-                    _ => launch(
++                    _ => building.ready_pipeline_work(
+                         device,
+                         command,
+-                        call,
+-                        ([instance_count, base_instance], index.is_some(), first_index),
++                        PLAIN
++                            && bits.is_none()
++                            && twin == vk::Pipeline::null()
++                            && matches!(call, Call::Direct { .. } | Call::Indexed { .. }),
++                        || {
++                            launch(
++                                device,
++                                command,
++                                call,
++                                ([instance_count, base_instance], index.is_some(), first_index),
++                            )
++                        },
+                     ),
+                 }
+                 // Where a mode's query counts the first draw by bits alone, it ends after it, and
+@@ -8304,11 +8329,18 @@
+             let first_index = index.map_or(0, |(_, index)| {
+                 bind_index(building, device, command, index, call, self.primitives.1 == Some(false))
+             });
+-            launch(
++            building.ready_pipeline_work(
+                 device,
+                 command,
+-                call,
+-                ([instance_count, base_instance], index.is_some(), first_index),
++                matches!(call, Call::Direct { .. } | Call::Indexed { .. }),
++                || {
++                    launch(
++                        device,
++                        command,
++                        call,
++                        ([instance_count, base_instance], index.is_some(), first_index),
++                    )
++                },
+             );
+         }
+         Ok(true)
+--- a/crates/metal2vulkan-runtime/src/ready_marks.rs
++++ b/crates/metal2vulkan-runtime/src/ready_marks.rs
+@@ -8,7 +8,8 @@
+ 
+ const MARKS: usize = 64;
+ const BARRIER_FIRST: u32 = MARKS as u32;
+-const QUERIES: u32 = BARRIER_FIRST + 3;
++const PIPELINE_FIRST: u32 = BARRIER_FIRST + 3;
++const QUERIES: u32 = PIPELINE_FIRST + 2;
+ const POOLS: usize = 16;
+ 
+ /// One diagnostic mark of a completed [`crate::CommandBuffer`]. Counts are cumulative local
+@@ -96,12 +97,24 @@
+     primary: vk::CommandBuffer,
+     segment: u32,
+     sampled: bool,
++    pipeline: Pipeline,
+ }
+ 
++#[derive(Default, PartialEq, Eq)]
++enum Pipeline {
++    #[default]
++    Unused,
++    Armed,
++    Written,
++    Accepted,
++    Rejected,
++}
++
+ #[derive(Default)]
+ pub(crate) struct ReadyResults {
+     pub(crate) marks: Vec<ReadyMark>,
+     pub(crate) barrier: Option<(u64, u64)>,
++    pub(crate) pipeline_ns: Option<u64>,
+ }
+ 
+ impl ReadyQueries {
+@@ -114,6 +127,7 @@
+             primary: vk::CommandBuffer::null(),
+             segment: 0,
+             sampled: false,
++            pipeline: Pipeline::Unused,
+         })
+     }
+ 
+@@ -206,7 +220,7 @@
+         command: vk::CommandBuffer,
+         barrier: impl FnOnce(),
+     ) {
+-        if self.sampled {
++        if self.sampled || self.pipeline != Pipeline::Unused {
+             barrier();
+             return;
+         }
+@@ -219,6 +233,56 @@
+         barrier();
+         // SAFETY: same command and range.
+         unsafe { self.write(device, command, BARRIER_FIRST + 2) };
++    }
++
++    pub(crate) fn arm_pipeline(&mut self) -> bool {
++        if self.pipeline != Pipeline::Unused {
++            return false;
++        }
++        self.pipeline = Pipeline::Armed;
++        true
++    }
++
++    pub(crate) fn pipeline_pending(&self) -> bool {
++        matches!(self.pipeline, Pipeline::Armed | Pipeline::Written)
++    }
++
++    pub(crate) fn reject_pipeline(&mut self) {
++        if self.pipeline_pending() {
++            self.pipeline = Pipeline::Rejected;
++        }
++    }
++
++    pub(crate) fn finish_pipeline(&mut self) -> bool {
++        let written = self.pipeline == Pipeline::Written;
++        self.pipeline = if written { Pipeline::Accepted } else { Pipeline::Rejected };
++        written
++    }
++
++    /// # Safety
++    /// If eligible, `command` is an inline recording primary with no multiview.
++    /// `record` records exactly one work item in that primary.
++    pub(crate) unsafe fn pipeline_work(
++        &mut self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        eligible: bool,
++        record: impl FnOnce(),
++    ) {
++        match self.pipeline {
++            Pipeline::Armed if eligible => {
++                self.pipeline = Pipeline::Written;
++                unsafe { self.write(device, command, PIPELINE_FIRST) };
++                record();
++                unsafe { self.write(device, command, PIPELINE_FIRST + 1) };
++            }
++            Pipeline::Armed | Pipeline::Written => {
++                // Ineligible Vulkan operation or multiple launches for the selected operation.
++                self.pipeline = Pipeline::Rejected;
++                record();
++            }
++            _ => record(),
++        }
+     }
+ 
+     unsafe fn write(&self, device: &ash::Device, command: vk::CommandBuffer, query: u32) {
+@@ -257,13 +321,19 @@
+             })
+             .is_ok()
+         };
+-        let (result, complete) = read_results(
++        let (mut result, complete) = read_results(
+             core.ticks,
+             std::mem::take(&mut self.marks),
+             self.sampled,
+             read,
+         );
+-        if complete {
++        let mut pair = [0; 2];
++        let sampled = self.pipeline == Pipeline::Accepted;
++        let have_pipeline = !sampled || read(PIPELINE_FIRST, &mut pair);
++        if sampled && have_pipeline {
++            result.pipeline_ns = pipeline_ns(core.ticks, pair);
++        }
++        if complete && have_pipeline {
+             times::reset(&core.device, self.pool, 0, QUERIES);
+             core.ready_pools.give_back(self.pool);
+         }
+@@ -288,7 +358,14 @@
+     let barrier = (sampled && have_barrier)
+         .then(|| barrier_pair(ticks, barrier))
+         .flatten();
+-    (ReadyResults { marks, barrier }, have_marks && have_barrier)
++    (
++        ReadyResults {
++            marks,
++            barrier,
++            pipeline_ns: None,
++        },
++        have_marks && have_barrier,
++    )
+ }
+ 
+ fn forward(ticks: Ticks, a: u64, b: u64) -> Option<f64> {
+@@ -308,6 +385,10 @@
+     true
+ }
+ 
++fn pipeline_ns(ticks: Ticks, [a, b]: [u64; 2]) -> Option<u64> {
++    Some(forward(ticks, a, b)?.round() as u64)
++}
++
+ fn barrier_pair(ticks: Ticks, [a, b, c]: [u64; 3]) -> Option<(u64, u64)> {
+     Some((
+         forward(ticks, a, b)?.round() as u64,
+@@ -330,6 +411,9 @@
+         ));
+         assert_eq!(marks.map(|mark| mark.ns), [0, 0, 2, 3]);
+         assert!(!apply_times(ticks, &mut marks[..2], &[4, 3]));
++        assert_eq!(pipeline_ns(ticks, [254, 1]), Some(3));
++        assert_eq!(pipeline_ns(ticks, [1, 1]), Some(0));
++        assert_eq!(pipeline_ns(ticks, [1, 0]), None);
+         assert_eq!(barrier_pair(ticks, [254, 0, 3]), Some((2, 3)));
+         assert_eq!(barrier_pair(ticks, [2, 2, 1]), None);
+     }

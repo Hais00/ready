@@ -1,0 +1,47 @@
+diff --git a/arch/lkl/include/asm/barrier.h b/arch/lkl/include/asm/barrier.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/include/asm/barrier.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_BARRIER_H
++#define _ASM_LKL_BARRIER_H
++
++/*
++ * The library drives real PCI devices from an arm64 host. asm-generic falls
++ * back to compiler barriers "if nothing better is provided", which is right for
++ * an x86 host and for devices that are emulated behind lkl_ops, but an arm64
++ * CPU may show a store to a doorbell to the device before the stores that
++ * filled the ring, and may read a ring entry before the pointer that announces
++ * it. "Yes, this is required on UP too when we're talking to devices."
++ *
++ * The same instructions as arch/arm64/include/asm/barrier.h. Between the
++ * threads of this UP kernel the smp_*() variants could stay compiler barriers.
++ * But drivers also use them against a device: nvidia-uvm reads the valid word
++ * of a fault entry that the GPU writes, then smp_mb__after_atomic(), then the
++ * rest of the entry. An SMP arm64 kernel gives them "dmb ish", so do we.
++ */
++#ifndef __ASSEMBLY__
++#ifdef __aarch64__
++#define __lkl_dsb(opt)	asm volatile("dsb " #opt : : : "memory")
++#define __lkl_dmb(opt)	asm volatile("dmb " #opt : : : "memory")
++
++#define __mb()		__lkl_dsb(sy)
++#define __rmb()		__lkl_dsb(ld)
++#define __wmb()		__lkl_dsb(st)
++
++#define __dma_mb()	__lkl_dmb(osh)
++#define __dma_rmb()	__lkl_dmb(oshld)
++#define __dma_wmb()	__lkl_dmb(oshst)
++
++#define smp_mb()	__lkl_dmb(ish)
++#define smp_rmb()	__lkl_dmb(ishld)
++#define smp_wmb()	__lkl_dmb(ishst)
++#define smp_mb__before_atomic()	smp_mb()
++#define smp_mb__after_atomic()	smp_mb()
++#endif /* __aarch64__ */
++#endif /* __ASSEMBLY__ */
++
++#include <asm-generic/barrier.h>
++
++#endif /* _ASM_LKL_BARRIER_H */

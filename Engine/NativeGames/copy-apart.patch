@@ -1,0 +1,61 @@
+diff -ru a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+--- a/crates/metal2vulkan-runtime/src/blit.rs	2026-12-30 01:22:04
++++ b/crates/metal2vulkan-runtime/src/blit.rs	2026-12-30 01:22:04
+@@ -178,6 +178,9 @@
+     first: [Reach; 2],
+     /// What they all do, at most [`COPY_REACHES`]; none while the first is alone.
+     all: Vec<Reach>,
++    /// The consumer's word that the run's copies are apart, so that it takes any number of them
++    /// ([`BlitCommandEncoder::copy_buffers_apart`]). What they reach is not kept then.
++    apart: bool,
+ }
+ 
+ /// The most apart ranges a run of copies holds, reads and writes each their own: one more ends
+@@ -214,6 +217,7 @@
+             command,
+             first: sides,
+             all: Vec::new(),
++            apart: false,
+         }
+     }
+ 
+@@ -221,6 +225,9 @@
+     /// here on. Not where it writes bytes one of them reads or writes, reads bytes one writes, or
+     /// is one range too many.
+     pub(crate) fn takes(&mut self, sides: [Reach; 2]) -> bool {
++        if self.apart {
++            return true;
++        }
+         if self.all.is_empty() {
+             self.all.reserve_exact(COPY_REACHES);
+             self.all.extend(self.first);
+@@ -1160,6 +1167,29 @@
+         // SAFETY: each chunk's region lies in each buffer's device range and its source and
+         // destination share no byte (`buffer_to_buffer`).
+         unsafe { self.copy_into(Some(source), destination, &sides, chunks) }
++    }
++
++    /// No Metal counterpart: [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) of
++    /// each `(source, source_offset, destination, destination_offset, size)`, by a consumer that
++    /// says that no destination range shares a byte with another destination or with a source.
++    /// They run as one, with one barrier ahead of them where one is owed and one behind, however
++    /// many ranges there are.
++    ///
++    /// Err: as [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer).
++    pub fn copy_buffers_apart(
++        &mut self,
++        copies: &[(&Buffer, u64, &Buffer, u64, u64)],
++    ) -> Result<(), Error> {
++        self.finish_run();
++        for &(source, from, destination, to, size) in copies {
++            self.copy_from_buffer_to_buffer(source, from, destination, to, size)?;
++            if let Some(Run::Copies(run)) = &mut self.run {
++                run.apart = true;
++            }
++        }
++        // Such a run keeps no record of its ranges: nothing else may join it.
++        self.finish_run();
++        Ok(())
+     }
+ 
+     /// Records the copy `chunks` from `source` to `destination`, which reaches `sides` of them,

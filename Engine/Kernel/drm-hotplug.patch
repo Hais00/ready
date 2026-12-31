@@ -1,0 +1,36 @@
+Linux 7.3.8, drivers/gpu/drm/drm_client_event.c (GPL-2.0 or MIT)
+Copyright 2018 Noralf Trønnes
+Ready: expose an edge counter to the Darwin host of the single-GPU LKL
+instance. Do not call into userspace, sleep or modeset from a DRM callback.
+
+--- a/drivers/gpu/drm/drm_client_event.c
++++ b/drivers/gpu/drm/drm_client_event.c
+@@ -77,12 +77,26 @@
+-/**
++#ifdef CONFIG_LKL
++/* Host observers coalesce notifications and query the connector later. */
++static atomic_t ready_drm_epoch = ATOMIC_INIT(0);
++
++unsigned int ready_lkl_drm_hotplug_generation(void);
++unsigned int ready_lkl_drm_hotplug_generation(void)
++{
++	return atomic_read(&ready_drm_epoch);
++}
++#endif
++
++/**
+  * drm_client_dev_hotplug - Send hotplug event to clients
+  * @dev: DRM device
+  *
+  * This function calls the &drm_client_funcs.hotplug callback on the attached clients.
+  *
+  * drm_kms_helper_hotplug_event() calls this function, so drivers that use it
+  * don't need to call this function themselves.
+  */
+ void drm_client_dev_hotplug(struct drm_device *dev)
+ {
+-	struct drm_client_dev *client;
++	struct drm_client_dev *client;
++#ifdef CONFIG_LKL
++	atomic_inc(&ready_drm_epoch);
++#endif

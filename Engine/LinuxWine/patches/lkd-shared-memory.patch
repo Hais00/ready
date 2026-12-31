@@ -1,0 +1,217 @@
+SPDX-License-Identifier: GPL-3.0-only
+LKD (GPL-3.0-only), Copyright (c) the Voile-LKD contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810
+
+Ready: what the processes of a game share waits for no disk. The records that carry a pipe or an event to another
+process are POSIX shared memory (src/core/fdrec.c), and the tables of ntsync, of the futexes and of the family are locked
+in memory. Tests: lkd/tests/test_net_scm.c, test_sig_ntsync.c, test_sig_futex.c and test_core_records.c.
+
+diff --git a/lkd/src/core/fdrec.c b/lkd/src/core/fdrec.c
+index 2ebb0b9..845ddb5 100644
+--- a/lkd/src/core/fdrec.c
++++ b/lkd/src/core/fdrec.c
+@@ -1,9 +1,10 @@
+ /* fdrec.c: records, the host form of an open file description that has no host descriptor (fd.h). Owner: core.
+  *
+- * A record is a 16 KiB shared file, unlinked as soon as it exists, so it lives exactly as long as a
++ * A record is a 16 KiB POSIX shm object, unlinked as soon as it exists, so it lives exactly as long as a
+  * descriptor on it (in flight in a socket buffer or held by a receiver). It is written once by the sender and only
+- * read afterwards. Ready also handles older POSIX shm objects with no type bits. It is a record when its
+- * size and magic match and its lengths are consistent. The eventfd region has the same size and its own magic.
++ * read afterwards. A process that may not make one uses a file without a name instead. The object has no type bits. It
++ * is a record when its size and magic match and its lengths are consistent. The eventfd region has the same size and
++ * its own magic.
+  */
+ #include <fcntl.h>
+ #include <limits.h>
+@@ -30,8 +31,38 @@ _Static_assert(REC_SIZE - sizeof(struct rec_hdr) == LKD_FDREC_MAX_DATA, "record
+ 
+ static _Atomic(lkd_fdrec_import_fn) g_import[LKD_FDREC_TYPES];
+ 
++/* In memory only. A file is made and given back through the catalog of its disk, even without a name, and a busy
++ * disk lets both wait: a new thread of a game took 1.8 s to start so, and the server closed the record for 0.5 s. */
++static int memory_record(void)
++{
++    static _Atomic int denied;
++    if (atomic_load_explicit(&denied, memory_order_relaxed)) return -1;
++    for (int i = 0; i < 16; i++) {
++        char name[32];
++        snprintf(name, sizeof name, "/lkdrec.%d.%08x", (int)getpid(), arc4random());
++        int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
++        if (fd >= 0) {
++            shm_unlink(name);
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++            return fd;
++        }
++        if (errno == EEXIST) continue;
++        /* The sandbox of the store's own programs has no shared memory by name. They can use what others send. */
++        if (errno == EPERM || errno == EACCES) atomic_store_explicit(&denied, 1, memory_order_relaxed);
++        break;
++    }
++    return -1;
++}
++
++void ready_lkd_hold_table(const void *table, size_t size)
++{
++    (void)mlock(table, size);
++}
++
+ int ready_lkd_anonymous_record(void)
+ {
++    const int memory = memory_record();
++    if (memory >= 0) return memory;
+     const char *path = getenv("TMPDIR");
+     char fallback[PATH_MAX];
+     if (!path || !path[0]) {
+diff --git a/lkd/src/include/fd.h b/lkd/src/include/fd.h
+index 9ee4ff4..dbcc709 100644
+--- a/lkd/src/include/fd.h
++++ b/lkd/src/include/fd.h
+@@ -147,10 +147,14 @@ enum {
+ };
+ #define LKD_FDREC_MAX_DATA (16384u - 32u)
+ 
+-/* Ready workers have a private writable scratch directory. Seatbelt
+- * deliberately denies the global named POSIX shared memory namespace. */
++/* 16 KiB that descriptors share, in memory. A program of the store, whose Seatbelt profile
++ * denies the POSIX shared memory namespace, gets a file in its private scratch directory. */
+ int ready_lkd_anonymous_record(void);
+ int ready_lkd_record_candidate(int fd);
++/* Keeps in memory a table that the processes of the family share through a file (they find it by its name). macOS
++ * writes such pages out when it likes, and a store to one of them then waits for the disk: 393 ms once, for a game,
++ * its server and its driver together. If it is refused, the table works as before. */
++void ready_lkd_hold_table(const void *table, size_t size);
+ 
+ /* New record carrying data (at most LKD_FDREC_MAX_DATA bytes): *hfd receives a close-on-exec host descriptor.
+  * Returns 1 (one descriptor, the count export_fds returns) or -errno. */
+diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
+index fb60e88..d1f3f09 100644
+--- a/lkd/src/sig/futex.c
++++ b/lkd/src/sig/futex.c
+@@ -139,6 +139,7 @@ static struct fx_tab *shm_tab(void)
+                                             ftruncate(fd, (off_t)sizeof(struct fx_shm)) == 0)) {
+                     void *p = mmap(NULL, sizeof(struct fx_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                     if (p != MAP_FAILED) {
++                        ready_lkd_hold_table(p, sizeof(struct fx_shm));
+                         g_stab.shared = 1;
+                         g_stab.b = ((struct fx_shm *)p)->b;
+                         g_stab.e = ((struct fx_shm *)p)->e;
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index f7cfab5..5c405e4 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -136,7 +136,10 @@ static struct nt_shm *nt_map(void)
+                 if (fstat(fd, &st) == 0 && (st.st_size >= (off_t)sizeof(struct nt_shm) ||
+                                             ftruncate(fd, (off_t)sizeof(struct nt_shm)) == 0)) {
+                     void *p = mmap(NULL, sizeof(struct nt_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+-                    if (p != MAP_FAILED) __atomic_store_n(&g_nt, (struct nt_shm *)p, __ATOMIC_RELEASE);
++                    if (p != MAP_FAILED) {
++                        ready_lkd_hold_table(p, sizeof(struct nt_shm));
++                        __atomic_store_n(&g_nt, (struct nt_shm *)p, __ATOMIC_RELEASE);
++                    }
+                 }
+                 close(fd);
+             }
+diff --git a/lkd/src/task/family.c b/lkd/src/task/family.c
+index f22f093..ed6383e 100644
+--- a/lkd/src/task/family.c
++++ b/lkd/src/task/family.c
+@@ -14,6 +14,7 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include "fd.h"
+ #include "task_priv.h"
+ 
+ #define FAM_MAGIC 0x4c4b4446u /* 'LKDF' */
+@@ -53,6 +54,7 @@ static int map_fd(int fd, size_t size)
+ {
+     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     if (p == MAP_FAILED) return (int)LKD_HOST_ERR();
++    ready_lkd_hold_table(p, size);
+     size_t op, ot;
+     layout(&op, &ot);
+     g_hdr = p;
+diff --git a/lkd/tests/test_core_records.c b/lkd/tests/test_core_records.c
+new file mode 100644
+index 0000000..db6b513
+--- /dev/null
++++ b/lkd/tests/test_core_records.c
+@@ -0,0 +1,77 @@
++/* test_core_records.c: where the records that carry a descriptor to another process live (src/core/fdrec.c). */
++#include <errno.h>
++#include <fcntl.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "fd.h"
++#include "ltest.h"
++
++int sandbox_init(const char *profile, uint64_t flags, char **error);
++
++static int record_type(int fd)
++{
++    uint32_t type = 0, flags = 0;
++    return lkd_fdrec_peek(fd, &type, &flags) == 1 && flags == 5 ? (int)type : -1;
++}
++
++LT_TEST(a_record_is_in_memory)
++{
++    int fd = -1;
++    struct stat st;
++    LT_EQ(lkd_fdrec_export(1, 5, "abc", 3, &fd), 1);
++    LT_EQ(fstat(fd, &st), 0);
++    LT_EQ(st.st_mode & S_IFMT, 0); /* POSIX shared memory: a file of a disk has a type */
++    LT_EQ(fcntl(fd, F_GETFD) & FD_CLOEXEC, FD_CLOEXEC);
++    LT_EQ(record_type(fd), 1);
++    close(fd);
++}
++
++/* The sandbox of a store's own programs refuses shared memory by name. They make files, and use what they receive. */
++LT_TEST(a_sandbox_without_shared_memory)
++{
++    int mine = -1;
++    LT_EQ(lkd_fdrec_export(1, 5, "abc", 3, &mine), 1);
++    pid_t child = fork();
++    if (child == 0) {
++        char *error = NULL;
++        struct stat st;
++        int fd = -1;
++        if (sandbox_init("(version 1)(allow default)(deny ipc-posix-shm ipc-posix-sem)", 0, &error)) _exit(1);
++        if (shm_open("/lkd-test-refused", O_RDWR | O_CREAT | O_EXCL, 0600) >= 0 || (errno != EPERM && errno != EACCES)) _exit(2);
++        if (record_type(mine) != 1) _exit(3);
++        for (int i = 0; i < 3; i++) {
++            if (lkd_fdrec_export(2, 5, NULL, 0, &fd) != 1) _exit(4);
++            if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink || record_type(fd) != 2) _exit(5);
++            close(fd);
++        }
++        _exit(0);
++    }
++    int status = -1;
++    LT_EQ(waitpid(child, &status, 0), child);
++    LT_EQ(status, 0);
++    close(mine);
++}
++
++LT_TEST(a_held_table_may_be_refused)
++{
++    void *page = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
++    LT_CHECK(page != MAP_FAILED);
++    errno = 0;
++    ready_lkd_hold_table(page, 16384);
++    LT_EQ(errno, 0);
++    munmap(page, 16384);
++    ready_lkd_hold_table(page, 16384); /* no memory there: nothing happens */
++}
++
++int main(void)
++{
++    LT_RUN(a_record_is_in_memory);
++    LT_RUN(a_sandbox_without_shared_memory);
++    LT_RUN(a_held_table_may_be_refused);
++    return lt_finish();
++}

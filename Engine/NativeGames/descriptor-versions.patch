@@ -1,0 +1,489 @@
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -582,6 +582,8 @@
+     pub(crate) size: Size,
+     pub(crate) descriptors: &'a [Descriptor],
+     pub(crate) key: u64,
++    /// Slots backed by inline copies, for miss classification alone.
++    pub(crate) inline: u32,
+     /// Valid only for the current entry, which was the last set selected.
+     pub(crate) same: bool,
+ }
+@@ -598,6 +600,7 @@
+     backing: Option<(Size, Backing)>,
+     descriptors: Vec<Descriptor>,
+     key: u64,
++    inline: u32,
+ }
+ 
+ impl Entry {
+@@ -624,15 +627,44 @@
+ pub(crate) enum SetUse {
+     Current,
+     Previous,
+-    Written,
+-}
+-
+-/// The two most recently selected immutable sets of set 0 in this command buffer. The pool runs
+-/// and ring bytes belong to this command buffer until retirement, even when both entries change.
++    Older,
++    Written(Option<ViewMiss>),
++}
++
++/// Why a write differed from the most recently selected version. Distinct changes in one
++/// tuple are grouped as Other. These labels do not affect lookup or descriptor generation.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum ViewMiss {
++    ColdOrLayout,
++    UniformOffset,
++    Inline,
++    Other,
++}
++
++const OLDER_VERSIONS: usize = 6;
++
++struct Older {
++    entries: [Entry; OLDER_VERSIONS],
++    order: [usize; OLDER_VERSIONS],
++}
++
++impl Default for Older {
++    fn default() -> Self {
++        Self {
++            entries: Default::default(),
++            order: std::array::from_fn(|index| index),
++        }
++    }
++}
++
++/// Up to eight immutable set 0 versions of this recording, most recent first. Older entries
++/// allocate only on a third version. Eviction drops metadata alone: resources and backing
++/// regions belong to this recording and stay valid until it retires.
+ #[derive(Default)]
+ pub(crate) struct Held {
+     current: Entry,
+     previous: Entry,
++    older: Option<Box<Older>>,
+     bound: bool,
+ }
+ 
+@@ -652,18 +684,61 @@
+         if let Some(backing) = self.current.current(lookup) {
+             return Some((backing, SetUse::Current));
+         }
+-        let backing = self.previous.previous(lookup)?;
++        if let Some(backing) = self.previous.previous(lookup) {
++            std::mem::swap(&mut self.current, &mut self.previous);
++            self.unbound();
++            return Some((backing, SetUse::Previous));
++        }
++        let older = self.older.as_mut()?;
++        let (position, backing) = older.order.iter().enumerate()
++            .find_map(|(position, &index)| Some((position, older.entries[index].previous(lookup)?)))?;
++        older.order[..=position].rotate_right(1);
++        std::mem::swap(&mut self.previous, &mut older.entries[older.order[0]]);
+         std::mem::swap(&mut self.current, &mut self.previous);
+         self.unbound();
+-        Some((backing, SetUse::Previous))
++        Some((backing, SetUse::Older))
++    }
++
++    pub(crate) fn miss(&self, lookup: ViewLookup<'_>) -> ViewMiss {
++        let current = &self.current;
++        if !current.backing.is_some_and(|(size, _)| size == lookup.size)
++            || current.descriptors.len() != lookup.descriptors.len()
++        {
++            return ViewMiss::ColdOrLayout;
++        }
++        let inline = current.inline | lookup.inline;
++        let mut reason = None;
++        for (index, (old, new)) in current.descriptors.iter().zip(lookup.descriptors).enumerate() {
++            if old == new {
++                continue;
++            }
++            let change = if inline & (1 << index) != 0 {
++                ViewMiss::Inline
++            } else if old.0 == new.0 && old.3 && new.3 {
++                ViewMiss::UniformOffset
++            } else {
++                ViewMiss::Other
++            };
++            if change == ViewMiss::Other || reason.is_some_and(|reason| reason != change) {
++                return ViewMiss::Other;
++            }
++            reason = Some(change);
++        }
++        reason.unwrap_or(ViewMiss::Other)
+     }
+ 
+     fn remember(&mut self, lookup: ViewLookup<'_>, backing: Backing) {
++        if self.previous.backing.is_some() {
++            let older = self.older.get_or_insert_with(Box::default);
++            older.order.rotate_right(1);
++            std::mem::swap(&mut self.previous, &mut older.entries[older.order[0]]);
++        }
+         std::mem::swap(&mut self.current, &mut self.previous);
+         self.current.backing = Some((lookup.size, backing));
+         self.current.descriptors.clear();
+         self.current.descriptors.extend_from_slice(lookup.descriptors);
+         self.current.key = lookup.key;
++        self.current.inline = lookup.inline;
+         self.unbound();
+     }
+ 
+@@ -685,7 +760,7 @@
+         self.bound = true;
+     }
+ 
+-    /// Selects and binds set 0, writing a fresh set from `sets` only where neither held version
++    /// Selects and binds set 0, writing a fresh set from `sets` only when no held version
+     /// can serve the dispatch. As on the old path, a pooled set is nulled where it named a buffer
+     /// on a previous command buffer and the new write does not name one.
+     ///
+@@ -715,8 +790,9 @@
+             None => {
+                 let (set, named) = sets.take(core, (&core.buffer_sets, size))?;
+                 write(core, (set, named), descriptors);
++                let miss = core.counters.ready_descriptor_diagnostics().then(|| self.miss(lookup));
+                 self.remember(lookup, Backing::Set(set));
+-                (set, SetUse::Written)
++                (set, SetUse::Written(miss))
+             }
+         };
+         // SAFETY: by the caller; the set is of set 0's layout in the size's.
+@@ -742,7 +818,7 @@
+     fn lookup(descriptors: &[Descriptor]) -> ViewLookup<'_> {
+         let key = descriptors.iter().copied().enumerate()
+             .fold(0, |key, (index, descriptor)| key ^ view_key(index, descriptor));
+-        ViewLookup { size: Size::of(descriptors.len()), descriptors, key, same: false }
++        ViewLookup { size: Size::of(descriptors.len()), descriptors, key, inline: 0, same: false }
+     }
+ 
+     #[test]
+@@ -782,6 +858,42 @@
+             assert!(matches!(use_kind, SetUse::Previous));
+         }
+     }
++    #[test]
++    fn promotes_an_older_version_and_evicts_only_the_least_recent() {
++        let tuples = (0..9).map(|offset| [(vk::Buffer::from_raw(1), offset, 64, true, 256 + offset)])
++            .collect::<Vec<_>>();
++        let mut held = Held::default();
++        for (i, tuple) in tuples[..8].iter().enumerate() {
++            held.remember(lookup(tuple), Backing::Region { block: 256, offset: i as u64 });
++        }
++        let first = lookup(&tuples[0]);
++        // A forced hash collision from another range must never select the first region.
++        let other = [(vk::Buffer::from_raw(1), 0, 32, true, 256)];
++        assert!(held.select(ViewLookup { descriptors: &other, ..first }).is_none());
++        held.now_bound();
++        assert!(matches!(held.select(first), Some((Backing::Region { offset: 0, .. }, SetUse::Older))));
++        assert!(!held.is_bound());
++        held.remember(lookup(&tuples[8]), Backing::Region { block: 256, offset: 8 });
++        assert!(held.select(lookup(&tuples[1])).is_none());
++        assert!(matches!(held.select(first), Some((Backing::Region { offset: 0, .. }, SetUse::Previous))));
++    }
++
++    #[test]
++    fn diagnoses_only_dependent_descriptor_changes() {
++        let buffer = vk::Buffer::from_raw(1);
++        let one = [(buffer, 0, 64, true, 256), (buffer, 0, 64, false, 256)];
++        let uniform = [(buffer, 32, 32, true, 288), one[1]];
++        let inline = [one[0], (buffer, 64, 64, false, 320)];
++        let mixed = [uniform[0], inline[1]];
++        let mut held = Held::default();
++        assert_eq!(held.miss(lookup(&one)), ViewMiss::ColdOrLayout);
++        let a = ViewLookup { inline: 2, ..lookup(&one) };
++        held.remember(a, Backing::Set(vk::DescriptorSet::from_raw(7)));
++        assert_eq!(held.miss(lookup(&uniform)), ViewMiss::UniformOffset);
++        assert_eq!(held.miss(lookup(&inline)), ViewMiss::Inline);
++        assert_eq!(held.miss(lookup(&mixed)), ViewMiss::Other);
++    }
++
+ }
+ 
+ /// Writes `set`, a set of set 0's layout whose last write left it naming a buffer at the bindings
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3260,10 +3260,14 @@
+         self.block.resize(interface.block_len as usize, 0);
+         self.views.clear();
+         self.views_key = 0;
++        self.views_inline = 0;
+         // Each view with its slot's bind offset, which the same look at the buffer gives.
+         for (&(slot, uniform), word) in interface.views.iter().zip(&interface.view_words) {
+             let (descriptor, offset) = view(table, slot, align, uniform);
+             self.views_key ^= view_key(self.views.len(), descriptor);
++            if matches!(table.buffers.get(slot as usize), Some(Bound::Bytes(..))) {
++                self.views_inline |= 1 << self.views.len();
++            }
+             self.views.push(descriptor);
+             let (bytes, at) = match *word {
+                 None => continue,
+@@ -3343,6 +3347,11 @@
+             if uniform || replaced.wrapping_shr(slot) & 1 == 1 {
+                 self.views_key ^= view_key(index, *held) ^ view_key(index, descriptor);
+                 *held = descriptor;
++                let bit = 1 << index;
++                self.views_inline &= !bit;
++                if matches!(table.buffers.get(slot as usize), Some(Bound::Bytes(..))) {
++                    self.views_inline |= bit;
++                }
+                 kept = false;
+                 #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
+                 wrote_slot(1, slot);
+@@ -3628,6 +3637,7 @@
+     block_address: Option<u32>,
+     views: Vec<Descriptor>,
+     views_key: u64,
++    views_inline: u32,
+ }
+ 
+ #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -4688,7 +4698,7 @@
+             parameters.push[at..at + 8].copy_from_slice(&address.to_le_bytes());
+             parameters.block_address = None;
+         }
+-        let Parameters { push, views, views_key, .. } = parameters;
++        let Parameters { push, views, views_key, views_inline, .. } = parameters;
+         debug_assert!(push.len() <= core.translator.profile().push_window() as usize);
+         let command = match launch {
+             Launch::Direct(_) => self.command(Reach::Dispatches { indirect: false }),
+@@ -4707,7 +4717,7 @@
+             }
+             match views.is_empty() {
+                 true => self.count(Metric::AddressDispatches),
+-                false => self.bind_views(core, command, views, *views_key)?,
++                false => self.bind_views(core, command, views, (*views_key, *views_inline))?,
+             }
+             if !push.is_empty() && self.push_needed(push) {
+                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -4245,8 +4245,9 @@
+                         .count_by(Metric::BufferDescriptorSerializationsSkipped, skipped);
+                 }
+                 let region = (placed.address - placed.offset, placed.offset);
++                let miss = core.counters.ready_descriptor_diagnostics().then(|| self.views.miss(lookup));
+                 self.views.wrote_region(lookup, region);
+-                (region, SetUse::Written)
++                (region, SetUse::Written(miss))
+             }
+         };
+         // SAFETY: by the caller; the block is the ring's, which the command buffer keeps, and set
+@@ -4371,13 +4372,14 @@
+         core: &Core,
+         command: vk::CommandBuffer,
+         descriptors: &[crate::bound::Descriptor],
+-        key: u64,
++        (key, inline): (u64, u32),
+     ) -> Result<(), Error> {
+-        use crate::bound::{SetUse, ViewLookup};
++        use crate::bound::{SetUse, ViewLookup, ViewMiss};
+         let lookup = ViewLookup {
+             size: self.sized.unwrap_or(Size::Whole),
+             descriptors,
+             key,
++            inline,
+             same: self.again.views,
+         };
+         // SAFETY: by the caller; the sets are the command buffer's.
+@@ -4389,12 +4391,27 @@
+         }?;
+         self.again.views = true;
+         self.tally.count(Metric::BoundDispatches);
+-        self.tally.count(match use_kind {
+-            SetUse::Written => Metric::BufferSetsWritten,
+-            SetUse::Current | SetUse::Previous => Metric::BufferSetsHeld,
+-        });
+-        if matches!(use_kind, SetUse::Previous) {
+-            self.tally.count(Metric::BufferSetsPrevious);
++        match use_kind {
++            SetUse::Written(miss) => {
++                self.tally.count(Metric::BufferSetsWritten);
++                if let Some(miss) = miss {
++                    self.tally.count(match miss {
++                        ViewMiss::ColdOrLayout => Metric::BufferSetMissColdOrLayout,
++                        ViewMiss::UniformOffset => Metric::BufferSetMissUniformOffset,
++                        ViewMiss::Inline => Metric::BufferSetMissInline,
++                        ViewMiss::Other => Metric::BufferSetMissOther,
++                    });
++                }
++            }
++            SetUse::Current | SetUse::Previous | SetUse::Older => {
++                self.tally.count(Metric::BufferSetsHeld);
++                if matches!(use_kind, SetUse::Previous) {
++                    self.tally.count(Metric::BufferSetsPrevious);
++                }
++                if matches!(use_kind, SetUse::Older) {
++                    self.tally.count(Metric::BufferSetsOlder);
++                }
++            }
+         }
+         Ok(())
+     }
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -15,7 +15,7 @@
+ use std::any::Any;
+ use std::collections::VecDeque;
+ use std::ops::Index;
+-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, PoisonError};
+ 
+ /// The slots of [`Gauges::threads`]: as many as a device runs threads while no handler stays, its
+@@ -820,6 +820,7 @@
+     /// The counts behind [`Metrics`] and those behind [`Gauges`]: apart, so that no gauge a draw
+     /// reads is among counts other threads write.
+     counts: Kinds<METRICS>,
++    ready_descriptor_diagnostics: AtomicBool,
+     gauges: Kinds<GAUGES>,
+     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
+     threads: [AtomicU64; THREADS],
+@@ -1843,6 +1844,31 @@
+             counts[Metric::BoundDispatches].load(Relaxed),
+             counts[Metric::BufferDescriptorSlotsWritten].load(Relaxed),
+             skipped,
++        ]
++    }
++
++    /// Enables extra classification of descriptor set misses on this device. Existing snapshot
++    /// counts remain cumulative; enable classification before recording the measured workload.
++    pub fn set_ready_descriptor_diagnostics(&self, enabled: bool) {
++        self.atomics.ready_descriptor_diagnostics.store(enabled, Relaxed);
++    }
++
++    pub(crate) fn ready_descriptor_diagnostics(&self) -> bool {
++        self.atomics.ready_descriptor_diagnostics.load(Relaxed)
++    }
++
++    /// The sampled descriptor miss classes (cold/layout, uniform offset/range, inline slice,
++    /// other), followed by successful older-version hits and address-only dispatches. As for
++    /// [the frame costs snapshot](Self::ready_frame_costs), the loads are independently atomic.
++    pub fn ready_descriptor_costs(&self) -> [u64; 6] {
++        let counts = &self.atomics.counts;
++        [
++            counts[Metric::BufferSetMissColdOrLayout].load(Relaxed),
++            counts[Metric::BufferSetMissUniformOffset].load(Relaxed),
++            counts[Metric::BufferSetMissInline].load(Relaxed),
++            counts[Metric::BufferSetMissOther].load(Relaxed),
++            counts[Metric::BufferSetsOlder].load(Relaxed),
++            counts[Metric::AddressDispatches].load(Relaxed),
+         ]
+     }
+ 
+@@ -3070,14 +3096,24 @@
+     /// not bind them, and on one that does, a kernel whose every argument a wide pointer, a typed
+     /// atomic or its stage-in fetch reaches. A dispatch split into pieces counts once a piece.
+     address_dispatches: u64 = AddressDispatches,
+-    /// Sets of set 0 written for [`bound_dispatches`](Self::bound_dispatches) when neither cached
++    /// Sets of set 0 written for [`bound_dispatches`](Self::bound_dispatches) when no cached
+     /// version serves the dispatch. A changed storage-buffer bind offset alone writes none.
+     buffer_sets_written: u64 = BufferSetsWritten,
+-    /// [`bound_dispatches`](Self::bound_dispatches) reusing the current or preceding set of set 0.
++    /// [`bound_dispatches`](Self::bound_dispatches) reusing an immutable set of set 0.
+     buffer_sets_held: u64 = BufferSetsHeld,
+     /// The subset of [`buffer_sets_held`](Self::buffer_sets_held) that returned to the preceding
+     /// immutable set and rebound it instead of writing another set or descriptor region.
+     buffer_sets_previous: u64 = BufferSetsPrevious,
++    /// Previously recorded versions hit beyond the current and immediately preceding entries.
++    buffer_sets_older: u64 = BufferSetsOlder,
++    /// Diagnosed writes with no comparable current layout or descriptor count.
++    buffer_set_miss_cold_or_layout: u64 = BufferSetMissColdOrLayout,
++    /// Diagnosed writes where only uniform locations or ranges moved within the same buffers.
++    buffer_set_miss_uniform_offset: u64 = BufferSetMissUniformOffset,
++    /// Diagnosed writes where only bindings sourced from inline copies changed.
++    buffer_set_miss_inline: u64 = BufferSetMissInline,
++    /// Diagnosed writes with another or mixed difference from the current set.
++    buffer_set_miss_other: u64 = BufferSetMissOther,
+     /// Calls that waited for an upload to complete before they recorded: the upload at its
+     /// bound of calls or bytes, or the staging regions, all four made, with no room for a copy.
+     upload_waits: u64 = UploadWaits,
+--- a/crates/metal2vulkan-runtime/src/tests/set_pools.rs
++++ b/crates/metal2vulkan-runtime/src/tests/set_pools.rs
+@@ -66,23 +66,23 @@
+             .collect()
+     }
+ 
+-    /// One encoder's buffers: the input, two outputs and three scales, each scale's word its own.
++    /// One encoder's buffers: the input, two outputs and at least three scales, each scale's word its own.
+     struct Work {
+         input: Buffer,
+         outputs: [Buffer; 2],
+-        scales: [(Buffer, f32); 3],
++        scales: Vec<(Buffer, f32)>,
+     }
+ 
+     impl Work {
+-        fn new(arena: &mut Arena, scales: [f32; 3]) -> Work {
++        fn new(arena: &mut Arena, scales: impl IntoIterator<Item = f32>) -> Work {
+             let input = arena.buffer();
+             write(&input, |index| index as f32 * 0.5);
+             let outputs = [arena.buffer(), arena.buffer()];
+-            let scales = scales.map(|scale| {
++            let scales = scales.into_iter().map(|scale| {
+                 let buffer = arena.buffer();
+                 write(&buffer, |_| scale);
+                 (buffer, scale)
+-            });
++            }).collect();
+             Work {
+                 input,
+                 outputs,
+@@ -91,7 +91,7 @@
+         }
+ 
+         /// A command buffer of `queue` with `dispatches` dispatches, the `k`th into output `k % 2`
+-        /// at scale `k % 3`, each output first cleared.
++        /// at scale `k % scales.len()`, each output first cleared.
+         fn encode(
+             &self,
+             name: &str,
+@@ -115,7 +115,7 @@
+                     .set_buffer(Some(&self.outputs[k % 2]), 0, 1)
+                     .expect("an output");
+                 encoder
+-                    .set_buffer(Some(&self.scales[k % 3].0), 0, 2)
++                    .set_buffer(Some(&self.scales[k % self.scales.len()].0), 0, 2)
+                     .expect("a scale");
+                 encoder
+                     .dispatch_threads([FLOATS as u32, 1, 1], [FLOATS as u32, 1, 1])
+@@ -133,7 +133,7 @@
+                 let last = (0..dispatches).rev().find(|k| k % 2 == output);
+                 let want: Vec<f32> = (0..FLOATS)
+                     .map(|index| match last {
+-                        Some(k) => index as f32 * 0.5 * self.scales[k % 3].1 + index as f32,
++                        Some(k) => index as f32 * 0.5 * self.scales[k % self.scales.len()].1 + index as f32,
+                         None => -1.0,
+                     })
+                     .collect();
+@@ -235,7 +235,7 @@
+             let written = || counters.metrics().buffer_sets_written;
+             let queue = device.new_command_queue(256).expect("a queue");
+             let mut arena = Arena::new(&device);
+-            let work = Work::new(&mut arena, [2.0, 3.0, 5.0]);
++            let work = Work::new(&mut arena, [2.0, 3.0, 5.0, 7.0, 11.0]);
+             let full = POOL_SETS as usize;
+             let clock = device.core().pool.hold_idle_clock();
+             // Held at once, one set each.
+@@ -312,8 +312,8 @@
+             let counters = device.counters();
+             let mut arena = Arena::new(&device);
+             let works = [
+-                Work::new(&mut arena, [2.0, 3.0, 5.0]),
+-                Work::new(&mut arena, [7.0, 11.0, 13.0]),
++                Work::new(&mut arena, [2.0, 3.0, 5.0, 7.0, 11.0]),
++                Work::new(&mut arena, [7.0, 11.0, 13.0, 17.0, 19.0]),
+             ];
+             let queues = [
+                 device.new_command_queue(4).expect("a queue"),
+@@ -376,7 +376,7 @@
+             let pools = || counters.gauges().buffer_set_pools;
+             let queue = device.new_command_queue(4).expect("a queue");
+             let mut arena = Arena::new(&device);
+-            let work = Work::new(&mut arena, [2.0, 3.0, 5.0]);
++            let work = Work::new(&mut arena, [2.0, 3.0, 5.0, 7.0, 11.0]);
+             let dispatches = POOL_SETS as usize / 2 + 1;
+             let mut read = Vec::new();
+             for iteration in 1..=200 {

@@ -1,0 +1,84 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, https://gitlab.winehq.org/wine/wine.git
+Based on revision 42c95e676ec8d00245af5839d39ba330dc6576d0.
+IP Helper, Copyright (C) 2003,2006 Juan Lang and Copyright 2021 Huw Davies
+Network List Manager, Copyright 2014 Hans Leidekker for CodeWeavers
+and Copyright 2015 Michael Müller
+
+Use the interface GUID already present in each IP Helper snapshot. Wine's
+AdapterName is that GUID in string form. Network List Manager can use the
+same value without a second trip through the index and LUID tables. Keep
+the original lookup for other names and do not cache network state.
+
+diff --git a/dlls/iphlpapi/iphlpapi_main.c b/dlls/iphlpapi/iphlpapi_main.c
+--- a/dlls/iphlpapi/iphlpapi_main.c
++++ b/dlls/iphlpapi/iphlpapi_main.c
+@@ -1254,7 +1254,6 @@
+     struct nsi_ndis_ifinfo_dynamic *dyn;
+     struct nsi_ndis_ifinfo_static *stat;
+     DWORD err, i, needed;
+-    GUID guid;
+     char *str_ptr;
+
+     err = NsiAllocateAndGetTable( 1, &NPI_MS_NDIS_MODULEID, NSI_NDIS_IFINFO_TABLE, (void **)&luids, sizeof(*luids),
+@@ -1284,8 +1283,8 @@
+         aa[i].Length = sizeof(*aa);
+         aa[i].IfIndex = stat[i].if_index;
+         if (i < *count - 1) aa[i].Next = aa + i + 1;
+-        ConvertInterfaceLuidToGuid( luids + i, &guid );
+-        ConvertGuidToStringA( &guid, str_ptr, CHARS_IN_GUID );
++        /* The NSI snapshot already has the interface GUID for this row. */
++        ConvertGuidToStringA( &stat[i].if_guid, str_ptr, CHARS_IN_GUID );
+         aa[i].AdapterName = str_ptr;
+         str_ptr += (CHARS_IN_GUID + 1) & ~1;
+         if_counted_string_copy( (WCHAR *)str_ptr, ARRAY_SIZE(stat[i].descr.String), &stat[i].descr );
+diff --git a/dlls/netprofm/list.c b/dlls/netprofm/list.c
+--- a/dlls/netprofm/list.c
++++ b/dlls/netprofm/list.c
+@@ -27,6 +27,7 @@
+ #include "iphlpapi.h"
+ #include "ifdef.h"
+ #include "netioapi.h"
++#include "winternl.h"
+ #include "initguid.h"
+ #include "objbase.h"
+ #include "ocidl.h"
+@@ -1841,6 +1842,24 @@
+     return FALSE;
+ }
+
++/* Wine's GetAdaptersAddresses formats the interface GUID as AdapterName.
++ * NetworkGuid identifies a network, which can span several adapters. */
++static void adapter_guid( const IP_ADAPTER_ADDRESSES *aa, GUID *guid )
++{
++    WCHAR name[39];
++    UNICODE_STRING str;
++    NET_LUID luid;
++
++    if (aa->AdapterName &&
++        MultiByteToWideChar( CP_ACP, 0, aa->AdapterName, -1, name, ARRAY_SIZE(name) ) == ARRAY_SIZE(name))
++    {
++        RtlInitUnicodeString( &str, name );
++        if (!RtlGUIDFromString( &str, guid )) return;
++    }
++    ConvertInterfaceIndexToLuid( aa->IfIndex, &luid );
++    ConvertInterfaceLuidToGuid( &luid, guid );
++}
++
+ static void init_networks( struct list_manager *mgr )
+ {
+     BOOL has_local, has_global;
+@@ -1859,12 +1878,9 @@
+     {
+         struct network *network;
+         struct connection *connection;
+-        NET_LUID luid;
+
+         if (!wcscmp( aa->FriendlyName, L"lo" )) continue;
+-
+-        ConvertInterfaceIndexToLuid(aa->IfIndex, &luid);
+-        ConvertInterfaceLuidToGuid(&luid, &id);
++        adapter_guid( aa, &id );
+
+         /* assume a one-to-one mapping between networks and connections */
+         if (!(network = create_network( &id ))) goto done;

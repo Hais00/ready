@@ -1,0 +1,12 @@
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -825,6 +825,9 @@
+             )
+         };
+         enabled_features.core.sparse_binding |= vk::Bool32::from(sparse.is_some());
++        // The Ready texture bridge requests BC sampling only when the physical
++        // device supports it. Enable that optional feature on the same device.
++        enabled_features.core.texture_compression_bc = queried.features.core.texture_compression_bc;
+         // An optional extension's structure goes in only where the extension is enabled.
+         let mut features = enabled_features.chain(|name| capabilities.extensions.contains(&name));
+         // SAFETY: as for the floor check.

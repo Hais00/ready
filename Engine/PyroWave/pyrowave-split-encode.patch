@@ -1,0 +1,87 @@
+diff --git a/pyrowave.h b/pyrowave.h
+index 9be06ca..80a757c 100644
+--- a/pyrowave.h
++++ b/pyrowave.h
+@@ -555,6 +555,17 @@ pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
+                                    const pyrowave_scaled_encode_info *scaling_info,
+                                    const pyrowave_rate_control *rate_control);
+ 
++// Record the scaler and encoder into separate, already recording command buffers
++// from the same queue family. Submit scaler_cmd before encode_cmd on the same
++// queue. The source image is last read by scaler_cmd. Retain the encoder and
++// both command buffers until encode_cmd has completed.
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_split(pyrowave_encoder encoder,
++                                         VkCommandBuffer scaler_cmd,
++                                         VkCommandBuffer encode_cmd,
++                                         const pyrowave_scaled_encode_info *scaling_info,
++                                         const pyrowave_rate_control *rate_control);
++
+ // Encode where pixel data is provided on CPU. Encoding still happens on GPU of course.
+ // A command buffer must not be set on pyrowave_device.
+ PYROWAVE_PUBLIC_API pyrowave_result
+diff --git a/pyrowave_c.cpp b/pyrowave_c.cpp
+index 1654a18..3faacc1 100644
+--- a/pyrowave_c.cpp
++++ b/pyrowave_c.cpp
+@@ -1172,12 +1172,13 @@ pyrowave_encoder_encode_gpu(pyrowave_encoder encoder,
+ 	return pyrowave_encoder_encode_gpu_inner(encoder, acquire, release, views, rate_control);
+ }
+ 
+-pyrowave_result
+-pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
+-                                   const pyrowave_gpu_sync_operation *acquire,
+-                                   const pyrowave_gpu_sync_operation *release,
+-                                   const pyrowave_scaled_encode_info *scaling_info,
+-                                   const pyrowave_rate_control *rate_control)
++static pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_impl(pyrowave_encoder encoder,
++                                        const pyrowave_gpu_sync_operation *acquire,
++                                        const pyrowave_gpu_sync_operation *release,
++                                        const pyrowave_scaled_encode_info *scaling_info,
++                                        const pyrowave_rate_control *rate_control,
++                                        VkCommandBuffer encode_cmd)
+ {
+ 	Util::set_thread_logging_interface(&null_logger);
+ 
+@@ -1354,9 +1355,40 @@ pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
+ 	for (int i = 0; i < 3; i++)
+ 		buffers.planes[i] = &encoder->scaler_planes[i]->get_view();
+ 	buffers.range_scale = encoder->ycbcr_scaling_factor;
++	if (encode_cmd)
++		encoder->pyro_device->cmd = encode_cmd;
+ 	return pyrowave_encoder_encode_gpu_inner(encoder, nullptr, release, buffers, rate_control);
+ }
+ 
++pyrowave_result
++pyrowave_encoder_encode_gpu_scaled(pyrowave_encoder encoder,
++                                   const pyrowave_gpu_sync_operation *acquire,
++                                   const pyrowave_gpu_sync_operation *release,
++                                   const pyrowave_scaled_encode_info *scaling_info,
++                                   const pyrowave_rate_control *rate_control)
++{
++	return pyrowave_encoder_encode_gpu_scaled_impl(encoder, acquire, release, scaling_info, rate_control,
++	                                                VK_NULL_HANDLE);
++}
++
++pyrowave_result
++pyrowave_encoder_encode_gpu_scaled_split(pyrowave_encoder encoder,
++                                         VkCommandBuffer scaler_cmd,
++                                         VkCommandBuffer encode_cmd,
++                                         const pyrowave_scaled_encode_info *scaling_info,
++                                         const pyrowave_rate_control *rate_control)
++{
++	if (!encoder || !scaler_cmd || !encode_cmd || scaler_cmd == encode_cmd ||
++	    !scaling_info || !rate_control || encoder->pyro_device->cmd)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	encoder->pyro_device->cmd = scaler_cmd;
++	auto result = pyrowave_encoder_encode_gpu_scaled_impl(encoder, nullptr, nullptr, scaling_info,
++	                                                     rate_control, encode_cmd);
++	encoder->pyro_device->cmd = VK_NULL_HANDLE;
++	return result;
++}
++
+ static bool pyrowave_cpu_buffer_format_subsampled(pyrowave_cpu_buffer_format format)
+ {
+ 	switch (format)

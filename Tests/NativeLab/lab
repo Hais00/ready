@@ -1,0 +1,1500 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Isolated ARM64 development loop for Ready's Metal client."""
+import argparse
+import contextlib
+import csv
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import signal
+import stat
+import statistics
+import subprocess as sp
+import sys
+import threading
+import time
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT), str(ROOT/'Scripts' if (ROOT/'Scripts/native_profile.py').is_file() else ROOT.parent.parent/'Scripts')]
+from common import CARDS, card_id, cdhash, digest, launcher_code, line_of, require, sign  # noqa: E402,F401
+
+WINDOW = 30  # Seconds from the first decoded PyroWave packet, as in Timer.c.
+TAIL = 10
+sys.dont_write_bytecode = True
+os.umask(0o077)
+
+
+# What a lab is made of. The first list lies next to this file in the repository, the others keep their places.
+LAB_FILES = ('Makefile', 'lab', 'common.py', 'inprocess.py', 'run_costs.py', 'suites.py', 'Timer.c', 'TimerSimulation.c', 'Sensors.c',
+             'Processes.c', 'Replay.m', 'Stamp.c', 'Discovery.swift', 'LocalABI.c', 'README.md', 'ANALISI_OFFLINE.md', 'analyze_run.py',
+             'benchmark_settings.py', 'test_timer.py', 'test_sensors.py', 'test_processes.py', 'test_native_abi.py', 'test_inprocess.py',
+             'test_run_costs.py', 'test_analyze_run.py', 'test_benchmark_settings.py')
+LAB_TREES = ('NativeEmbedding', 'Sources/ReadyHostedView', 'Sources/ReadyTelemetry', 'Engine/NativeGames', 'Engine/Host',
+             'Engine/Backend', 'Engine/Kernel/host-include', 'SessionHost', 'Tests/NativeBench')
+LAB_SOURCES = ('Engine/Kernel/source.json', 'Engine/NVIDIA/source.json', 'Scripts/native_profile.py', 'Scripts/test_native_profile.py',
+               'Scripts/gpu_encoders.py', 'Scripts/placement.py')
+LAB_SCRATCH = ('target', '__pycache__', 'Build', '.build')
+
+
+def lab_files(repo):
+    """{place in the lab: file of the repository} of every source a lab copies."""
+    files = {name: repo/'Tests/NativeLab'/name for name in LAB_FILES}
+    files.update({name: repo/name for name in LAB_SOURCES})
+    for tree in LAB_TREES:
+        require((repo/tree).is_dir(), f'Missing {tree} in the repository')
+        for path in (repo/tree).rglob('*'):
+            parts = path.relative_to(repo).parts
+            if path.is_file() and not path.is_symlink() and not any(x in LAB_SCRATCH or x.startswith('.') for x in parts):
+                files['/'.join(parts)] = path
+    return files
+
+
+def sync(repo, out, quiet=False):
+    """Bring the sources of a lab up to those of a checkout. A file with the same bytes keeps its times,
+    so that only what changed is built again. What the lab had in its place is kept in tmp: it may have been
+    edited only here. Nothing is ever written in the checkout."""
+    repo, out = repo.resolve(strict=True), out.resolve(strict=True)
+    require((repo/'NativeEmbedding').is_dir() and (repo/'Tests/NativeLab/lab').is_file(), 'Expected a checkout of Ready')
+    require(not out.is_relative_to(repo/'Tests') and out != repo, 'A lab is not part of a checkout')
+    files, changed, gone = lab_files(repo), [], []
+    store = out/'tmp'/time.strftime('replaced-%Y%m%d-%H%M%S')
+
+    def keep(name):
+        (store/name).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(out/name, store/name)
+    for name, path in files.items():
+        target = out/name
+        data = path.read_bytes()
+        if target.is_file() and not target.is_symlink() and target.read_bytes() == data:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fresh = target.with_name('.'+target.name+'.next')
+        fresh.write_bytes(data)
+        fresh.chmod(path.stat().st_mode & 0o700 | 0o600)
+        if os.path.lexists(target):
+            keep(name)
+        os.replace(fresh, target)
+        changed.append(name)
+    # A source that the checkout no longer has must not be built from this copy.
+    for tree in LAB_TREES:
+        for path in list((out/tree).rglob('*')):
+            parts = path.relative_to(out).parts
+            if path.is_file() and '/'.join(parts) not in files and not any(x in LAB_SCRATCH for x in parts):
+                keep('/'.join(parts))
+                gone.append('/'.join(parts))
+    if not quiet:
+        for name in sorted(changed):
+            print('changed', name)
+        for name in sorted(gone):
+            print('removed', name)
+        print(f'{len(changed)} changed, {len(gone)} removed, {len(files)-len(changed)} the same'+(f'. What was here is in {store}' if store.exists() else ''))
+
+
+def init(args):
+    repo = ROOT.parent.parent
+    require((repo/'NativeEmbedding').is_dir(), 'Make a lab from a checkout: Tests/NativeLab/lab init DIRECTORY')
+    out = args.destination.absolute()
+    out.mkdir(mode=0o700, parents=True)
+    require(out.resolve() == out, 'Use an absolute directory without symlinks')
+    for sub in ('Build', 'tmp', 'Results'):
+        (out/sub).mkdir()
+    sync(repo, out, quiet=True)
+    if args.app:
+        support = args.app.resolve(strict=True)/'Contents/Resources/ReadySupport/Build'
+        for name in ('ReadySessionHost', 'libReadyOverlay.dylib', 'libReadyNativeWindows.dylib'):
+            shutil.copy2(support/name, out/'Build'/name)
+    if args.reader:
+        shutil.copy2(args.reader.resolve(strict=True), out/'Build/LocalReading')
+    config = {k: str(v.resolve(strict=True)) for k,v in
+              [('app',args.app), ('q',args.query), ('cp',args.state), ('cp_game',args.game),('sdk',args.sdk),('translator',args.translator),
+               ('cargo',args.cargo),('cp_user',args.preferences),('reference',args.reference),('engine',args.engine),
+               ('nv_archive',args.nv_archive),('frameworks',args.frameworks)] if v}
+    (out/'local.json').write_text(json.dumps(config,indent=2))
+    print(out/'lab')
+
+
+def build(*targets):
+    start = time.monotonic()
+    sp.run(['/usr/bin/make', '-s', '-j3', *targets], cwd=ROOT, check=True)
+    print(f'Build {time.monotonic()-start:.3f} s', flush=True)
+
+
+def results(kind):
+    path = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-')+kind+'-', dir=ROOT/'Results'))
+    print(path, flush=True)
+    return path
+
+
+def trace_inventory(directory):
+    files = {}
+    for path in directory.rglob('*'):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode),
+                f'Unexpected file type in trace: {path.relative_to(directory)}')
+        files[path.relative_to(directory)] = info.st_size if stat.S_ISREG(info.st_mode) else None
+    return files
+
+
+def publish_local_trace(run):
+    parent = ROOT/'Results'
+    destination = parent/run.name
+    inventory = trace_inventory(run)
+    with tempfile.TemporaryDirectory(prefix='.local-trace-', dir=parent) as work:
+        staged = Path(work)/run.name
+        shutil.copytree(run, staged)
+        require(trace_inventory(staged) == inventory and trace_inventory(run) == inventory,
+                'Trace copy did not preserve the source inventory and sizes')
+        require(not os.path.lexists(destination), 'A result already has the local trace name')
+        staged.rename(destination)
+    print(destination, flush=True)
+    shutil.rmtree(run)
+
+
+def lab_test():
+    """The checks of the lab and of the client, without a card. Those that measure milliseconds run after the others."""
+    build('test','Build/timer','Build/sensors','Build/processes','Build/transport','Build/track','Build/reply-wait')
+    sp.run([ROOT/'Build/timer','--test'],check=True)
+    # A normal, legacy-compatible or unavailable result is diagnostic only.
+    abi = sp.run([ROOT/'Build/local-abi']).returncode
+    require(abi in (0, 1, 2), 'Local ABI probe did not complete')
+    python = lambda *names: [[sys.executable,'-B',ROOT/name] for name in names]
+    # Every way of running these two that their sources know.
+    bench = ROOT/'Tests/NativeBench'
+    modes = sorted(set(re.findall(r'"(--[a-z0-9-]+)"', (bench/'LocalTransport.c').read_text())))
+    snapshots = 'READY_TEST_LOCAL_READBACK' in (bench/'CommandTests.m').read_text()
+    together = [[ROOT/'Build/commands'], *([['/usr/bin/env','READY_TEST_LOCAL_READBACK=1',ROOT/'Build/commands']] if snapshots else []),
+                *([ROOT/'Build/local-transport',*mode] for mode in [[],*([mode] for mode in modes)]),
+                [ROOT/'Build/track'],
+                *python('test_native_abi.py','test_inprocess.py','test_analyze_run.py','test_benchmark_settings.py','test_run_costs.py',
+                        'Tests/NativeBench/test_native_profile.py','Tests/NativeBench/test_gpu_encoders.py')]
+    timed = [[ROOT/'Build/transport'], [ROOT/'Build/reply-wait'], *python('test_processes.py')], python('test_timer.py','test_sensors.py')
+    failed = []
+    for group in (together, *timed):
+        running = [(' '.join(Path(x).name if isinstance(x,Path) else x for x in command if x not in (sys.executable,'-B')), sp.Popen(command)) for command in group]
+        failed += [name for name, process in running if process.wait()]
+    require(not failed, 'Failed: '+', '.join(failed))
+    print('Lab tests passed')
+
+
+def cpu(n, trace):
+    build('cpu')
+    directory = results('cpu')
+    env = dict(os.environ)
+    if trace:
+        (directory/'raw').mkdir(mode=0o700)
+        env['READY_NATIVE_PROFILE_DIR'] = str(directory/'raw')
+    with (directory/'iterations.csv').open('w') as f:
+        f.write('index,edited,ms\n')
+        f.flush()
+        sp.run([ROOT/'Build/replay',str(n)],env=env,stdout=f,check=True)
+    with (directory/'iterations.csv').open() as f:
+        rows = list(csv.DictReader(f))
+    require(len(rows) == n, 'Incomplete workload')
+    samples = [float(r['ms']) for r in rows]
+    print(f"CPU only · {n} captures of 158.375 MiB · p50 {statistics.median(samples):.3f} ms · "
+          f"p95 {statistics.quantiles(samples,n=100,method='inclusive')[94]:.3f} ms · verified")
+
+
+def check_idle(private_app=None):
+    """A private benchmark can coexist with an unrelated idle Ready UI only."""
+    if private_app is not None:
+        require(private_app in (runtime(), ROOT/'Runtime/InProcess/Modern/Ready.app'), 'Expected a separate signed lab runtime')
+        check_local_idle(private_app)
+        # Another development session can share the benchmark data root or
+        # launch a game shortly. Never treat one of those as an idle UI.
+        rows = sp.check_output(['/bin/ps','-axww','-o','pid=,comm='], text=True)
+        for row in rows.splitlines():
+            item = row.strip().split(None, 1)
+            if len(item) != 2 or Path(item[1]).name != 'ReadyEngine':
+                continue
+            image = Path(item[1])
+            require(image.is_absolute() and image.resolve(strict=True) == image and
+                    image.parts[-4:] == ('Ready.app', 'Contents', 'MacOS', 'ReadyEngine') and
+                    not image.is_relative_to(ROOT),
+                    'Another private Ready session is active')
+            args = sp.check_output(['/bin/ps','-ww','-p',item[0],'-o','args='],text=True).strip()
+            require(args == str(image), 'A second Ready launch is in progress')
+        return
+    require(sp.run(['/usr/bin/pgrep','-x','Cyberpunk2077|ReadyEngine|ReadyGPUOwner|ReadySessionHost|ReadyNativeGPU'],
+                   stdout=sp.DEVNULL).returncode == 1, 'Close other Ready sessions before using the lab')
+
+
+def publish(directory, name, doc):
+    (directory/(name+'.json')).write_text(json.dumps(doc,indent=2,allow_nan=False))
+    items = doc['buffer_profile'].get('buffers', [])
+    if items:
+        with (directory/(name+'.csv')).open('w') as file:
+            writer = csv.DictWriter(file,fieldnames=items[0].keys(),lineterminator='\n')
+            writer.writeheader()
+            for b in items:
+                writer.writerow(dict(b, bindings=json.dumps(b['bindings'], sort_keys=True)))
+    with (directory/(name+'-seconds.csv')).open('w') as file:
+        keys = ('second','received','distinct_received','produced','distinct_payloads','present_calls',
+                'presents_confirmed','median_gap_ms','max_gap_ms','busy_pct')
+        writer = csv.DictWriter(file,fieldnames=keys,extrasaction='ignore',lineterminator='\n')
+        writer.writeheader()
+        writer.writerows(doc['seconds'])
+    x = doc['summary']
+    print(f"{name}: {x['average_fps']:.2f} FPS · {x['distinct_received']} distinct / {x['received']} received · "
+          f"{x['produced']} encoded · {x['present_calls']} presents · {x['presents_confirmed']} confirmed\n"
+          f"  gap p50 {x['median_gap_ms']} · p95 {x['p95_gap_ms']} · p99 {x['p99_gap_ms']} · max {x['max_gap_ms']} ms · "
+          f"{x['pauses_over_100ms']} pauses > 100 ms · {x['renderer_errors']} renderer errors")
+    lost = [k for k,v in doc['streams'].items() if v['truncated']]
+    require(not lost, 'Truncated trace: '+', '.join(lost))
+    use = doc.get('sensors') or {}
+    if use.get('samples'):
+        busy = use['busy_pct']
+        print(f"  GPU busy {busy['mean']:.2f} % mean · {busy['p5']:.0f}/{busy['p50']:.0f}/{busy['p95']:.0f} % p5/p50/p95 · "
+              f"{busy['peak']:.0f} % peak · {use['samples']} samples · {100*use['coverage']:.1f} % covered")
+        if busy.get('mean_read_inside') is not None and abs(busy['mean_read_inside']-busy['mean']) >= .01:
+            print(f"  Without samples read after the end: {busy['mean_read_inside']:.2f} % mean · {100*busy['coverage_read_inside']:.1f} % covered")
+    if items:
+        first = items[0]
+        print(f"  buffer {first['id']} · {first['bytes']/1048576:.3f} MiB · "
+              f"{first['unchanged']}/{first['captures']} unchanged · {first['scan_ms']:.2f} ms cumulative scan")
+
+
+def report(directory, seconds=WINDOW):
+    import native_profile
+    sensors = directory/'sensors/amd.csv'
+    sensors = sensors if sensors.is_file() else None
+    publish(directory, f'{seconds}s', native_profile.report(directory/'raw', seconds, sensors=sensors))
+    if seconds > TAIL:
+        publish(directory, f'last{TAIL}s', native_profile.report(directory/'raw', seconds, seconds-TAIL, sensors=sensors))
+
+
+def measured_interval(directory, times):
+    """Start and end of the title's own frames.csv on the profiler clock, or None.
+
+    Its frame times are matched with the times at which the frames were presented.
+    """
+    import native_profile
+    posted = sorted(row[1] for file in (directory/'raw').glob('drawable-*.rnp')
+                    for row in native_profile.read(file) if row[0] == 5)
+    gaps = [(b-a)/1e6 for a,b in zip(posted,posted[1:])]
+    n = len(times)
+    if n < 100 or len(gaps) < n:
+        return None
+    mean = sum(times)/n
+    wanted = [x-mean for x in times]
+    power = sum(x*x for x in wanted)
+    best = (0,0)
+    for k in range(len(gaps)-n+1):
+        window = gaps[k:k+n]
+        middle = sum(window)/n
+        scale = (power*sum((x-middle)**2 for x in window))**.5
+        if scale:
+            best = max(best,(sum(a*(b-middle) for a,b in zip(wanted,window))/scale,k))
+    print(f'Frame times matched with the presents, correlation {best[0]:.3f}')
+    return (posted[best[1]],posted[best[1]+n]) if best[0] > .9 else None
+
+
+def route_stream(raw, component, pid):
+    path = raw/f'{component}-{pid}.rnp'
+    names = list(raw.glob(f'{component}-*'))
+    allowed = re.compile(rf'{re.escape(component)}-{pid}(?:\.[1-9]\d*)?\.rnp')
+    require(path in names and all(allowed.fullmatch(p.name) and not p.is_symlink() and p.is_file()
+                                 for p in names), f'Missing or foreign {component} trace')
+    return path
+
+
+def route_row(raw, component, pid, kind):
+    import native_profile
+    path = route_stream(raw, component, pid)
+    # Setup rows precede measured work. Avoid scanning every transport request.
+    rows = (row for row in native_profile.read(path) if row[0] == kind)
+    try:
+        row = next(rows, None)
+    finally:
+        rows.close()
+    require(row is not None and 0 < row[1] == row[2],
+            f'Missing or invalid {component} setup row')
+    return row[3:7]
+
+
+def wire_route(raw, guest):
+    ring, asynchronous, shared, reserved = route_row(raw, 'transport', guest, 22)
+    require(reserved == 0 and shared <= asynchronous <= ring <= 1,
+            'Invalid benchmark transport setup')
+    return ring, asynchronous, shared
+
+
+def benchmark_route_evidence(raw, guest, log='', require_renderer=False):
+    """Report facts from the exact process's stamp and wire negotiation."""
+    require('READY_NATIVE_ROUTE ' not in log, 'Local renderer evidence conflicts with wire benchmark')
+    stamp = route_row(raw, 'lab', guest, 50)
+    if stamp == (1, 0, 0, 0):
+        abi = 'unknown (legacy stamp)'
+        main = pages = 'unknown'
+    else:
+        version, mode, main, pages = stamp
+        require(version in (2, 3) and mode in (0, 1, 2) and main in (0, 1) and pages > 0,
+                'Invalid benchmark ABI evidence')
+        if version == 3:
+            require(route_row(raw, 'lab', guest, 92) == (guest, 8, 0, 0),
+                    'Benchmark stamp did not come from the timed ARM64 guest')
+        abi = ('unknown', 'regular', 'preserved')[mode]
+    ring, asynchronous, shared = wire_route(raw, guest)
+    if require_renderer:
+        renderers = [re.fullmatch(r'renderer-([1-9]\d*)\.rnp', p.name)
+                     for p in raw.glob('renderer-*.rnp')]
+        pids = [int(match[1]) for match in renderers if match]
+        require(len(pids) == 1 and pids[0] != guest, 'Separate benchmark renderer was not verified')
+        route_stream(raw, 'renderer', pids[0])
+    print(f'Benchmark guest ABI {abi} · main thread {main} · page bytes {pages}')
+    backend = 'shared ring' if ring else 'socket'
+    print(f'Benchmark guest transport {backend} · async {asynchronous} · shared buffers {shared}')
+
+
+def timed_guest_pid(timer_log):
+    launches = re.findall(r'^game ([1-9]\d*) host ([1-9]\d*) ready ([1-9]\d*) start ([1-9]\d*)$',
+                          timer_log, re.M)
+    require(len(launches) == 1 and len(set(launches[0][:3])) == 3,
+            'Timer did not identify one distinct, supervised benchmark guest')
+    return int(launches[0][0])
+
+
+def owner_game_pid(owner_log):
+    admitted = re.findall(r'^RK_SERVICE program=([1-9]\d*) role=game$', owner_log, re.M)
+    ended = re.findall(r'^RK_SERVICE ended=([1-9]\d*) status=(\d+)$', owner_log, re.M)
+    require('RK_SERVICE title=' not in owner_log and len(admitted) == 1 and ended == [(admitted[0], '0')],
+            'Owner did not confirm exactly one admitted and successfully exited game client')
+    return int(admitted[0])
+
+
+def benchmark_report(directory, folder, since, reference, changed=(), profile=None, unfinished=False):
+    """Check the title's own result files, then profile exactly the interval they measure."""
+    import native_profile
+    done = [f for f in folder.glob('*/summary.json') if f.stat().st_mtime_ns > since]
+    require(len(done) == 1, f'Expected one new benchmark summary, found {len(done)}')
+    source = done[0]
+    require((source.parent/'frames.csv').is_file(), 'The benchmark wrote no frames.csv')
+    for name in ('summary.json','frames.csv'):
+        shutil.copy2(source.parent/name, directory/name)
+    data = json.loads((directory/'summary.json').read_bytes())['Data']
+    with (directory/'frames.csv').open() as f:
+        times = [float(r[1]) for r in list(csv.reader(f))[1:] if len(r) > 1]
+    n, length = data['frameNumber'], data['time']
+    require(n == len(times) and abs(sum(times)/1000-length) < .25 and abs(n/length-data['averageFps']) < .1,
+            'The two benchmark files disagree')
+    if profile is not None:
+        verification = profile.verify(data, json.loads((directory/'settings-after.json').read_bytes()))
+        (directory/'benchmark-profile.json').write_text(json.dumps(dict(
+            resolution=profile.resolution, requested_preset=profile.preset,
+            measured_preset=data['presetName'], verification=verification), indent=2)+'\n')
+        if data['presetName'] == 'Custom':
+            print('WARNING: built-in preset reported as Custom; custom verified fields')
+        else:
+            print(verification)
+    want = json.loads(reference.read_bytes()) if reference and profile is None else {}
+    want = want.get('Data', want)
+    measured = {'averageFps','minFps','maxFps','time','frameNumber','gpuName','gpuMemory','gpuDriverVersion',
+                'cpuName','macProductName','osName','osVersion','systemMemory'}
+    different = {k:(want[k],data.get(k)) for k in want if k not in measured and want[k] != data.get(k)}
+    if changed:
+        print(f'NOT COMPARABLE, settings changed: {changed}, seen by the game as {different}')
+        different = {}
+    require(not different, f'Settings differ from the reference: {different}')
+    ordered = sorted(times)
+    print(f"Benchmark {source.parent.name}: {data['averageFps']:.2f} FPS · {n} frames · {length:.2f} s · "
+          f"p50 {native_profile.percentile(ordered,.5):.2f} · p95 {native_profile.percentile(ordered,.95):.2f} · "
+          f"p99 {native_profile.percentile(ordered,.99):.2f} ms")
+    first = int(re.search(r'^first (\d+) ', (directory/'timer.log').read_text(), re.M)[1])
+    if interval := measured_interval(directory, times):
+        offset, length = (interval[0]-first)/1e9, (interval[1]-interval[0])/1e9
+    else:
+        # The summary is written shortly after the measured run ends.
+        end = source.stat().st_mtime_ns - (time.time_ns() - time.clock_gettime_ns(time.CLOCK_UPTIME_RAW))
+        offset = (end-first)/1e9 - length
+    require(offset >= 0, 'The benchmark started before the first received frame')
+    sensors = directory/'sensors/amd.csv'
+    # A title that ends without letting its renderer close leaves that trace without its last moments.
+    publish(directory, 'benchmark', native_profile.report(directory/'raw', offset+length, offset, unfinished=unfinished,
+                                                          sensors=sensors if sensors.is_file() else None))
+
+
+def state(query, card):
+    data = sp.check_output([query], text=True, timeout=10)
+    devices = re.findall(rf"\b{re.escape(card)}\s+endpoint=0x[0-9a-f]+ open=(\d+) generation=\d+ quarantined=(\d+)",
+                         data, re.I)
+    if len(devices) != 1:
+        raise RuntimeError("The requested adapter was not uniquely enumerated")
+    return tuple(map(int, devices[0]))
+
+
+def pci_registry_id(vendor, device):
+    pending = plistlib.loads(sp.check_output(
+        ["/usr/sbin/ioreg", "-a", "-l", "-r", "-c", "IOPCIDevice"], timeout=15))
+    matches = set()
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("IORegistryEntryChildren", []))
+        if (node.get("vendor-id") == vendor.to_bytes(4, "little") and
+                node.get("device-id") == device.to_bytes(4, "little")):
+            matches.add(node.get("IORegistryEntryID"))
+    if len(matches) != 1 or None in matches:
+        raise RuntimeError("No unique PCI provider for the requested adapter")
+    return matches.pop()
+
+
+def apple(client, arguments, extra, markers=()):
+    """Run the same wire + renderer with only the local Apple test ICD."""
+    import runpy
+    import socket
+    cfg = json.loads((ROOT/'local.json').read_text())
+    app = Path(cfg['app']).resolve(strict=True)
+    for name in ('libvulkan.1.dylib','libvulkan_kosmickrisp.dylib'):
+        sp.run(['codesign','--verify','--strict',app/'Contents/Frameworks'/name], check=True)
+    build('Build/'+client)
+    path = results('apple')
+    for folder in ('cache','home','raw'):
+        (path/folder).mkdir(mode=0o700)
+    for name in markers:
+        (path/'raw'/name).touch(mode=0o600)
+    env = dict(os.environ, READY_METAL2VULKAN_SOURCE=cfg['translator'],
+               CARGO_NET_OFFLINE='true', CARGO_PROFILE_RELEASE_STRIP='none',
+               CARGO_HOME=cfg['cargo'], CARGO_TARGET_DIR=str(ROOT/'Renderer/target'),
+               MACOSX_DEPLOYMENT_TARGET='11.0')
+    # The same toolchain rule as Engine/NativeGames/build.py.
+    native = Path.home()/'.rustup/toolchains/stable-aarch64-apple-darwin/bin'
+    if (native/'rustc').is_file() and not env.get('RUSTC'):
+        env['PATH'] = str(native)+os.pathsep+env['PATH']
+    source = runpy.run_path(str(ROOT/'Engine/NativeGames/build.py'))
+    work = ROOT/'Renderer'
+    work.mkdir(exist_ok=True)
+    os.environ['READY_METAL2VULKAN_SOURCE'] = cfg['translator']
+    staged = source['stage_source'](work)
+    listing = sp.check_output(['cargo','test','--lib','--release','--locked','--no-run','--message-format=json','-j','4'],
+                              cwd=staged,env=env,text=True)
+    tests = [item['executable'] for item in map(json.loads,listing.splitlines())
+             if item.get('executable') and item['target']['name']=='ready_native_metal']
+    require(len(tests)==1, 'Expected one renderer test client')
+    env = dict(HOME=str(path/'home'),CFFIXED_USER_HOME=str(path/'home'),PATH='/usr/bin:/bin',
+               READY_TEST_APPLE_APP=str(app),READY_NATIVE_GPU_CACHE=str(path/'cache'),
+               READY_NATIVE_PROFILE_DIR=str(path/'raw'),VK_DRIVER_FILES='/dev/null',VK_ICD_FILENAMES='/dev/null')
+    # Both processes read it: the renderer offers twins and the client asks for them.
+    env.update({k:v for k,v in extra.items() if k == 'READY_NATIVE_TWIN'})
+    local, server = socket.socketpair()
+    with local, server:
+        args = [tests[0],'--ignored','--exact','apple_test::metalbench','--nocapture']
+        process = sp.Popen(args,stdin=server,cwd=path,env=env)
+        server.close()
+        try:
+            guest = ROOT/'Build'/client
+            if local.fileno()==3:
+                local.set_inheritable(True)
+            pid = os.posix_spawn(str(guest),[str(guest),*arguments],
+                                 dict(env,READY_NATIVE_GPU_FD='3',**extra),
+                                 file_actions=[(os.POSIX_SPAWN_DUP2,local.fileno(),3)])
+            local.close()
+            limit = threading.Timer(280,os.kill,(pid,signal.SIGKILL))
+            limit.start()
+            _, status = os.waitpid(pid,0)
+            limit.cancel()
+            require(process.wait(timeout=45)==0 and os.waitstatus_to_exitcode(status)==0,'Apple fixture failed')
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+
+def check_local_idle(app):
+    """Offscreen ownership check. An unrelated idle Ready UI is harmless."""
+    names = {'Cyberpunk2077','ReadyGPUOwner','ReadyNativeGPU','ReadySessionHost','ReadyRecorder',
+             'clang','clang++','swiftc','swift-frontend','rustc','cargo',
+             'metal','metallib','ld','xcodebuild'}
+    processes = sp.check_output(['/bin/ps','-wwaxo','comm='],text=True).splitlines()
+    for entry in processes:
+        image = Path(entry.strip())
+        private_engine = image.name == 'ReadyEngine' and (
+            image.is_relative_to(ROOT) or image.is_relative_to(app)
+        )
+        require(image.name not in names and not image.name.startswith('ReadyTitle') and not private_engine,
+                'Close the competing game, owner, renderer, private lab engine or compiler first')
+
+
+def offscreen(vendor, client, arguments, pyrowave, extra, markers=()):
+    """The real owner, renderer and driver on one card with a small Metal client. No game or window."""
+    import socket
+    import struct
+    name, *numbers = CARDS[vendor]
+    card = card_id(vendor)
+    cfg = json.loads((ROOT/'local.json').read_text())
+    query = Path(cfg['q']).resolve(strict=True)
+    app = runtime()
+    receipt = json.loads((app.parent/'receipt.json').read_text())
+    require(receipt['renderer'] == digest(app/'Contents/MacOS/ReadyNativeGPU') and
+            receipt['product'] == digest(ROOT/'Renderer/ReadyNativeGPU'), 'Run lab stage first')
+    build('Build/'+client,'Build/sensors')
+    client = ROOT/'Build'/client
+    check_local_idle(app)
+    require(state(query,card) == (0,0), name+' is busy or quarantined')
+    pci = str(pci_registry_id(*numbers))
+    run = results('vega' if vendor == 'amd' else vendor)
+    for folder in ('raw','sensors','cache','elf'):
+        (run/folder).mkdir(mode=0o700)
+    for marker in markers:
+        (run/'raw'/marker).touch(mode=0o600)
+    base = dict(HOME=os.environ['HOME'],TMPDIR=os.environ['TMPDIR'],PATH='/usr/bin:/bin',READY_SHARED_QUIET='1',
+                READY_LINUX_GPU_VENDOR=vendor,READY_LINUX_GPU_PCI_ID=pci)
+    renderer = dict(base,READY_NATIVE_GPU_CACHE=str(run/'cache'),READY_ELF_CACHE_HOME=str(run/'elf'),
+                    READY_ELF_HOST_DIRS=str(run/'elf'),READY_NATIVE_PROFILE_DIR=str(run/'raw'),**extra)
+    if pyrowave:
+        renderer['READY_NATIVE_GPU_PYROWAVE'] = '1'
+    guest = dict(HOME=base['HOME'],TMPDIR=base['TMPDIR'],PATH=base['PATH'],READY_NATIVE_GPU_FD='3',
+                 READY_NATIVE_PROFILE_DIR=str(run/'raw'),**extra)
+    sp.run([ROOT/'Build/sensors','init',run/'sensors','--no-pcie'],check=True,stderr=sp.DEVNULL)
+    # sockaddr_un is short: keep the endpoint in the private per-user temporary folder.
+    link = Path(tempfile.mkdtemp(prefix='ready-lab.',dir='/private/tmp'))
+    contents = app/'Contents'
+    code = None
+    try:
+        with (run/'owner.log').open('wb') as log, (run/'renderer.log').open('wb') as notes, \
+                (run/'client.log').open('wb') as output, (run/'sensors/watch.log').open('w') as watch:
+            watcher = sp.Popen([ROOT/'Build/sensors','watch',run/'sensors','--no-pcie'],stderr=watch)
+            service = sp.Popen([contents/'MacOS/ReadyEngine','--gpu-service',link/'gpu.sock'],
+                               env=dict(base,READY_TELEMETRY_FILE=str(run/'sensors/owner.bin')),
+                               stdin=sp.PIPE,stdout=sp.PIPE,stderr=log,cwd=run)
+            owner_output = None
+            try:
+                require(line_of(service.stdout,b'RK_SERVICE ready',90), 'The GPU service did not start')
+                owner_output = threading.Thread(target=shutil.copyfileobj,args=(service.stdout,log),daemon=True)
+                owner_output.start()
+                local, peer = socket.socketpair()
+                proxy = sp.Popen([contents/'Helpers/ReadyGPUOwner','--join',link/'gpu.sock','game',
+                                  contents/'MacOS/ReadyNativeGPU'],stdin=peer,stdout=peer,stderr=notes,env=renderer,cwd=run)
+                peer.close()
+                try:
+                    local.settimeout(60)
+                    hello = b''
+                    while len(hello) < 24 and (part := local.recv(24-len(hello))):
+                        hello += part
+                    require(len(hello) == 24 and struct.unpack('<6I',hello)[:5] == (0x31474e52,1,0,*numbers),
+                            'The renderer did not accept the '+name)
+                    local.setblocking(True)
+                    pid = os.posix_spawn(client,[str(client),*arguments],guest,file_actions=[
+                        (os.POSIX_SPAWN_DUP2,local.fileno(),3),(os.POSIX_SPAWN_DUP2,output.fileno(),1),
+                        (os.POSIX_SPAWN_DUP2,output.fileno(),2)])
+                    limit = threading.Timer(120,os.kill,(pid,signal.SIGKILL))
+                    limit.start()
+                    code = os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])
+                    limit.cancel()
+                finally:
+                    local.close()
+                    try:
+                        drained = proxy.wait(timeout=30)
+                    except sp.TimeoutExpired:
+                        proxy.terminate()
+                        drained = proxy.wait(timeout=35)
+            finally:
+                service.stdin.close()
+                try:
+                    ended = service.wait(timeout=60)
+                    if owner_output is not None:
+                        owner_output.join(timeout=10)
+                        require(not owner_output.is_alive(), 'GPU owner trace did not close')
+                finally:
+                    if watcher.poll() is None:
+                        watcher.terminate()
+                    watcher.wait(timeout=10)
+    finally:
+        shutil.rmtree(link)
+    require(code == drained == ended == 0 and state(query,card) == (0,0), f'The {name} test failed')
+    owner_log = (run/'owner.log').read_text(errors='replace')
+    notes_log = (run/'renderer.log').read_text(errors='replace')
+    admitted = owner_game_pid(owner_log)
+    require(admitted != pid and 'READY_NATIVE_ROUTE ' not in notes_log,
+            'The client did not use a renderer in another process')
+    wire_route(run/'raw',pid)
+    route_stream(run/'raw','renderer',admitted)
+    print((run/'client.log').read_text(errors='replace')[-6000:].rstrip())
+    for line in (run/'renderer.log').read_text(errors='replace').splitlines():
+        if 'READY_NATIVE' in line:
+            print(line[:300])
+    print(f'client {code} · renderer {drained} · service {ended} · {name} open, quarantined {state(query,card)}')
+
+
+def title_logs(run):
+    """Print what a title and its renderer said, without the lines of the libraries under them."""
+    for line in (run/'title.log').read_text(errors='replace').splitlines():
+        if not line.startswith('READY_') or line.startswith(('READY_NATIVE', 'READY_ELF_AOT')):
+            print(line[:300])
+
+
+def offscreen_title(vendor, client, arguments, pyrowave, extra, markers=()):
+    """An ordinary title let in by the service's door, its renderer in its own process. No Ready window."""
+    import inprocess
+    name, *numbers = CARDS[vendor]
+    require(all(re.fullmatch(r'READY_NATIVE_[A-Z_]+', key) and not key.startswith(('READY_NATIVE_GPU_', 'READY_NATIVE_LOCAL', 'READY_NATIVE_PROFILE_DIR'))
+                for key in extra), 'Invalid option for the title')
+    require(client in inprocess.TITLES, 'Use --client '+', '.join(inprocess.TITLES)+' with --in-process')
+    app = inprocess.staged_app()
+    query = Path(json.loads((ROOT/'local.json').read_text())['q']).resolve(strict=True)
+    build('shim','titles','Build/title-keeper','Build/processes','Build/sensors')
+    program = inprocess.title_program(client)
+    problems = inprocess.preflight(vendor, program, launcher=False)
+    require(not problems, 'Not started. '+'. '.join(problems))
+    # The window title is only worth its pictures.
+    pyrowave = pyrowave or client == 'window'
+    decoder = ROOT/'Build/Frameworks/ReadyPyrowave.dylib'
+    if pyrowave and (not decoder.is_file() or digest(decoder) != digest(app/'Contents/Frameworks/ReadyPyrowave.dylib')):
+        decoder.parent.mkdir(exist_ok=True)
+        shutil.copy2(app/'Contents/Frameworks/ReadyPyrowave.dylib', decoder)
+    check_local_idle(app)
+    require(state(query,card_id(vendor)) == (0,0), name+' is busy or quarantined')
+    registry = pci_registry_id(*numbers)
+    figures = json.loads((inprocess.aot_folder()/'figures.json').read_text())[vendor]
+    run = results(('vega' if vendor == 'amd' else vendor)+'-in-process')
+    for folder in ('raw','sensors','cache','elf'):
+        (run/folder).mkdir(mode=0o700)
+    for marker in markers:
+        (run/'raw'/marker).touch(mode=0o600)
+    (run/'run.json').write_text(json.dumps(dict(mode='title', route='in-process', client=client, arguments=arguments, card=card_id(vendor),
+        environment=extra, markers=list(markers), pyrowave=pyrowave, parts=inprocess.receipt()['parts'], shim=digest(ROOT/inprocess.SHIM)), indent=2))
+    (run/'drivers.json').write_text(json.dumps(figures, indent=1))
+    sp.run([ROOT/'Build/sensors','init',run/'sensors','--no-pcie'],check=True,stderr=sp.DEVNULL)
+    with (run/'sensors/watch.log').open('w') as watch:
+        watcher = sp.Popen([ROOT/'Build/sensors','watch',run/'sensors','--no-pcie'],stderr=watch)
+        try:
+            status = inprocess.run_title(app, run, vendor, registry, client, arguments, figures['manifest'], pyrowave=pyrowave, extra=extra)
+        except RuntimeError:
+            title_logs(run)
+            raise
+        finally:
+            watcher.terminate()
+            watcher.wait(timeout=10)
+    title_logs(run)
+    require(state(query,card_id(vendor)) == (0,0), f'{name} was not released, see {run}')
+    require(status == 0, f'The title ended with {status}, see {run}')
+    log = (run/'title.log').read_text(errors='replace')
+    keeper = inprocess.keeper_evidence(log)
+    evidence = inprocess.route_evidence(run, keeper['pid'], numbers, log=log, admission=(run/'door.log').read_text(), host=keeper['host'],
+                                        processes=run/'processes', mode=2 if pyrowave else 0, images=client == 'window', cut='--abrupt' in arguments)
+    inprocess.check_ending(evidence['receipts'], '--abrupt' in arguments)
+    if client == 'window':
+        require(keeper['readable'] == keeper['pictures'] > 0 and not keeper['backwards'] and keeper['distinct'] > 1,
+                f"Of {keeper['pictures']} pictures {keeper['readable']} carried a whole number, {keeper['backwards']} came out of order")
+        print(f"{keeper['distinct']} different pictures reached the host, each with its number whole")
+    done = re.search(r'^RK_DEVICE_DONE owner_empty=1 status=0$', (run/'service.log').read_text(errors='replace')+'\n'+(run/'owner.log').read_text(errors='replace'), re.M)
+    require(done is not None, 'The owner did not confirm that the card is empty')
+    inprocess.show_evidence(evidence)
+
+
+def title(client, arguments, hosted, in_process, extra, markers=()):
+    """A test title on the Mac's own GPU. Alone it is the reference. --hosted adds the injected library,
+    --in-process also the renderer, in its test build for this GPU. No card and no service."""
+    import inprocess
+    require(client in inprocess.TITLES, 'Use --client '+', '.join(inprocess.TITLES))
+    build('titles', *(['shim','Build/title-keeper','Build/processes'] if hosted or in_process else []))
+    program = inprocess.title_program(client)
+    inprocess.check_title(program)
+    if not hosted and not in_process:
+        done = sp.run([program,*arguments],env=inprocess.private_environment(),timeout=180)
+        require(done.returncode == 0, f'The title ended with {done.returncode}')
+        return
+    library = inprocess.development_renderer() if in_process else None
+    run = results('title')
+    for folder in ('raw','cache','processes'):
+        (run/folder).mkdir(mode=0o700)
+    for marker in markers:
+        (run/'raw'/marker).touch(mode=0o600)
+    env = dict(inprocess.private_environment(), READY_NATIVE_PROFILE_DIR=str(run/'raw'), **extra)
+    if in_process:
+        cfg = inprocess.settings()
+        env.update(READY_NATIVE_LOCAL='1', READY_NATIVE_LOCAL_LIBRARY=str(library), READY_TEST_APPLE_APP=cfg['app'],
+                   READY_NATIVE_GPU_CACHE=str(run/'cache'), READY_HOSTED_FRAMES_IN_FLIGHT='3', VK_DRIVER_FILES='/dev/null', VK_ICD_FILENAMES='/dev/null')
+    else:
+        env['READY_NATIVE_APPLE_METAL'] = '1'
+    watcher = inprocess.start_watch(program, run/'processes')
+    try:
+        with (run/'title.log').open('wb') as output:
+            status = inprocess.ended(sp.Popen([ROOT/'Build/title-keeper','--shim',ROOT/inprocess.SHIM,'--log',run/'hosted.jsonl','--',
+                                               program,*arguments],env=env,cwd=run,stdin=sp.DEVNULL,stdout=output,stderr=sp.STDOUT), 150, 'The title')
+    finally:
+        inprocess.stop_watch(watcher)
+    title_logs(run)
+    require(status == 0, f'The title ended with {status}, see {run}')
+    log = (run/'title.log').read_text(errors='replace')
+    keeper = inprocess.keeper_evidence(log)
+    if in_process:
+        inprocess.show_development(inprocess.development_evidence(run, keeper, log, '--abrupt' in arguments))
+    if client == 'window':
+        require(keeper['readable'] == keeper['pictures'] > 0 and not keeper['backwards'], 'Pictures reached the host broken or out of order')
+        print(f"{keeper['distinct']} different pictures reached the host, each with its number whole")
+
+
+def renderer(test):
+    cfg = json.loads((ROOT/'local.json').read_text())
+    require(all(cfg.get(k) for k in ('translator','sdk','cargo')), 'Configure translator, sdk and cargo in local.json')
+    work = ROOT/'Renderer'
+    work.mkdir(exist_ok=True)
+    env = dict(os.environ, READY_METAL2VULKAN_SOURCE=cfg['translator'],
+               CARGO_NET_OFFLINE='true', CARGO_PROFILE_RELEASE_STRIP='none',
+               CARGO_HOME=cfg['cargo'], CARGO_TARGET_DIR=str(work/'target'),
+               MACOSX_DEPLOYMENT_TARGET='11.0')
+    sdk = Path(cfg['sdk'])
+    cmd = [sys.executable,'-B',ROOT/'Engine/NativeGames/build.py','--output',work,
+           '--vulkan',sdk,'--pyrowave',sdk.parent/'pyrowave']
+    if test:
+        cmd.append('--test')
+    before = time.monotonic()
+    sp.run(cmd, env=env, check=True)
+    print(f'Renderer build {time.monotonic()-before:.3f} s', flush=True)
+
+
+def runtime():
+    path = ROOT/'Runtime/Ready.app'
+    require(path.resolve() == path, 'Lab runtime must not point outside the workspace')
+    return path
+
+
+def stage(host):
+    """Publish a renderer, and optionally a rebuilt host library, in the private copy only.
+
+    Without a host library just the renderer changes, and it must meet the original
+    designated requirement. A host library needs a new outer seal with the same identity.
+    """
+    check_local_idle(runtime())
+    cfg = json.loads((ROOT/'local.json').read_text())
+    app = Path(cfg['app']).resolve(strict=True)
+    lab = runtime()
+    require(lab != app and app.name == 'Ready.app', 'Refusing to overwrite the installed app')
+    lab.parent.mkdir(mode=0o700,exist_ok=True)
+    record = lab.parent/'receipt.json'
+    sealed = 'Contents/_CodeSignature/CodeResources'
+    base = digest(app/sealed)
+    if not lab.exists():
+        require(lab.parent.stat().st_dev == app.stat().st_dev, 'Use an APFS lab on the same volume')
+        with tempfile.TemporaryDirectory(dir=lab.parent) as temp:
+            clone = Path(temp)/'Ready.app'
+            sp.run(['/bin/cp','-cRp',app,clone],check=True)
+            clone.rename(lab)
+        record.unlink(missing_ok=True)
+    c = lab/'Contents'
+    seal = lab/sealed
+    known = json.loads(record.read_text()) if record.exists() else {}
+    if known.get('base'):
+        require(known['base'] == base and known['seal'] == digest(seal) and
+                known['engine'] == digest(c/'MacOS/ReadyEngine'),
+                'The installed app or the lab runtime has changed. Create a fresh lab runtime')
+    else:
+        require(digest(seal) == base and digest(c/'MacOS/ReadyEngine') == digest(app/'Contents/MacOS/ReadyEngine'),
+                'The installed app has changed. Create a fresh lab runtime')
+    helper = c/'MacOS/ReadyNativeGPU'
+    library = c/'Frameworks/libReadyLauncherUI.dylib'
+    product = ROOT/'Renderer/ReadyNativeGPU'
+    require(all(p.resolve()==p and p.is_file() for p in (helper,library,product)),
+            'Missing or indirect renderer. Run lab renderer first')
+    # The third-party part of the notices must match the bundle's. Only the line that lists
+    # Ready's own patches may differ in this private copy. Packaging writes the file anew.
+    notices = [[line for line in path.read_text().splitlines() if not line.startswith('Ready changes in ')]
+               for path in (ROOT/'Renderer/ReadyNativeGPU-Licenses.txt',c/'Resources/ReadyNativeGPU-Licenses.txt')]
+    require(notices[0] == notices[1], 'Dependencies changed. Use the complete packaging workflow')
+    rule = plistlib.loads(seal.read_bytes())['files2']['MacOS/ReadyNativeGPU']['requirement']
+    info = sp.check_output(['codesign','-dvv',app],stderr=sp.STDOUT,text=True)
+    identity = next(x.split('=',1)[1] for x in info.splitlines() if x.startswith('Authority='))
+    require(identity.startswith('Apple Development:'), 'Use a development-signed host')
+    start = time.monotonic()
+    previous = cdhash(helper)
+    with tempfile.TemporaryDirectory(dir=lab.parent) as temp:
+        temp = Path(temp)
+        shutil.copy2(product,temp/'ReadyNativeGPU')
+        sign(identity,temp/'ReadyNativeGPU')
+        sp.run(['codesign','--verify','--strict','-R='+rule,temp/'ReadyNativeGPU'],check=True)
+        new = cdhash(temp/'ReadyNativeGPU')
+        print(f'Renderer signature verified in {time.monotonic()-start:.3f} s')
+        changed = [(temp/'ReadyNativeGPU',helper)]
+        if host:
+            shutil.copy2(host.resolve(strict=True),temp/library.name)
+            sign(identity,temp/library.name)
+            changed.append((temp/library.name,library))
+        kept = [helper] + ([library,seal,c/'MacOS/ReadyEngine'] if host else [])
+        (temp/'kept').mkdir()
+        for i,p in enumerate(kept):
+            shutil.copy2(p,temp/'kept'/str(i))
+        check_local_idle(runtime())
+        try:
+            for source,destination in changed:
+                os.replace(source,destination)
+            if host:
+                sign(identity,lab,'--preserve-metadata=entitlements,identifier')
+            sp.run(['codesign','--verify','--deep','--strict',lab],check=True)
+            require(cdhash(helper)==new and (host or digest(seal)==known.get('seal',base)), 'Host or renderer signature mismatch')
+        except BaseException:
+            for i,p in enumerate(kept):
+                os.replace(temp/'kept'/str(i),p)
+            raise
+    print(f"{'Renderer and host' if host else 'Only the renderer was'} signed. "
+          f"Total with full verification {time.monotonic()-start:.3f} s")
+    print(f'Renderer {previous} -> {new}')
+    receipt = {'base':base,'seal':digest(seal),'engine':digest(c/'MacOS/ReadyEngine'),
+               'renderer':digest(helper),'product':digest(product),
+               'host':digest(host) if host else known.get('host')}
+    record.write_text(json.dumps(receipt))
+
+
+def close_library(run, client):
+    """Quit, as from its menu, only the Ready instance this run opened, once its game has gone."""
+    found = re.search(r'^game \d+ host \d+ ready (\d+) ', (run/'timer.log').read_text(), re.M)
+    if not found:
+        return
+    pid = int(found[1])
+    path = sp.run(['/bin/ps','-o','comm=','-p',str(pid)],stdout=sp.PIPE,text=True).stdout.strip()
+    if path != str(client):
+        return
+    script = ("ObjC.import('AppKit');const a=$.NSRunningApplication.runningApplicationWithProcessIdentifier(%d);"
+              "a.isNil()?'gone':String(a.terminate)" % pid)
+    sp.run(['/usr/bin/osascript','-l','JavaScript','-e',script],stdout=sp.DEVNULL,check=True)
+    for _ in range(80):
+        if sp.run(['/bin/ps','-p',str(pid)],stdout=sp.DEVNULL).returncode:
+            print('Test library closed')
+            return
+        time.sleep(.25)
+    print('The test library is still open. Close its window before the next run')
+
+
+def release_local_trace(run, client, query, vendor):
+    # Wait until no benchmark process owns the session before copying its files.
+    for _ in range(120):
+        status = sp.run(['/usr/bin/pgrep','-x','Cyberpunk2077|ReadyGPUOwner|ReadySessionHost|ReadyNativeGPU'],
+                        stdout=sp.DEVNULL).returncode
+        if status == 1:
+            break
+        require(status == 0, 'Could not verify benchmark processes exited')
+        time.sleep(.25)
+    else:
+        raise RuntimeError('GPU session still draining')
+    require(state(query, card_id(vendor)) == (0,0), 'Wait for the owner to release the GPU')
+    # The timer may have failed before observing a game, so identify the private
+    # launcher by its exact executable path even when timer.log has no PID.
+    def launchers():
+        processes = sp.check_output(['/bin/ps','-axww','-o','pid=,comm='], text=True)
+        matched = []
+        for line in processes.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[1] == str(client):
+                matched.append(int(parts[0]))
+        return matched
+    running = launchers()
+    require(len(running) < 2, 'Multiple private lab launchers are still open')
+    if running:
+        pid, = running
+        script = ("ObjC.import('AppKit');const a=$.NSRunningApplication.runningApplicationWithProcessIdentifier(%d);"
+                  "a.isNil()?'gone':String(a.terminate)" % pid)
+        sp.run(['/usr/bin/osascript','-l','JavaScript','-e',script],stdout=sp.DEVNULL,check=True)
+        for _ in range(80):
+            if not launchers():
+                break
+            time.sleep(.25)
+        else:
+            raise RuntimeError('Private lab launcher is still writing its trace')
+
+
+def preferences(cfg, run=None, changed=()):
+    """The title's settings must be the reference bytes before each run. Keep what it leaves behind.
+
+    Changed settings are for diagnosis only, for example to tell the GPU work that follows the pixels.
+    """
+    if not cfg.get('cp_user') or not cfg.get('reference'):
+        print('Settings not checked. Configure cp_user and reference in local.json')
+        return
+    live = Path(cfg['cp_user']).resolve(strict=True)/'UserSettings.json'
+    wanted = Path(cfg['reference']).resolve(strict=True)/'config.json'
+    require(live.is_file() and not live.is_symlink(), 'Missing game settings')
+    if run is None:
+        require(digest(live) == digest(wanted), 'The game settings differ from the reference configuration')
+        if changed:
+            settings = json.loads(wanted.read_text())
+            options = {o['name']:o for g in settings['data'] for o in g['options']}
+            for name, value in changed:
+                option = options[name]
+                require(value in option['values'], f"{name} is one of {option['values']}")
+                option.update(value=value, index=option['values'].index(value))
+            live.write_text(json.dumps(settings,indent=4))
+        return
+    shutil.copyfile(live, run/'settings-after.json')
+    if digest(live) != digest(wanted):
+        # The title rewrites this file on exit. Put the same initial bytes back in place.
+        with live.open('r+b') as f:
+            f.write(wanted.read_bytes())
+            f.truncate()
+        require(digest(live) == digest(wanted), 'Could not restore the reference settings')
+        print('The game rewrote its settings. Reference configuration restored, the new copy is in the results')
+
+
+@contextlib.contextmanager
+def reference_settings(cfg, run, changed, drain):
+    """The title's settings for one run without a menu snapshot. However the run ends, the reference bytes are
+    put back, once the game that could still write them has gone."""
+    try:
+        if changed:
+            preferences(cfg, changed=changed)
+        yield
+    finally:
+        try:
+            drain()
+        except BaseException as error:
+            raise RuntimeError(f"Session not drained: the game settings were not restored. The reference is {cfg.get('reference')}/config.json") from error
+        preferences(cfg, run)
+
+
+def take_session_host(app):
+    """Ready takes its session host from this lab (READY_PROJECT_ROOT), and the timer knows it by its path. The
+    app of the in-process route has another one than the development app: use that of the app that starts."""
+    mine, its = ROOT/'Build/ReadySessionHost', app/'Contents/Resources/ReadySupport/Build/ReadySessionHost'
+    if not mine.is_file() or digest(mine) != digest(its):
+        fresh = mine.with_name('.session.next')
+        shutil.copy2(its, fresh)
+        os.replace(fresh, mine)
+    return mine
+
+
+def photograph(run, first, every, until=WINDOW, stop=None):
+    """Verification only: the whole screen at fixed times after the first received frame. Keep it local."""
+    folder = run/'pictures'
+    folder.mkdir(mode=0o700)
+    for second in range(1,until,every):
+        if (run/'settings-after.json').exists() or (stop and stop.is_set()):
+            return
+        left = first/1e9+second-time.clock_gettime(time.CLOCK_UPTIME_RAW)
+        if left > 0:
+            if stop:
+                if stop.wait(left):
+                    return
+            else:
+                time.sleep(left)
+        sp.run(['/usr/sbin/screencapture','-x','-t','jpg',folder/f'{second:03}s.jpg'],check=False)
+
+
+def benchmark_application(cfg, local_renderer, in_process=False):
+    """Select the ordinary hosted launcher and validate its private renderer stage."""
+    if in_process:
+        import inprocess
+        return inprocess.staged_app()
+    app = Path(cfg['app']).resolve(strict=True)
+    if not local_renderer:
+        return app
+    staged = runtime()
+    receipt = json.loads((staged.parent/'receipt.json').read_text())
+    require(receipt.get('base') == digest(app/'Contents/_CodeSignature/CodeResources') and
+            receipt['seal'] == digest(staged/'Contents/_CodeSignature/CodeResources') and
+            receipt['renderer'] == digest(staged/'Contents/MacOS/ReadyNativeGPU') and
+            receipt['product'] == digest(ROOT/'Renderer/ReadyNativeGPU'), 'Run lab stage first')
+    return staged
+
+
+def title_path(cfg):
+    return Path(cfg['cp_game']).resolve(strict=True)/'Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077'
+
+
+def inprocess_benchmark_preflight(vendor):
+    """What is missing for the game to be drawn in its own process, before anything is started."""
+    import inprocess
+    try:
+        cfg = json.loads((ROOT/'local.json').read_text())
+        require(all(cfg.get(k) for k in ('app','cp_game')), 'Configure app and game in local.json')
+        return inprocess.preflight(vendor, title_path(cfg))
+    except (OSError,ValueError,RuntimeError) as error:
+        return [str(error)]
+
+
+def collect_session(root, since, run):
+    """Copy what the launcher wrote about this one session: its result, and the log that has the title's own output."""
+    found = [p for p in (root/'Sessions').glob('*/session-result.json') if p.stat().st_mtime_ns > since]
+    require(len(found) == 1, f'Expected the result of one launcher session, found {len(found)}')
+    shutil.copyfile(found[0], run/'session-result.json')
+    logs = [p for p in (root/'Logs').glob('session-*.log') if p.stem.removeprefix('session-').lower() == found[0].parent.name.lower()]
+    require(len(logs) == 1, 'The log of the launcher session is missing')
+    shutil.copyfile(logs[0], run/'game.log')
+
+
+def ready_pid(timer_log):
+    """The Ready that started the timed game: it receives the pictures."""
+    return int(re.search(r'^game \d+ host \d+ ready (\d+) start', timer_log, re.M)[1])
+
+
+def separate_processes(run, guest):
+    """For a run with the separate renderer: that process, seen by the kernel, is the one that left the trace."""
+    path = run/'processes/processes.csv'
+    if not path.is_file():
+        return     # Runs made before the watch of the processes.
+    with path.open(newline='') as file:
+        rows = list(csv.DictReader(file))
+    found = {int(row['pid']) for row in rows if row['role'] == 'renderer'}
+    traced = {int(re.match(r'renderer-(\d+)', p.name)[1]) for p in (run/'raw').glob('renderer-*.rnp')}
+    require(len(found) == 1 and found == traced and guest not in found, 'The renderer process that was seen is not the one that left the trace')
+
+
+def verify_benchmark_route(run, in_process=False):
+    """Classify a completed saved benchmark without launching or writing anything. What the run said of itself stays."""
+    metadata = json.loads((run/'run.json').read_bytes())
+    require(metadata.get('mode') == 'benchmark', 'Expected a completed benchmark run')
+    card = metadata.get('card')
+    numbers = next((values[1:] for vendor,values in CARDS.items() if card_id(vendor) == card),None)
+    require(numbers is not None, 'Benchmark receipt does not identify a supported card')
+    guest = timed_guest_pid((run/'timer.log').read_text())
+    log = (run/'stderr.log').read_text(errors='replace')
+    if in_process:
+        import inprocess
+        evidence = inprocess.benchmark_evidence(run,guest,ready_pid((run/'timer.log').read_text()),numbers,save=False)
+    else:
+        benchmark_route_evidence(run/'raw',guest,log,require_renderer=True)
+        separate_processes(run,guest)
+        require('READY_NATIVE_METAL adapter='+card in log and 'READY_NATIVE_METAL PyroWave' in log,
+                'Saved benchmark did not confirm the selected adapter and hosted output')
+    benchmark = json.loads((run/'benchmark.json').read_bytes())
+    summary = benchmark['summary']
+    require(summary.get('renderer_errors') == 0 and summary.get('present_calls',0) > 0,
+            'Benchmark lacks successful hosted presents')
+    if in_process:
+        inprocess.show_evidence(evidence)
+        print(f'Verified in-process route · {summary["present_calls"]} presents')
+    else:
+        print(f'Verified hosted renderer-process route · {summary["present_calls"]} presents')
+
+
+def cyberpunk(local_renderer, benchmark=False, pcie=False, detail=None, extra=(), pictures=0, markers=(), vendor='amd', changed=(), local_trace=False, in_process=False):
+    import native_profile
+    name, *numbers = CARDS[vendor]
+    cfg = json.loads((ROOT/'local.json').read_text())
+    require(all(cfg.get(k) for k in ('app','q','cp','cp_game')), 'Configure local.json for the authorized test library')
+    require(not in_process or benchmark and not local_renderer, 'The in-process route has its own private app and runs the benchmark')
+    app = benchmark_application(cfg,local_renderer,in_process)
+    private = local_renderer or in_process
+    query, cp, game = [Path(cfg[k]).resolve(strict=True) for k in ('q','cp','cp_game')]
+    if benchmark:
+        require(cfg.get('cp_user') and (cfg.get('reference') or (ROOT/'benchmark-profiles.json').exists()),
+                'Configure cp_user and a benchmark reference or menu snapshots')
+    client = app/'Contents/MacOS/ReadyEngine'
+    title = title_path(cfg)
+    require(title.is_file() and client.is_file() and app.name == 'Ready.app', 'Missing native title or host')
+    require(plistlib.loads((app/'Contents/Info.plist').read_bytes())['CFBundleIdentifier']=='app.ready.inprocess',
+            'Unexpected Ready application')
+    check_idle(app if private and benchmark else None)
+    profile = None
+    if benchmark and (ROOT/'benchmark-profiles.json').exists():
+        import benchmark_settings
+        profile = benchmark_settings.load(ROOT, cfg, vendor, changed)
+    if profile is None:
+        preferences(cfg)
+    build('shim','Build/timer','Build/sensors','Build/processes')
+    shim, host = ROOT/'Build/libReadyHostedGame.dylib', take_session_host(app)
+    for f in (shim,host):
+        sp.run(['/usr/bin/codesign','--verify','--strict',f],check=True)
+    sp.run([ROOT/'Build/LocalReading'],env=dict(os.environ,CP=str(cp),CP_GAME=str(game)),check=True)
+    route = json.loads((cp/'benchmark-route.json').read_text())
+    require(route['game'].startswith('local:') and Path(route['root']) == cp/'test-library' and
+            route['key'].startswith('nativeGPU.') and route['key'].endswith('.'+route['game']),
+            'Only the isolated local test library is supported')
+    require(state(query,card_id(vendor)) == (0,0), name+' is busy or quarantined')
+    pci = pci_registry_id(*numbers)
+    selection = {'choice':{'external':{'vendorID':numbers[0],'registryID':pci}}}
+    pref = '<'+json.dumps(selection,separators=(',',':')).encode().hex()+'>'
+    kind = ('benchmark' if benchmark else 'cyberpunk')+('' if vendor == 'amd' else '-'+vendor)
+    if local_trace:
+        require(benchmark, 'Local traces are available only in benchmark mode')
+        run = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-')+kind+'-', dir='/private/tmp'))
+    else:
+        run = results(kind)
+    watcher = guard = photographer = census = None
+    stop_pictures = threading.Event() if local_trace else None
+    launch_attempted = released = timer_eof = False
+    try:
+        raw = run/'raw'
+        sensors = run/'sensors'
+        for folder in (raw,sensors,run/'processes'):
+            folder.mkdir(mode=0o700)
+        for marker in markers:
+            (raw/marker).touch(mode=0o600)
+        detail = (not benchmark) if detail is None else detail
+        env = {'READY_WINE_GPU':'0', 'READY_PROJECT_ROOT':str(ROOT),
+               'READY_RUNTIME_ROOT':str(app/'Contents/Resources/Engine'),
+               'READY_NATIVE_PROFILE_DIR':str(raw), 'READY_HOSTED_FRAMES_IN_FLIGHT':'3',
+               # Development switches for the game process only.
+               'READY_ENGINE_ENV':';'.join(k+'='+v for k,v in {'READY_NATIVE_PROFILE_DETAIL':'1' if detail else '0', **dict(extra)}.items()),
+               'READY_NATIVE_SENSORS_FILE':str(sensors/'owner.bin'),
+               'READY_GAME_EXTRA_ARGUMENTS':'-benchmark' if benchmark else ''}
+        if in_process:
+            # The launcher refuses the launch if it cannot take this route. The evidence of the run says so again.
+            env['READY_NATIVE_IN_PROCESS'] = '1'
+            import inprocess
+            (run/'drivers.json').write_text(json.dumps(json.loads((inprocess.aot_folder()/'figures.json').read_text())[vendor], indent=1))
+            inprocess.warm_launcher(app, vendor, Path(route['root']))
+        else:
+            env['READY_NATIVE_IN_PROCESS'] = '0'    # The launcher would take the title's process by itself.
+        # Keep the benchmark visible in a new foreground instance.
+        cmd = ['/usr/bin/open','-n','--stdout',str(run/'stdout.log'),'--stderr',str(run/'stderr.log')]
+        for k,v in env.items():
+            cmd.extend(['--env',k+'='+v])
+        cmd.extend([str(app),'--args','--data-root',route['root'],'--launch-installed-game',route['game'],
+                    '--ready-metrics','-engineVideoOutput','mac','-ready.libraryVideoOutput','mac','-'+route['key'],pref])
+        (run/'shim.sha256').write_text(digest(shim)+'\n')
+        (run/'run.json').write_text(json.dumps(dict(
+            mode='benchmark' if benchmark else 'video', card=card_id(vendor), window_s=None if benchmark else WINDOW,
+            route='in-process' if in_process else 'separate', markers=list(markers),
+            environment={k:v for k,v in env.items() if not v.startswith('/')}, pcie=pcie,
+            shim=digest(shim), renderer=digest(app/(inprocess.RENDERER if in_process else 'Contents/MacOS/ReadyNativeGPU')),
+            **(dict(parts=inprocess.receipt()['parts']) if in_process else {}),
+            host=digest(app/'Contents/Frameworks/libReadyLauncherUI.dylib')),indent=2))
+        tool = [ROOT/'Build/sensors']
+        link = [] if pcie else ['--no-pcie']
+        sp.run([*tool,'init',sensors,*link],check=True,stderr=sp.DEVNULL)
+        check_idle(app if private and benchmark else None)
+        began = time.time_ns()
+        with (run/'timer.log').open('w') as log, (sensors/'watch.log').open('w') as notes:
+            watcher = sp.Popen([*tool,'watch',sensors,*link],stderr=notes,start_new_session=True)
+            guard = sp.Popen([ROOT/'Build/timer',title,client,raw,host,*(['--full'] if benchmark else [])],
+                             stdout=sp.PIPE, text=True, start_new_session=True)
+            # The independent timer owns this run. Keep its stream open through a terminal interrupt.
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                require(guard.stdout.readline().strip() == 'armed', 'Timing supervisor could not start')
+                census = sp.Popen([ROOT/'Build/processes',title,run/'processes'],stdout=sp.PIPE,start_new_session=True)
+                require(line_of(census.stdout,b'watching',10), 'The process watch did not start')
+
+                def drain_session():
+                    # Keep supervision alive after a launch error that may have started the app.
+                    if not launch_attempted and guard.poll() is None:
+                        guard.terminate()
+                    if not timer_eof and launch_attempted and not guard.stdout.closed:
+                        remaining, _ = guard.communicate()
+                        log.write(remaining)
+                        log.flush()
+                    else:
+                        guard.wait()
+                    if launch_attempted:
+                        def none_of(names):
+                            return sp.run(['/usr/bin/pgrep','-x',names],stdout=sp.DEVNULL).returncode == 1
+
+                        def released():
+                            try:
+                                return state(query,card_id(vendor)) == (0,0)
+                            except (OSError,RuntimeError,sp.SubprocessError):
+                                return False    # It may have left the bus.
+                        for _ in range(120):
+                            if none_of('Cyberpunk2077|ReadyGPUOwner|ReadySessionHost|ReadyNativeGPU') and released():
+                                return
+                            time.sleep(.25)
+                        # The settings only wait for the game. A card that is not free stops the run after this.
+                        require(none_of('Cyberpunk2077|ReadySessionHost'), 'GPU session still draining')
+
+                transaction = (profile.applied(run, drain_session) if profile is not None else
+                               reference_settings(cfg, run, changed, drain_session))
+                with transaction:
+                    launch_attempted = True
+                    sp.run(cmd, check=True)
+                    for line in guard.stdout:
+                        log.write(line)
+                        log.flush()
+                        print(line.rstrip(), flush=True)
+                        if pictures and line.startswith('first '):
+                            photographer = threading.Thread(target=photograph,
+                                args=(run,int(line.split()[1]),pictures,400 if benchmark else WINDOW,stop_pictures),daemon=True)
+                            photographer.start()
+                    timer_eof = True
+                    result = guard.wait()
+            finally:
+                if not launch_attempted and guard.poll() is None:
+                    guard.terminate()
+                    guard.wait()
+                signal.signal(signal.SIGINT, previous)
+                for tool_process in filter(None,(watcher,census)):
+                    if tool_process.poll() is None:
+                        tool_process.terminate()
+                    tool_process.wait(timeout=10)
+        for _ in range(120):
+            if sp.run(['/usr/bin/pgrep','-x','Cyberpunk2077|ReadyGPUOwner|ReadySessionHost|ReadyNativeGPU'],
+                      stdout=sp.DEVNULL).returncode == 1:
+                break
+            time.sleep(.25)
+        else:
+            raise RuntimeError('GPU session still draining')
+        require(state(query,card_id(vendor)) == (0,0), 'Wait for the owner to release the GPU')
+        print(name+' released', flush=True)
+        if local_trace:
+            release_local_trace(run, client, query, vendor)
+            released = True
+        else:
+            close_library(run, client)
+        if result == 72:
+            print('INCOMPLETE: the safety limit came before the end of the window')
+        else:
+            require(result == 0, f'Timer stopped with status {result}. Check the isolated session.')
+        guest = timed_guest_pid((run/'timer.log').read_text())
+        text = (run/'stderr.log').read_text(errors='replace')
+        collect_session(Path(route['root']), began, run)
+        if in_process:
+            evidence = inprocess.benchmark_evidence(run, guest, ready_pid((run/'timer.log').read_text()), numbers)
+            text += '\n'+(run/'game.log').read_text(errors='replace')
+        elif benchmark:
+            benchmark_route_evidence(raw, guest, text, require_renderer=True)
+            separate_processes(run, guest)
+        else:
+            require(any(x[0]==50 for x in native_profile.read(raw/f'lab-{guest}.rnp')), 'Lab shim not confirmed')
+        require('READY_NATIVE_METAL adapter='+card_id(vendor) in text and 'READY_NATIVE_METAL PyroWave' in text,
+                f'No {name} PyroWave path confirmed')
+        print('Lab shim confirmed on '+name)
+        if not (sensors/'amd.csv').is_file() or (sensors/'amd.csv').read_bytes().count(b'\n') < 2:
+            print('No sensor samples. The host in use does not pass READY_NATIVE_SENSORS_FILE to the GPU service')
+        if benchmark:
+            reference = Path(cfg['reference'])/'summary.json' if profile is None else None
+            benchmark_report(run, Path(cfg['cp_user'])/'benchmarkResults', began, reference if reference and reference.is_file() else None, changed, profile,
+                             unfinished=in_process)
+            if in_process:
+                inprocess.show_evidence(evidence)
+            import run_costs
+            run_costs.show(run_costs.costs(run))
+            if in_process:
+                # What verify-benchmark-route asks of the same files.
+                errors = json.loads((run/'benchmark.json').read_bytes())['summary'].get('renderer_errors')
+                require(errors == 0, f'The renderer refused {errors} requests of the title in the measured interval, see {run}')
+        else:
+            report(run)
+        require(result == 0, 'Incomplete run: do not compare it with complete windows')
+    finally:
+        if local_trace:
+            run_failed = sys.exc_info()[0] is not None
+            try:
+                if stop_pictures:
+                    stop_pictures.set()
+                if photographer and photographer.ident is not None:
+                    photographer.join()
+                for tool_process in (watcher,census):
+                    if tool_process and tool_process.poll() is None:
+                        tool_process.terminate()
+                        tool_process.wait(timeout=10)
+                if guard and not timer_eof and guard.poll() is None:
+                    if not launch_attempted and guard.poll() is None:
+                        guard.terminate()
+                    remaining, _ = guard.communicate()
+                    with (run/'timer.log').open('a') as log:
+                        log.write(remaining)
+                if launch_attempted and not released:
+                    release_local_trace(run, client, query, vendor)
+                publish_local_trace(run)
+            except Exception as error:
+                print(f'Local trace retained at {run}: {error}', file=sys.stderr, flush=True)
+                if not run_failed:
+                    raise
+
+
+def marked(args):
+    """Marker files that switch on diagnostics of the renderer and the client, and choose the early lane and
+    where the descriptors lie."""
+    encoders, dispatches, placement = (getattr(args,name,False) for name in ('encoders','dispatches','placement'))
+    return [name for name,on in (('encoders',encoders or dispatches),('dispatches',dispatches),
+                                 ('placement',placement),('libraries',getattr(args,'libraries',False)),
+                                 ('surfaces',getattr(args,'surfaces',False)),
+                                 ('records',getattr(args,'records',False)),
+                                 ('early-'+str(args.early),args.early),
+                                 ('early-check',args.early_check),
+                                 ('descriptors-'+str(args.descriptors),args.descriptors),
+                                 ('vertex-pull',args.vertex_pull),
+                                 ('storage-constant-views',args.storage_constant_views),
+                                 ('submit-clock',args.submit_clock),
+                                 ('send-large-now',args.send_large_now),
+                                 ('inline-receive',args.inline_receive),
+                                 ('separate-blit-end',args.separate_blit_end),
+                                 ('inplace',args.inplace),
+                                 ('pipeline-times',args.pipeline_times),
+                                 ('transfer-clock',args.transfer_clock),
+                                 ('pipeline-stats',args.pipeline_stats)) if on]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='mode',required=True)
+    config = sub.add_parser('init')
+    config.add_argument('destination',type=Path)
+    for name in ('app','query','state','game','reader','sdk','translator','cargo','preferences','reference','engine','nv-archive','frameworks'):
+        config.add_argument('--'+name,type=Path)
+    sub.add_parser('build')
+    sub.add_parser('test')
+    trial = sub.add_parser('cpu')
+    trial.add_argument('-n',type=int,default=80,choices=range(5,2001),metavar='5..2000')
+    trial.add_argument('--profile',action='store_true')
+    sub.add_parser('renderer').add_argument('--test', action='store_true')
+    sub.add_parser('stage').add_argument('--host',type=Path,help='rebuilt libReadyLauncherUI.dylib')
+    local_stage = sub.add_parser('stage-in-process',help='build, sign and check a private app with the in-process route')
+    local_stage.add_argument('--modern',action='store_true',help='for titles with the present ARM64 ABI. There is no other variant')
+    local_stage.add_argument('--quick',action='store_true',help="between two tries: sign only the changed parts, not the 4 GB of the app")
+    local_stage.add_argument('--host',type=Path,help='rebuilt libReadyLauncherUI.dylib. Kept for the next times')
+    local_stage.add_argument('--owner-library',type=Path,help='rebuilt ReadyGPUOwner.dylib. Kept for the next times')
+    local_stage.add_argument('--stand-in',action='append',default=[],metavar='PART=FILE',
+                             help='tests of the lab only: a file in the place of a part. No game starts from such an app')
+    update = sub.add_parser('sync',help='take the sources of a checkout into this lab')
+    update.add_argument('repository',type=Path)
+    update.add_argument('--lab',type=Path,help='from a checkout: the lab to update')
+    plain = sub.add_parser('title',help="run a test title on the Mac's own GPU")
+    plain.add_argument('--client',default='flow',help='flow, descriptors, heap or window')
+    plain.add_argument('--hosted',action='store_true',help='with the injected library, in a hidden host')
+    plain.add_argument('--in-process',action='store_true',help="and the renderer's test build for this GPU in the title")
+    plain.add_argument('--env',action='append',default=[],metavar='READY_NATIVE_NAME=VALUE')
+    plain.add_argument('arguments',nargs='*')
+    fixture = sub.add_parser('apple')
+    fixture.add_argument('--client',default='heap',help='a Metal test client from the Makefile, for example flow')
+    fixture.add_argument('--env',action='append',default=[],metavar='READY_NATIVE_NAME=VALUE')
+    fixture.add_argument('--encoders',action='store_true',help='one profiled command buffer per encoder')
+    fixture.add_argument('--dispatches',action='store_true',help='and one per compute dispatch')
+    fixture.add_argument('--surfaces',action='store_true',help='record how textures, render passes and blits are used')
+    fixture.add_argument('--records',action='store_true',help='keep the command records of some frames, private')
+    fixture.add_argument('--libraries',action='store_true',help='with --encoders: keep the libraries of the pipelines, private')
+    fixture.add_argument('--placement',action='store_true',help='record what is read from shared memory')
+    fixture.add_argument('arguments',nargs='*')
+    for name in ('cyberpunk','benchmark'):
+        game = sub.add_parser(name)
+        game.add_argument('--local-renderer',action='store_true')
+        if name == 'benchmark':
+            game.add_argument('--local-trace', action='store_true', help='write the trace on the Mac and publish it after release')
+            game.add_argument('--in-process',action='store_true',
+                              help='draw in the game, from the app of stage-in-process, and refuse any other route')
+        game.add_argument('--card',choices=tuple(CARDS),default='amd')
+        game.add_argument('--encoders',action='store_true',help='one profiled command buffer per encoder. Slower: only to locate GPU time')
+        game.add_argument('--dispatches',action='store_true',help='and one per compute dispatch')
+        game.add_argument('--surfaces',action='store_true',help='record how textures, render passes and blits are used')
+        game.add_argument('--records',action='store_true',help='keep the command records of some frames, private')
+        game.add_argument('--libraries',action='store_true',help='with --encoders: keep the libraries of the pipelines, private')
+        game.add_argument('--placement',action='store_true',help='record what is read from shared memory. See Scripts/placement.py')
+        game.add_argument('--pcie',action='store_true',help='also sample the PCIe counters (delays the load reading by 1 s)')
+        game.add_argument('--pictures',type=int,default=0,choices=range(1,11),metavar='SECONDS',help='screen captures at this interval, to check the picture. Not for measurements')
+        game.add_argument('--setting',action='append',default=[],metavar='NAME=VALUE',help="one of the title's list settings, for this run only. Diagnosis, not comparable with other runs")
+        game.add_argument('--detail',action=argparse.BooleanOptionalAction,default=None,help='per-buffer profile rows')
+        game.add_argument('--env',action='append',default=[],metavar='READY_NATIVE_NAME=VALUE')
+    sub.add_parser('report').add_argument('run',type=Path)
+    verify = sub.add_parser('verify-benchmark-route',
+                            help='verify the renderer route in a saved ordinary hosted benchmark without launching')
+    verify.add_argument('run',type=Path)
+    verify.add_argument('--in-process',action='store_true',
+                        help='require independent hosted guest-process evidence; reject older wire runs')
+    contrast = sub.add_parser('compare',help='two benchmark runs side by side. Refuses different settings')
+    contrast.add_argument('runs',type=Path,nargs=2,metavar='RUN')
+    sub.add_parser('costs',help='costs per frame of a saved benchmark').add_argument('run',type=Path)
+    for mode in ('vega','nvidia'):
+        card = sub.add_parser(mode)
+        card.add_argument('--client',default='heap',help='a Metal test client from the Makefile, for example flow')
+        card.add_argument('--pyrowave',action='store_true')
+        card.add_argument('--in-process',action='store_true',
+                          help='run a test title that the service lets in, with the renderer in its process: flow, descriptors, heap, window')
+        card.add_argument('--surfaces',action='store_true',help='record how textures, render passes and blits are used')
+        card.add_argument('--env',action='append',default=[],metavar='READY_NATIVE_NAME=VALUE')
+        card.add_argument('arguments',nargs='*')
+    for name in ('apple','title','vega','nvidia','cyberpunk','benchmark'):
+        runs = sub.choices[name]
+        runs.add_argument('--early',choices=('off','main','force','beside'),
+                          help='early copies: off, or on the main queue. force and beside also on unified memory (tests)')
+        runs.add_argument('--early-check',action='store_true',help='the runtime compares what was written with what was sent. Slow')
+        runs.add_argument('--vertex-pull',action='store_true',
+                          help='fetch eligible vertex attributes in the shader')
+        runs.add_argument('--storage-constant-views',action='store_true',
+                          help='use robust storage views for translated compute constants')
+        runs.add_argument('--submit-clock',action='store_true',
+                          help='record command submission callback time in the trace')
+        runs.add_argument('--send-large-now',action='store_true',
+                          help='request early submission for large commands at shallow queue depth')
+        runs.add_argument('--inline-receive',action='store_true',
+                          help='receive requests on the renderer thread for comparison')
+        runs.add_argument('--descriptors',choices=('sets','buffer'),
+                          help='where the runtime keeps its descriptors: in descriptor sets, or in a descriptor buffer. Without it the runtime chooses')
+        runs.add_argument('--separate-blit-end',action='store_true',
+                          help='keep a separate barrier after terminal buffer blits for comparison')
+        runs.add_argument('--inplace',action='store_true',
+                          help='sample GPU ranges without splitting command buffers')
+        runs.add_argument('--pipeline-times',action='store_true',
+                          help='sample anonymous direct draw and dispatch GPU intervals in place')
+        runs.add_argument('--transfer-clock',action='store_true',
+                          help='sample paired GPU intervals around early-copy waits')
+        runs.add_argument('--pipeline-stats',action='store_true',
+                          help='report anonymous numeric Vulkan pipeline executable statistics')
+    args = parser.parse_args()
+    if args.mode == 'benchmark' and args.in_process:
+        if args.local_renderer:
+            parser.error('--local-renderer is for the separate renderer. The in-process route has the app of stage-in-process')
+        if missing := inprocess_benchmark_preflight(args.card):
+            parser.error('the game was not started:\n  '+'\n  '.join(missing))
+    if args.mode == 'stage-in-process' and not args.modern:
+        parser.error('add --modern. The program with an SDK of Ready is gone, and a title that keeps x18 needs no private app')
+    if getattr(args,'inplace',False) and any(
+            getattr(args,name,False) for name in ('encoders','dispatches','libraries')):
+        parser.error('--inplace cannot be combined with --encoders, --dispatches or --libraries')
+    if getattr(args,'pipeline_times',False) and any(
+            getattr(args,name,False) for name in ('inplace','encoders','dispatches','libraries')):
+        parser.error('--pipeline-times cannot be combined with --inplace, --encoders, --dispatches or --libraries')
+    if args.mode == 'verify-benchmark-route':
+        verify_benchmark_route(args.run.resolve(strict=True),args.in_process)
+        return
+    if args.mode == 'init':
+        init(args)
+        return
+    if args.mode == 'sync':
+        lab = (args.lab or ROOT).resolve(strict=True)
+        require((lab/'NativeEmbedding').is_dir() and (lab/'local.json').is_file(), 'Expected a lab made by lab init')
+        with (lab/'Build/lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            sync(args.repository, lab)
+        return
+    if args.mode in ('compare','costs'):
+        import run_costs
+        if args.mode == 'costs':
+            run_costs.show(run_costs.costs(args.run.resolve(strict=True)))
+        else:
+            run_costs.compare(*[run.resolve(strict=True) for run in args.runs])
+        return
+    require((ROOT/'NativeEmbedding').is_dir(), 'Use the copy created by lab init')
+    os.chdir(ROOT)
+    os.environ.update(TMPDIR=str(ROOT/'tmp')+'/', CLANG_MODULE_CACHE_PATH=str(ROOT/'modules'))
+    for k in ('READY_NATIVE_GPU_FD','READY_NATIVE_PROFILE_DIR','READY_NATIVE_RING','READY_TEST_BUFFER_PROFILE'):
+        os.environ.pop(k,None)
+    with (ROOT/'Build/lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.mode == 'cpu':
+            cpu(args.n, args.profile)
+        elif args.mode == 'build':
+            build('shim','Build/timer')
+        elif args.mode == 'test':
+            lab_test()
+        elif args.mode == 'renderer':
+            renderer(args.test)
+        elif args.mode == 'apple':
+            apple(args.client, args.arguments or ['--require-ready',*(['--frame-heaps'] if args.client == 'heap' else [])],
+                  dict(x.split('=',1) for x in args.env),
+                  marked(args))
+        elif args.mode == 'stage':
+            stage(args.host)
+        elif args.mode == 'stage-in-process':
+            import inprocess
+            stand_ins = {}
+            for item in args.stand_in:
+                part, _, file = item.partition('=')
+                require(part in inprocess.SOURCES and file, 'A stand-in is PART=FILE, with PART in '+', '.join(inprocess.SOURCES))
+                stand_ins[part] = Path(file).resolve(strict=True)
+            given = {name: file for name, file in (('host',args.host),('backend',args.owner_library)) if file}
+            inprocess.stage(given, stand_ins, quick=args.quick)
+        elif args.mode == 'title':
+            require(all(re.fullmatch(r'READY_NATIVE_[A-Z_]+=[\w.]*',x) for x in args.env), 'Invalid engine option')
+            title(args.client, args.arguments, args.hosted, args.in_process, dict(x.split('=',1) for x in args.env), marked(args))
+        elif args.mode in ('vega','nvidia') and args.in_process:
+            offscreen_title('amd' if args.mode == 'vega' else 'nvidia', args.client, args.arguments, args.pyrowave,
+                            dict(x.split('=',1) for x in args.env), marked(args))
+        elif args.mode in ('vega','nvidia'):
+            offscreen('amd' if args.mode == 'vega' else 'nvidia', args.client, args.arguments or ['--require-ready',*(['--frame-heaps'] if args.client == 'heap' else [])], args.pyrowave,
+                 dict(x.split('=',1) for x in args.env), marked(args))
+        elif args.mode == 'report':
+            report(args.run.resolve(strict=True))
+        else:
+            require(all(re.fullmatch(r'READY_NATIVE_[A-Z_]+=[\w.]*',x) for x in args.env), 'Invalid engine option')
+            cyberpunk(args.local_renderer, args.mode == 'benchmark', args.pcie, args.detail,
+                      [x.split('=',1) for x in args.env], args.pictures, marked(args), args.card,
+                      [x.split('=',1) for x in args.setting], getattr(args, 'local_trace', False), getattr(args, 'in_process', False))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, sp.CalledProcessError) as error:
+        sys.exit(str(error))

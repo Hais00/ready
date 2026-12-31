@@ -1,0 +1,43 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, https://gitlab.winehq.org/wine/wine.git
+Based on revision 42c95e676ec8d00245af5839d39ba330dc6576d0.
+ARM64EC signal handling routines, Copyright 1999, 2005, 2023 Alexandre Julliard
+
+A thread of an x64 program that is suspended while the emulator sets it up
+stops with the emulator's locks held, and every other thread then waits for
+it: 5 starts out of 30 of tests/interrupted-calls.c. The unix side already
+lets a thread in a system call callback run on to the end of it, but only
+once the emulator has given a suspend doorbell, the last step of that setup.
+Lend one until then and pass on what it received.
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -255,11 +255,26 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+  */
+ NTSTATUS arm64ec_thread_init(void)
+ {
++    CHPE_V2_CPU_AREA_INFO *cpu_area = get_arm64ec_cpu_area();
+     NTSTATUS status = STATUS_SUCCESS;
++    volatile ULONG doorbell = 0;
+ 
+     enter_syscall_callback();
++    /* The emulator sets the suspend doorbell as the last step of its thread init, after taking
++     * and releasing locks that every thread needs. Without a doorbell a suspend stops the thread
++     * wherever it is, with such a lock held. Lend it one, so that it stops when this is done. */
++    cpu_area->SuspendDoorbell = (ULONG *)&doorbell;
+     if (pThreadInit) status = pThreadInit();
+-    leave_syscall_callback();
++    if (cpu_area->SuspendDoorbell != (ULONG *)&doorbell)
++    {
++        if (doorbell) *cpu_area->SuspendDoorbell = doorbell;
++        leave_syscall_callback();
++    }
++    else
++    {
++        leave_syscall_callback();
++        cpu_area->SuspendDoorbell = NULL;
++    }
+     return status;
+ }
+ 

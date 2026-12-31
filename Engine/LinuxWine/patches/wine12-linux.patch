@@ -1,0 +1,1525 @@
+Ready Linux Wine 12 integration for the Linux x86-64 guest only
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, wine-mirror/wine 42c95e676ec8d00245af5839d39ba330dc6576d0
+Copyright 1993-2026 the Wine project authors, see AUTHORS and COPYING.LIB
+Voile Linux Wine, Zagrios/voile-wine d532071ce42d17229c8ec09b9d71616c98bac6d5
+Includes LGPL changes to Wine's Linux memory layout and the Wine process
+launcher from that tree (Copyright 1996-1998 Marcus Meissner, 2018 and
+2020 Alexandre Julliard, CodeWeavers and Wine contributors).
+References 89e4145, 3bfa9ee, f0ec6d7, d30f50b, 4c64c56, 7923f79.
+Ready adaptations retain the Wine socket handoff for a private CPU owner
+and adapt the window, audio and input drivers to Wine 12 interfaces. The
+input bus also presents DualSense and DualShock 4 pads with their own USB
+report descriptors and reports, as documented by Linux hid-playstation,
+dsremap and SDL (the layouts of Ready's bus for macOS Wine).
+Unmodified upstream source and driver notices are retained in the inputs.
+
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -3006,6 +3006,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/nsi)
+ WINE_CONFIG_MAKEFILE(dlls/nsi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/nsiproxy.sys)
++WINE_CONFIG_MAKEFILE(dlls/nptunix)
+ WINE_CONFIG_MAKEFILE(dlls/ntdll)
+ WINE_CONFIG_MAKEFILE(dlls/ntdll/tests)
+ WINE_CONFIG_MAKEFILE(dlls/ntdsapi)
+@@ -3347,6 +3348,8 @@
+ WINE_CONFIG_MAKEFILE(dlls/winehid.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winemac.drv)
+ WINE_CONFIG_MAKEFILE(dlls/winemapi)
++WINE_CONFIG_MAKEFILE(dlls/wineobelisk.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineobeliskaudio.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
+diff --git a/dlls/mmdevapi/main.c b/dlls/mmdevapi/main.c
+--- a/dlls/mmdevapi/main.c
++++ b/dlls/mmdevapi/main.c
+@@ -120,7 +120,7 @@
+ 
+ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
+ {
+-    static WCHAR default_list[] = L"pulse,alsa,oss,coreaudio";
++    static WCHAR default_list[] = L"obeliskaudio,pulse,alsa,oss,coreaudio"; /* Obelisk: wsd (CoreAudio on the host) first */
+     DriverFuncs driver;
+     HKEY key;
+     WCHAR reg_list[256], *p, *next, *driver_list = default_list;
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -78,6 +78,437 @@
+ static UINT process_error_mode;
+ ULONG process_cookie = 0xdeadbeef;
+ 
++#include <sys/un.h>
++#include <stdint.h>
++extern char **environ;
++/* CrossOver Hack 10523: shunt the loading to CrossOver */
++enum { /* must match definitions in Mac app code (WineLoader.m) */
++    REQUEST_LOAD_WINE = 0x52c17355,
++    RESPONSE_SUCCESS,
++};
++
++static BOOL write_data(int sock, const void *buffer, size_t length)
++{
++    const char* p = buffer;
++    while (length)
++    {
++        ssize_t rc = write(sock, p, length);
++        if (rc > 0)
++        {
++            p += rc;
++            length -= rc;
++        }
++        else if (errno != EINTR)
++        {
++            WARN("failed to write data; errno %d\n", errno);
++            return FALSE;
++        }
++    }
++
++    return TRUE;
++}
++
++static BOOL write_length_prefixed_buffer(int sock, const void *buffer, uint64_t length)
++{
++    if (!write_data(sock, &length, sizeof(length)))
++        return FALSE;
++
++    if (!write_data(sock, buffer, length))
++        return FALSE;
++
++    return TRUE;
++}
++
++static BOOL read_data(int sock, void *buffer, size_t length)
++{
++    char* p = buffer;
++    while (length > 0)
++    {
++        int rc = read(sock, p, length);
++        if (rc > 0)
++        {
++            p += rc;
++            length -= rc;
++        }
++        else if (rc == 0 || errno != EINTR)
++            return FALSE;
++    }
++
++    return TRUE;
++}
++
++static char **build_argv( const UNICODE_STRING *cmdline, int reserved );
++
++static BOOL has_key_value( const WCHAR *exenameW, const WCHAR *keyname, BOOL *exists )
++{
++    KEY_VALUE_BASIC_INFORMATION info;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    HANDLE hkey;
++    DWORD size;
++    NTSTATUS status;
++
++    name.Length = wcslen(keyname) * sizeof(WCHAR);
++    name.Buffer = (WCHAR *)keyname;
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, 0 );
++    if (NtOpenKey(&hkey, KEY_READ, &attr)) return FALSE;
++    name.Length = wcslen(exenameW) * sizeof(WCHAR);
++    name.Buffer = (WCHAR *)exenameW;
++    status = NtQueryValueKey(hkey, &name, KeyValueBasicInformation, &info, sizeof(info), &size);
++    *exists = (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW);
++    NtClose(hkey);
++    return TRUE;
++}
++
++/* Gather specially prefixed PE env vars bound for Unix promotion, convert them
++   from WCHARs, and return them all as a null-separated and -terminated string
++   in promoted_env. promoted_env will be set to NULL and total_length to 0 if
++   there were no variables to promote. The length parameter is set to the length
++   of promoted_env in bytes, including all nulls. */
++static BOOL get_pe_env_var_promotions(const WCHAR *pe_env, char **promoted_env, uint64_t *total_length)
++{
++    static const WCHAR cx_unixW[] = {'_','_','C','X','_','U','N','I','X','_',0};
++    const WCHAR *var = pe_env;
++    char *mb_env, *p;
++    uint64_t max_total_mb_len = 0, total_mb_len = 0;
++
++    while (*var)
++    {
++        DWORD this_len = wcslen(var);
++        if (!wcsncmp(var, cx_unixW, ARRAY_SIZE(cx_unixW) - 1) &&
++            var[ARRAY_SIZE(cx_unixW) - 1] != '\0' &&
++            var[ARRAY_SIZE(cx_unixW) - 1] != '=')
++        {
++            DWORD unprefixed_len = this_len - (ARRAY_SIZE(cx_unixW) - 1);
++            max_total_mb_len += unprefixed_len * 3 + 1;
++        }
++
++        var += this_len + 1;
++    }
++
++    if (max_total_mb_len == 0)
++    {
++        *promoted_env = NULL;
++        *total_length = 0;
++        return TRUE;
++    }
++
++    mb_env = calloc(max_total_mb_len, sizeof(char));
++    if (!mb_env)
++    {
++        WARN("failed to allocate space for promoted PE environment\n");
++        return FALSE;
++    }
++
++    var = pe_env;
++    p = mb_env;
++    while (*var)
++    {
++        DWORD this_len = wcslen(var);
++        if (!wcsncmp(var, cx_unixW, ARRAY_SIZE(cx_unixW) - 1) &&
++            var[ARRAY_SIZE(cx_unixW) - 1] != '\0' &&
++            var[ARRAY_SIZE(cx_unixW) - 1] != '=')
++        {
++            const WCHAR *unprefixed_start = var + ARRAY_SIZE(cx_unixW) - 1;
++            DWORD unprefixed_len = this_len - (ARRAY_SIZE(cx_unixW) - 1);
++            DWORD this_max_mb_len = unprefixed_len * 3 + 1;
++            DWORD this_mb_len = ntdll_wcstoumbs(unprefixed_start, unprefixed_len + 1, p, this_max_mb_len, FALSE);
++
++            p += this_mb_len;
++            total_mb_len += this_mb_len;
++        }
++
++        var += this_len + 1;
++    }
++
++    *promoted_env = mb_env;
++    *total_length = total_mb_len;
++    return TRUE;
++}
++
++static BOOL write_env(int sock, const WCHAR *pe_env, const char *winedebug)
++{
++    char **elem, *promoted_env = NULL;
++    uint64_t length = 0, promoted_length;
++    BOOL ret = TRUE;
++
++    for (elem = environ; *elem; elem++)
++        length += strlen(*elem) + 1;
++
++    if (winedebug)
++        length += strlen(winedebug) + 1;
++
++    if (!get_pe_env_var_promotions(pe_env, &promoted_env, &promoted_length))
++    {
++        ret = FALSE;
++        goto done;
++    }
++
++    length += promoted_length;
++
++    if (!write_data(sock, &length, sizeof(length)))
++    {
++        WARN("failed to write environment length\n");
++        ret = FALSE;
++        goto done;
++    }
++
++    /* In the case of duplicate variables, the final definition will win, so
++       note the order in which we send these - environ, then PE promotions, then
++       an explicit WINEDEBUG. */
++
++    for (elem = environ; *elem; elem++)
++    {
++        if (!write_data(sock, *elem, strlen(*elem) + 1))
++        {
++            WARN("failed to write environment variable\n");
++            ret = FALSE;
++            goto done;
++        }
++    }
++
++    if (promoted_env && promoted_length && !write_data(sock, promoted_env, promoted_length))
++    {
++        WARN("failed to write promoted PE environment\n");
++        ret = FALSE;
++        goto done;
++    }
++
++    if (winedebug && !write_data(sock, winedebug, strlen(winedebug) + 1))
++    {
++        WARN("failed to write environment variable\n");
++        ret = FALSE;
++        goto done;
++    }
++
++done:
++    free(promoted_env);
++    return ret;
++}
++
++static BOOL send_to_cx_loader(const RTL_USER_PROCESS_PARAMETERS *params,
++                              int wineserversocket, int stdin_fd, int stdout_fd, char *winedebug,
++                              const struct pe_image_info *pe_info)
++{
++    /* HKCU\Software\CrossOver\SuppressAltLoader */
++    /* FIXME: root hardcoded for now */
++#define HKCU_ROOT '\\','R','e','g','i','s','t','r','y','\\','U','s','e','r','\\','S','-','1','-','5','-','2','1','-','0','-','0','-','0','-','1','0','0','0','\\'
++    static const WCHAR suppress_key[] = {HKCU_ROOT,'S','o','f','t','w','a','r','e','\\',
++                                         'C','r','o','s','s','O','v','e','r','\\',
++                                         'S','u','p','p','r','e','s','s','A','l','t','L','o','a','d','e','r',0};
++    static const WCHAR use_key[] = {HKCU_ROOT,'S','o','f','t','w','a','r','e','\\',
++                                    'C','r','o','s','s','O','v','e','r','\\',
++                                    'U','s','e','A','l','t','L','o','a','d','e','r',0};
++    BOOL ret = FALSE;
++    const char *unixdir = NULL;  /* FIXME */
++    const char *socket_path;
++    const char *slot_image = getenv("READY_WINE_SLOT_IMAGE");
++    char **argv = NULL;
++    int sock = -1;
++    struct sockaddr_un sa;
++    ssize_t rc;
++    uint32_t request_type;
++    char **elem;
++    uint64_t length;
++    uint8_t dummy;
++    struct iovec iov;
++    struct msghdr msg;
++    struct {
++        struct cmsghdr hdr;
++        int fds[5]; // standard in, out, and error, wineserver socket, and WINE_WAIT_CHILD_PIPE
++    } cmsg;
++    int nullfd = -1;
++    const char* wait_child_pipe;
++    uint32_t response;
++
++    TRACE("wineserversocket %d stdin_fd %d stdout_fd %d unixdir %s winedebug %s\n",
++          wineserversocket, stdin_fd, stdout_fd, debugstr_a(unixdir), debugstr_a(winedebug));
++
++    socket_path = getenv("CX_ALT_LOADER_SOCKET");
++    if (!socket_path)
++    {
++        TRACE("CX_ALT_LOADER_SOCKET is not set; nothing to do\n");
++        goto failed;
++    }
++
++    TRACE("socket path %s\n", debugstr_a(socket_path));
++
++    argv = build_argv( &params->CommandLine, 1 );
++    if (!argv || !argv[1]) goto failed;
++    if (argv[1])
++    {
++        const char *exename, *p;
++        int len;
++        WCHAR *exenameW;
++        BOOL exists;
++
++        exename = argv[1];
++        if ((p = strrchr(exename, '/'))) exename = p + 1;
++        if ((p = strrchr(exename, '\\'))) exename = p + 1;
++        /* Wine startup helpers can spawn before the selected renderer. */
++        if (slot_image && strcasecmp(exename, slot_image)) goto failed;
++        if (!(p = strrchr(exename, '.'))) p = exename + strlen(exename);
++
++        exenameW = malloc( (p - exename + 1) * sizeof(WCHAR));
++        if (!exenameW) goto failed;
++        len = ntdll_umbstowcs(exename, p - exename, exenameW, p - exename);
++        exenameW[len] = 0;
++
++        if (has_key_value( exenameW, use_key, &exists ))
++        {
++            if (!exists)
++            {
++                TRACE("alternative loader skipped because exe name %s is not in whitelist (argv[1] %s)\n", debugstr_w(exenameW), debugstr_a(argv[1]));
++                free( exenameW);
++                goto failed;
++            }
++        }
++        else if (has_key_value( exenameW, suppress_key, &exists ))
++        {
++            if (exists)
++            {
++                TRACE("alternative loader suppressed for exe name %s (argv[1] %s)\n", debugstr_w(exenameW), debugstr_a(argv[1]));
++                free( exenameW);
++                goto failed;
++            }
++        }
++        free(exenameW);
++    }
++
++    sa.sun_family = AF_UNIX;
++    if (strlen(socket_path) >= sizeof(sa.sun_path))
++    {
++        WARN("socket path %s is too long for sockaddr_un\n", debugstr_a(socket_path));
++        goto failed;
++    }
++    lstrcpynA(sa.sun_path, socket_path, sizeof(sa.sun_path));
++#ifdef HAVE_STRUCT_SOCKADDR_UN_SUN_LEN
++    sa.sun_len = SUN_LEN(&sa) + 1;
++#endif
++
++    unsetenv("CX_ALT_LOADER_SOCKET");
++    unsetenv("READY_WINE_SLOT_IMAGE");
++    socket_path = NULL;
++
++    sock = socket(PF_LOCAL, SOCK_STREAM, 0);
++    if (sock == -1)
++    {
++        WARN("failed to create socket; errno %d\n", errno);
++        goto failed;
++    }
++
++    if (fcntl(sock, F_SETFD, FD_CLOEXEC))
++        WARN("failed to set socket close-on-exec; proceeding anyway\n");
++
++    do
++    {
++        rc = connect(sock, (struct sockaddr*)&sa, sizeof(sa));
++    } while (rc == -1 && errno == EINTR);
++    if (rc)
++    {
++        WARN("failed to connect; errno %d\n", errno);
++        goto failed;
++    }
++
++    request_type = REQUEST_LOAD_WINE;
++    if (!write_data(sock, &request_type, sizeof(request_type)))
++    {
++        WARN("failed to write request type\n");
++        goto failed;
++    }
++
++    if (!write_length_prefixed_buffer(sock, unixdir, unixdir ? strlen(unixdir) + 1 : 0))
++    {
++        WARN("failed to write working directory\n");
++        goto failed;
++    }
++
++    if (!write_env(sock, params->Environment, winedebug))
++         goto failed;
++
++    length = 0;
++    for (elem = &argv[1]; *elem; elem++)
++    {
++        length += strlen(*elem) + 1;
++    }
++
++    if (!write_data(sock, &length, sizeof(length)))
++    {
++        WARN("failed to write args length\n");
++        goto failed;
++    }
++
++    for (elem = &argv[1]; *elem; elem++)
++    {
++        if (!write_data(sock, *elem, strlen(*elem) + 1))
++        {
++            WARN("failed to write argument\n");
++            goto failed;
++        }
++    }
++
++    if (params->ConsoleFlags || params->ConsoleHandle == (HANDLE)1 ||
++        (params->hStdInput == INVALID_HANDLE_VALUE && params->hStdOutput == INVALID_HANDLE_VALUE))
++    {
++        nullfd = open("/dev/null", O_RDWR);
++        stdin_fd = nullfd;
++        stdout_fd = nullfd;
++    }
++
++    iov.iov_base = &dummy;
++    iov.iov_len = sizeof(dummy);
++
++    cmsg.hdr.cmsg_level = SOL_SOCKET;
++    cmsg.hdr.cmsg_type = SCM_RIGHTS;
++    cmsg.fds[0] = stdin_fd == -1 ? 0 : stdin_fd;
++    cmsg.fds[1] = stdout_fd == -1 ? 1 : stdout_fd;
++    cmsg.fds[2] = 2;
++    cmsg.fds[3] = wineserversocket;
++    if ((wait_child_pipe = getenv("WINE_WAIT_CHILD_PIPE")) &&
++        (cmsg.fds[4] = atoi(wait_child_pipe)))
++        cmsg.hdr.cmsg_len = (char*)&cmsg.fds[5] - (char*)&cmsg;
++    else
++        cmsg.hdr.cmsg_len = (char*)&cmsg.fds[4] - (char*)&cmsg;
++
++    msg.msg_name = NULL;
++    msg.msg_namelen = 0;
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = &cmsg;
++    msg.msg_controllen = cmsg.hdr.cmsg_len;
++    msg.msg_flags = 0;
++
++    do
++    {
++        rc = sendmsg(sock, &msg, 0);
++    } while (rc == -1 && errno == EINTR);
++    if (rc != 1)
++    {
++        WARN("failed to send file descriptors; errno %d\n", errno);
++        goto failed;
++    }
++
++    if (shutdown(sock, SHUT_WR))
++    {
++        WARN("failed to shutdown socket for writing; errno %d\n", errno);
++        goto failed;
++    }
++
++    if (!read_data(sock, &response, sizeof(response)))
++    {
++        WARN("failed to read response; errno %d\n", errno);
++        goto failed;
++    }
++
++    ret = (response == RESPONSE_SUCCESS);
++
++failed:
++    free(argv);
++    if (sock != -1) close(sock);
++    if (nullfd != -1) close(nullfd);
++    return ret;
++}
++
+ static char **build_argv( const UNICODE_STRING *cmdline, int reserved )
+ {
+     char **argv, *arg, *src, *dst;
+@@ -415,6 +846,8 @@
+         isatty(1) && is_unix_console_handle( params->hStdOutput ))
+         stdout_fd = 1;
+ 
++    if (send_to_cx_loader(params, socketfd, stdin_fd, stdout_fd, winedebug, pe_info)) goto done;
++
+     if (!(pid = fork()))  /* child */
+     {
+         if (!(pid = fork()))  /* grandchild */
+@@ -458,6 +891,7 @@
+     }
+     else status = STATUS_NO_MEMORY;
+ 
++done:
+     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+     if (stdout_fd != -1 && stdout_fd != 1) close( stdout_fd );
+     return status;
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -510,7 +510,7 @@
+ 
+ void set_process_instrumentation_callback( void *callback )
+ {
+-    void *ptr = (char *)user_shared_data + page_size;
++    void *ptr = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
+     sigset_t sigset;
+     void *old;
+ 
+@@ -2791,9 +2791,8 @@
+     frame_size = offsetof( struct syscall_frame, xstate ) + xstate_size;
+     xstate_extended_features = user_shared_data->XState.EnabledFeatures & ~(UINT64)3;
+ 
+-    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe1000) */
+-    ptr = (char *)user_shared_data + page_size;
+-    anon_mmap_fixed( ptr, page_size, PROT_READ | PROT_WRITE, 0 );
++    /* sneak in a syscall dispatcher pointer at a fixed address (7ffe4000) */
++    ptr = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
+     *(void **)ptr = __wine_syscall_dispatcher;
+ 
+     __asm__( "movw %%cs,%0" : "=m" (cs64_sel) );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -287,6 +287,13 @@
+ 
+ extern unsigned int xstate_get_size( UINT64 compaction_mask, UINT64 mask );
+ extern void copy_xstate( XSAVE_AREA_HEADER *dst, XSAVE_AREA_HEADER *src, UINT64 mask );
++
++/* The x86-64 syscall stubs of include/wine/asm.h call through a pointer at this offset from user_shared_data
++ * (7ffe4000). It used to be the page right after KUSER_SHARED_DATA (7ffe1000); that page is MAP_SHARED with the
++ * wineserver while the pointer page is private and writable, and hosts with pages larger than 4 KiB cannot protect
++ * them differently inside one host page. The offset is therefore a multiple of the largest host page size (16 KiB)
++ * and lies inside the 64 KiB block that virtual_alloc_first_teb() reserves at user_shared_data. */
++#define USD_SYSCALL_DISPATCHER_OFFSET 0x4000
+ 
+ extern void set_process_instrumentation_callback( void *callback );
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -164,7 +164,14 @@
+ static const UINT_PTR page_mask = 0xfff;
+ static const UINT_PTR granularity_mask = 0xffff;
+ 
+-#ifdef __aarch64__
++/* SailOver: an x86-64 Linux guest under FEXCore/LKD sees 4 KiB pages, but the hardware page is 16 KiB and its
++ * protection is the union of its 4 KiB pages. WINE_HOST_PAGE_SIZE=16384 makes Wine use its large host page code
++ * (written for 16 KiB arm64 kernels) for guard pages, stacks, write watches and file mappings. */
++#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
++#define WINE_VARIABLE_HOST_PAGE
++#endif
++
++#ifdef WINE_VARIABLE_HOST_PAGE
+ static UINT_PTR host_page_size;
+ static UINT_PTR host_page_mask;
+ #else
+@@ -2198,8 +2205,10 @@
+     else
+     {
+         /* changes to the file are not guaranteed to be visible in read-only MAP_PRIVATE mappings,
+-         * but they are on Linux so we take advantage of it */
+-#ifdef __linux__
++         * but they are on Linux so we take advantage of it.
++         * SailOver: not under LKD (Linux syscalls served on macOS), where a read-only MAP_PRIVATE file mapping is a
++         * snapshot; shared session/queue objects written by wineserver would go stale. Use the portable path. */
++#if defined(__linux__) && !defined(WINE_VARIABLE_HOST_PAGE)
+         flags |= MAP_PRIVATE;
+ #else
+         flags |= MAP_SHARED;
+@@ -2605,6 +2614,27 @@
+         else if (errno == EEXIST) break;
+         addr >>= 1;
+     }
++#ifdef __linux__
++    /* SailOver: the limit is not always a power of two (an emulated address space ends at 0x7ffffe000000, for
++     * instance): find it to 64 KiB within [addr, addr * 2) instead of letting allocations retry above it. */
++    {
++        UINT_PTR lo = addr, hi = addr << 1;
++        while (hi - lo > granularity_mask + 1)
++        {
++            UINT_PTR mid = ((lo + hi) / 2) & ~granularity_mask;
++            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE, MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON, -1, 0 );
++            BOOL ok = FALSE;
++            if (ret != MAP_FAILED)
++            {
++                munmap( ret, host_page_size );
++                ok = (ret == (void *)mid);
++            }
++            else if (errno == EEXIST) ok = TRUE;
++            if (ok) lo = mid; else hi = mid;
++        }
++        if (hi != addr << 1) return (void *)(hi - (granularity_mask + 1));
++    }
++#endif
+     return (void *)((addr << 1) - (granularity_mask + 1));
+ #else
+     if (__builtin_frame_address(0) < address_space_limit)
+@@ -2986,6 +3016,7 @@
+         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+         {
++            pos = sec[i].VirtualAddress;  /* SailOver: the server stores each shared section at its RVA */
+             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
+@@ -3491,8 +3522,13 @@
+     pthread_mutex_init( &virtual_mutex, &attr );
+     pthread_mutexattr_destroy( &attr );
+ 
+-#ifdef __aarch64__
++#ifdef WINE_VARIABLE_HOST_PAGE
+     host_page_size = sysconf( _SC_PAGESIZE );
++    {
++        const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
++        UINT_PTR size = env ? strtoul( env, NULL, 0 ) : 0;
++        if (size > host_page_size && size <= 0x10000 && !(size & (size - 1))) host_page_size = size;
++    }
+     host_page_mask = host_page_size - 1;
+     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
+ #endif
+@@ -3986,8 +4022,34 @@
+     size_t size = signal_stack_mask + 1 + kernel_stack_size;
+     void *ptr;
+ 
+-    /* reserve space for shared user data */
+-    status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++    /* Reserve the whole 64 KiB allocation granularity block of the shared user data, like Windows does, and commit
++     * its first page (and on x86-64 the syscall dispatcher page). The first page is later remapped MAP_SHARED, and
++     * no other allocation may share a host page with it (Obelisk: hosts whose pages are larger than 4 KiB cannot
++     * give a shared page and a private one different protections). */
++    {
++        void *usd_base = user_shared_data;
++        SIZE_T usd_size = 0x10000, data_size = page_size;
++
++        status = NtAllocateVirtualMemory( NtCurrentProcess(), &usd_base, 0, &usd_size,
++                                          MEM_RESERVE, PAGE_NOACCESS );
++        if (!status)
++            status = NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&user_shared_data, 0, &data_size,
++                                              MEM_COMMIT, PAGE_READONLY );
++#ifdef __x86_64__
++        /* Obelisk: commit the syscall dispatcher page too, read-write for signal_init_process() and
++         * set_process_instrumentation_callback(). Left reserved, its protection byte said PAGE_NOACCESS, and the
++         * first mprotect_range() over this view (virtual_set_force_exec() when a 32-bit module lacks NX_COMPAT)
++         * made it PROT_NONE under every 64-bit syscall stub. */
++        if (!status)
++        {
++            void *dispatcher_page = (char *)user_shared_data + USD_SYSCALL_DISPATCHER_OFFSET;
++            SIZE_T dispatcher_size = page_size;
++
++            status = NtAllocateVirtualMemory( NtCurrentProcess(), &dispatcher_page, 0, &dispatcher_size,
++                                              MEM_COMMIT, PAGE_READWRITE );
++        }
++#endif
++    }
+     if (status)
+     {
+         ERR( "wine: failed to map the shared user data: %08x\n", status );
+@@ -4411,6 +4473,11 @@
+         ERR( "failed to open the USD section: %08x\n", status );
+         exit(1);
+     }
++    /* SailOver: with a host page larger than 4 KiB, mprotect_range() gave the whole host page the protection of
++     * the committed USD page; the other pages of that host page are reserved PAGE_NOACCESS, make them PROT_NONE
++     * again so that the host can map the 4 KiB shared page next to them. */
++    if (host_page_size > page_size)
++        anon_mmap_fixed( (char *)user_shared_data + page_size, host_page_size - page_size, PROT_NONE, 0 );
+     if ((res = server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL )) ||
+         (user_shared_data != mmap( user_shared_data, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 )))
+     {
+diff --git a/dlls/winebus.sys/Makefile.in b/dlls/winebus.sys/Makefile.in
+--- a/dlls/winebus.sys/Makefile.in
++++ b/dlls/winebus.sys/Makefile.in
+@@ -8,6 +8,7 @@
+ 
+ SOURCES = \
+ 	bus_iohid.c \
++	bus_obelisk.c \
+ 	bus_sdl.c \
+ 	bus_udev.c \
+ 	hid.c \
+diff --git a/dlls/winebus.sys/bus_obelisk.c b/dlls/winebus.sys/bus_obelisk.c
+--- a/dlls/winebus.sys/bus_obelisk.c
++++ b/dlls/winebus.sys/bus_obelisk.c
+@@ -4,7 +4,11 @@
+  * The service (obelisk-input, a native macOS process) reads the Mac's gamepads with SDL3 and serves
+  * them on a UNIX socket, WINE_OBELISK_INPUT_SOCKET or /run/obelisk/input.sock by default. Each
+  * gamepad becomes a HID gamepad with the layout of the SDL bus's mapped controllers, which
+- * winexinput.sys offers through XInput; rumble goes back to the service. Wire format:
++ * winexinput.sys offers through XInput; rumble goes back to the service. A gamepad announced as
++ * a DualSense (054c:0ce6) or DualShock 4 (054c:09cc) becomes that controller instead, with its own
++ * USB report descriptor, input and feature reports, and no XInput, as on Windows: games that
++ * support them see a PlayStation pad. Their layouts are those of Linux hid-playstation, dsremap
++ * and SDL, as in Ready's bus for macOS Wine. Wire format:
+  * obelisk_input_protocol.h. Without the variable and without a service at the default place, the
+  * bus does not start. Otherwise it connects again every second while the service is missing: the
+  * service may start after Wine, or a server kept from a previous game may outlive its service.
+@@ -77,11 +81,17 @@
+ static BYTE message[sizeof(struct si_hdr) + SI_MAX_PAYLOAD];
+ static size_t message_len;
+ 
++enum obelisk_kind { OBELISK_GAMEPAD, OBELISK_DUALSHOCK4, OBELISK_DUALSENSE };
++
+ struct obelisk_device
+ {
+     struct unix_device unix_device;
+     UINT gamepad_id;
+     BOOL started;
++    enum obelisk_kind kind;
++    UINT index;                   /* order of arrival, for the Bluetooth address */
++    BYTE sequence;                /* of the PlayStation input reports */
++    BYTE motors[2];               /* last rumble of a PlayStation pad, heavy then light */
+ };
+ 
+ static inline struct obelisk_device *impl_from_unix_device(struct unix_device *iface)
+@@ -207,6 +217,377 @@
+     obelisk_device_physical_effect_update,
+ };
+ 
++/* USB report descriptors of the real controllers, as they dump them. */
++static const BYTE dualshock4_report_desc[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
++    0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75,
++    0x08, 0x95, 0x04, 0x81, 0x02, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3b, 0x01,
++    0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0e,
++    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0e, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20, 0x75,
++    0x06, 0x95, 0x01, 0x15, 0x00, 0x25, 0x7f, 0x81, 0x02, 0x05, 0x01, 0x09, 0x33, 0x09, 0x34, 0x15,
++    0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21, 0x95,
++    0x36, 0x81, 0x02,
++    0x85, 0x05, 0x09, 0x22, 0x95, 0x1f, 0x91, 0x02,
++    0x85, 0x04, 0x09, 0x23, 0x95, 0x24, 0xb1, 0x02,
++    0x85, 0x02, 0x09, 0x24, 0x95, 0x24, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x25, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x10, 0x09, 0x26, 0x95, 0x04, 0xb1, 0x02,
++    0x85, 0x11, 0x09, 0x27, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0x12, 0x06, 0x02, 0xff, 0x09, 0x21, 0x95, 0x0f, 0xb1, 0x02,
++    0x85, 0x13, 0x09, 0x22, 0x95, 0x16, 0xb1, 0x02,
++    0x85, 0x14, 0x06, 0x05, 0xff, 0x09, 0x20, 0x95, 0x10, 0xb1, 0x02,
++    0x85, 0x15, 0x09, 0x21, 0x95, 0x2c, 0xb1, 0x02, 0x06, 0x80, 0xff,
++    0x85, 0x80, 0x09, 0x20, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x81, 0x09, 0x21, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x82, 0x09, 0x22, 0x95, 0x05, 0xb1, 0x02,
++    0x85, 0x83, 0x09, 0x23, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0x84, 0x09, 0x24, 0x95, 0x04, 0xb1, 0x02,
++    0x85, 0x85, 0x09, 0x25, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x86, 0x09, 0x26, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x87, 0x09, 0x27, 0x95, 0x23, 0xb1, 0x02,
++    0x85, 0x88, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x89, 0x09, 0x29, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0x90, 0x09, 0x30, 0x95, 0x05, 0xb1, 0x02,
++    0x85, 0x91, 0x09, 0x31, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x92, 0x09, 0x32, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x93, 0x09, 0x33, 0x95, 0x0c, 0xb1, 0x02,
++    0x85, 0x94, 0x09, 0x34, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xa0, 0x09, 0x40, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0xa1, 0x09, 0x41, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa2, 0x09, 0x42, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa3, 0x09, 0x43, 0x95, 0x30, 0xb1, 0x02,
++    0x85, 0xa4, 0x09, 0x44, 0x95, 0x0d, 0xb1, 0x02,
++    0x85, 0xf0, 0x09, 0x47, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf1, 0x09, 0x48, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf2, 0x09, 0x49, 0x95, 0x0f, 0xb1, 0x02,
++    0x85, 0xa7, 0x09, 0x4a, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa8, 0x09, 0x4b, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa9, 0x09, 0x4c, 0x95, 0x08, 0xb1, 0x02,
++    0x85, 0xaa, 0x09, 0x4e, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xab, 0x09, 0x4f, 0x95, 0x39, 0xb1, 0x02,
++    0x85, 0xac, 0x09, 0x50, 0x95, 0x39, 0xb1, 0x02,
++    0x85, 0xad, 0x09, 0x51, 0x95, 0x0b, 0xb1, 0x02,
++    0x85, 0xae, 0x09, 0x52, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xaf, 0x09, 0x53, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xb0, 0x09, 0x54, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xe0, 0x09, 0x57, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xb3, 0x09, 0x55, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xb4, 0x09, 0x55, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xb5, 0x09, 0x56, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xd0, 0x09, 0x58, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xd4, 0x09, 0x59, 0x95, 0x3f, 0xb1, 0x02, 0xc0,
++};
++C_ASSERT(sizeof(dualshock4_report_desc) == 507);
++
++static const BYTE dualsense_report_desc[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
++    0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00,
++    0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20, 0x95, 0x01,
++    0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3b, 0x01, 0x65,
++    0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0f, 0x15,
++    0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21, 0x95, 0x0d,
++    0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x22, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x34,
++    0x81, 0x02,
++    0x85, 0x02, 0x09, 0x23, 0x95, 0x2f, 0x91, 0x02,
++    0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02,
++    0x85, 0x09, 0x09, 0x24, 0x95, 0x13, 0xb1, 0x02,
++    0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02,
++    0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x21, 0x09, 0x27, 0x95, 0x04, 0xb1, 0x02,
++    0x85, 0x22, 0x09, 0x40, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x81, 0x09, 0x29, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x82, 0x09, 0x2a, 0x95, 0x09, 0xb1, 0x02,
++    0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x84, 0x09, 0x2c, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x85, 0x09, 0x2d, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xe0, 0x09, 0x2f, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf0, 0x09, 0x30, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf2, 0x09, 0x32, 0x95, 0x0f, 0xb1, 0x02,
++    0x85, 0xf4, 0x09, 0x35, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02, 0xc0,
++};
++C_ASSERT(sizeof(dualsense_report_desc) == 273);
++
++#define SONY_INPUT_REPORT_SIZE 64
++
++static void put_le16(BYTE *dst, UINT value)
++{
++    dst[0] = value;
++    dst[1] = value >> 8;
++}
++
++static void put_le32(BYTE *dst, UINT value)
++{
++    put_le16(dst, value);
++    put_le16(dst + 2, value >> 16);
++}
++
++/* A wire axis, SDL's: -32768 to 32767, Y grows downwards. */
++static BYTE axis_to_byte(int value)
++{
++    value = (value + 32768 + 128) >> 8; /* rounded, so that a resting stick reads 128 */
++    return max(0, min(255, value));
++}
++
++/* A wire trigger: 0 to 32767. */
++static BYTE trigger_to_byte(int value)
++{
++    return max(0, min(255, value >> 7));
++}
++
++static BOOL pressed(const struct si_ev_state *state, UINT button)
++{
++    return !!(state->buttons & (1u << button));
++}
++
++static BYTE get_face_buttons(const struct si_ev_state *state)
++{
++    static const BYTE hats[16] = /* RLDU: 0 is up, clockwise, 8 released, opposite directions cancel */
++        { 8, 0, 4, 8, 6, 7, 5, 6, 2, 1, 3, 2, 8, 0, 4, 8 };
++    BYTE ret = hats[pressed(state, SI_BUTTON_DPAD_UP) | pressed(state, SI_BUTTON_DPAD_DOWN) << 1 |
++                    pressed(state, SI_BUTTON_DPAD_LEFT) << 2 | pressed(state, SI_BUTTON_DPAD_RIGHT) << 3];
++    if (pressed(state, SI_BUTTON_WEST)) ret |= 0x10;
++    if (pressed(state, SI_BUTTON_SOUTH)) ret |= 0x20;
++    if (pressed(state, SI_BUTTON_EAST)) ret |= 0x40;
++    if (pressed(state, SI_BUTTON_NORTH)) ret |= 0x80;
++    return ret;
++}
++
++static BYTE get_shoulder_buttons(const struct si_ev_state *state)
++{
++    BYTE ret = 0;
++    if (pressed(state, SI_BUTTON_LEFT_SHOULDER)) ret |= 0x01;
++    if (pressed(state, SI_BUTTON_RIGHT_SHOULDER)) ret |= 0x02;
++    if (trigger_to_byte(state->axes[SI_AXIS_LEFT_TRIGGER])) ret |= 0x04;
++    if (trigger_to_byte(state->axes[SI_AXIS_RIGHT_TRIGGER])) ret |= 0x08;
++    if (pressed(state, SI_BUTTON_BACK)) ret |= 0x10;
++    if (pressed(state, SI_BUTTON_START)) ret |= 0x20;
++    if (pressed(state, SI_BUTTON_LEFT_STICK)) ret |= 0x40;
++    if (pressed(state, SI_BUTTON_RIGHT_STICK)) ret |= 0x80;
++    return ret;
++}
++
++/* The wire carries no touch, motion or battery: no contact, at rest, on the cable and full. */
++static void build_sony_report(struct obelisk_device *impl, const struct si_ev_state *state, BYTE *report)
++{
++    UINT i;
++
++    memset(report, 0, SONY_INPUT_REPORT_SIZE);
++    report[0] = 0x01;
++    report[1] = axis_to_byte(state->axes[SI_AXIS_LEFTX]);
++    report[2] = axis_to_byte(state->axes[SI_AXIS_LEFTY]);
++    report[3] = axis_to_byte(state->axes[SI_AXIS_RIGHTX]);
++    report[4] = axis_to_byte(state->axes[SI_AXIS_RIGHTY]);
++    if (impl->kind == OBELISK_DUALSHOCK4)
++    {
++        report[5] = get_face_buttons(state);
++        report[6] = get_shoulder_buttons(state);
++        report[7] = impl->sequence++ << 2;
++        if (pressed(state, SI_BUTTON_GUIDE)) report[7] |= 0x01;
++        if (pressed(state, SI_BUTTON_TOUCHPAD)) report[7] |= 0x02;
++        report[8] = trigger_to_byte(state->axes[SI_AXIS_LEFT_TRIGGER]);
++        report[9] = trigger_to_byte(state->axes[SI_AXIS_RIGHT_TRIGGER]);
++        put_le16(report + 21, 8192);       /* accelerometer: 1 g downwards */
++        report[30] = 0x10 | 11;            /* cable, full */
++        report[33] = 1;                    /* touch packets */
++        report[35] = report[39] = 0x80;    /* no contact */
++        for (i = 44; i + 8 < 62; i += 9) report[i] = report[i + 4] = 0x80;
++    }
++    else
++    {
++        report[5] = trigger_to_byte(state->axes[SI_AXIS_LEFT_TRIGGER]);
++        report[6] = trigger_to_byte(state->axes[SI_AXIS_RIGHT_TRIGGER]);
++        report[7] = impl->sequence++;
++        report[8] = get_face_buttons(state);
++        report[9] = get_shoulder_buttons(state);
++        if (pressed(state, SI_BUTTON_GUIDE)) report[10] |= 0x01;
++        if (pressed(state, SI_BUTTON_TOUCHPAD)) report[10] |= 0x02;
++        if (pressed(state, SI_BUTTON_MISC1)) report[10] |= 0x04; /* mute */
++        put_le16(report + 24, 8192);       /* accelerometer: 1 g downwards */
++        report[33] = report[37] = 0x80;    /* no contact */
++        report[53] = 0x20 | 10;            /* full */
++        report[54] = 0x18;                 /* USB data and power */
++    }
++}
++
++/* obelisk_cs must be held */
++static void sony_rumble(struct obelisk_device *impl, BYTE heavy, BYTE light)
++{
++    struct si_rumble rumble = {.gamepad_id = impl->gamepad_id, .low_frequency = heavy * 257, .high_frequency = light * 257};
++
++    if (impl->motors[0] == heavy && impl->motors[1] == light) return;
++    impl->motors[0] = heavy;
++    impl->motors[1] = light;
++    /* A PlayStation pad keeps its motors until the next report. */
++    rumble.duration_ms = heavy || light ? ~0u : 0;
++    service_send(SI_RUMBLE, &rumble, sizeof(rumble));
++}
++
++static NTSTATUS sony_get_report_descriptor(struct unix_device *iface, BYTE *buffer, UINT length, UINT *out_length)
++{
++    struct obelisk_device *impl = impl_from_unix_device(iface);
++    const BYTE *desc = dualsense_report_desc;
++
++    *out_length = sizeof(dualsense_report_desc);
++    if (impl->kind == OBELISK_DUALSHOCK4)
++    {
++        desc = dualshock4_report_desc;
++        *out_length = sizeof(dualshock4_report_desc);
++    }
++    if (length < *out_length) return STATUS_BUFFER_TOO_SMALL;
++    memcpy(buffer, desc, *out_length);
++    return STATUS_SUCCESS;
++}
++
++/* DualShock 4 USB output report 0x05 (32 bytes), DualSense 0x02 (48 bytes). Only the motors
++ * reach the pad: the wire has no light bar, player lights or trigger effects. */
++static void sony_set_output_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    struct obelisk_device *impl = impl_from_unix_device(iface);
++    BOOL dualshock = impl->kind == OBELISK_DUALSHOCK4;
++    ULONG id = dualshock ? 0x05 : 0x02, size = dualshock ? 32 : 48;
++    const BYTE *report = packet->reportBuffer;
++
++    io->Information = 0;
++    if (packet->reportId != id || packet->reportBufferLen < size)
++    {
++        io->Status = STATUS_INVALID_PARAMETER;
++        return;
++    }
++    pthread_mutex_lock(&obelisk_cs);
++    if (!impl->gamepad_id)
++    {
++        pthread_mutex_unlock(&obelisk_cs);
++        io->Status = STATUS_DEVICE_NOT_CONNECTED;
++        return;
++    }
++    if (dualshock && (report[1] & 0x01)) sony_rumble(impl, report[5], report[4]);
++    else if (!dualshock)
++    {
++        BOOL motors = (report[1] & 0x01) || (report[39] & 0x04); /* older and newer firmware */
++        /* 0x02 alone gives the motors to the audio haptics, which this pad does not have */
++        if (motors || (report[1] & 0x02)) sony_rumble(impl, motors ? report[4] : 0, motors ? report[3] : 0);
++    }
++    pthread_mutex_unlock(&obelisk_cs);
++    io->Information = packet->reportBufferLen;
++    io->Status = STATUS_SUCCESS;
++}
++
++/* Values that make the raw motion numbers equal to calibrated ones: 16 per degree per
++ * second and 8192 per g. */
++static void put_calibration(BYTE *report)
++{
++    UINT i;
++
++    for (i = 0; i < 3; i++)
++    {
++        put_le16(report + 7 + 4 * i, 8640);    /* gyro at +540 degrees per second */
++        put_le16(report + 9 + 4 * i, -8640);
++        put_le16(report + 23 + 4 * i, 8192);   /* 1 g */
++        put_le16(report + 25 + 4 * i, -8192);
++    }
++    put_le16(report + 19, 540);
++    put_le16(report + 21, 540);
++}
++
++/* A locally administered address, least significant byte first. */
++static void put_address(BYTE *dst, UINT index)
++{
++    static const BYTE address[6] = {0x00, 0x4f, 0x42, 0x45, 0x4c, 0x02};
++    memcpy(dst, address, sizeof(address));
++    dst[0] = index + 1;
++}
++
++static void sony_get_feature_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    struct obelisk_device *impl = impl_from_unix_device(iface);
++    BYTE report[64] = {packet->reportId};
++    ULONG size = 0;
++
++    if (impl->kind == OBELISK_DUALSHOCK4) switch (packet->reportId)
++    {
++    case 0x02:
++        size = 37;
++        put_calibration(report);
++        break;
++    case 0x12: /* own address, constant, host address */
++        size = 16;
++        put_address(report + 1, impl->index);
++        report[7] = 0x08;
++        report[8] = 0x25;
++        break;
++    case 0x81:
++        size = 7;
++        put_address(report + 1, impl->index);
++        break;
++    case 0xa3: /* build date and time, hardware and firmware version */
++        size = 49;
++        memcpy(report + 1, "Sep 21 2018", 11);
++        memcpy(report + 17, "04:50:51", 8);
++        put_le16(report + 35, 0xb400);
++        put_le16(report + 41, 0xa00b);
++        break;
++    }
++    else switch (packet->reportId)
++    {
++    case 0x05:
++        size = 41;
++        put_calibration(report);
++        break;
++    case 0x09:
++        size = 20;
++        put_address(report + 1, impl->index);
++        report[7] = 0x08;
++        report[8] = 0x25;
++        break;
++    case 0x20: /* build date and time, hardware, firmware and update version */
++        size = 64;
++        memcpy(report + 1, "Jun 11 2023", 11);
++        memcpy(report + 12, "09:04:21", 8);
++        put_le16(report + 20, 3);
++        put_le32(report + 24, 0x00000616);
++        put_le32(report + 28, 0x0110002a);
++        put_le16(report + 44, 0x0630);
++        break;
++    }
++
++    if (!size || packet->reportBufferLen < size)
++    {
++        TRACE("iface %p, report %#x len %u not available.\n", iface, packet->reportId, (UINT)packet->reportBufferLen);
++        io->Information = 0;
++        io->Status = size ? STATUS_BUFFER_TOO_SMALL : STATUS_UNSUCCESSFUL;
++        return;
++    }
++    memcpy(packet->reportBuffer, report, size);
++    io->Information = size;
++    io->Status = STATUS_SUCCESS;
++}
++
++/* Only pairing and factory commands exist here, nothing that a virtual pad could do. */
++static void sony_set_feature_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    TRACE("iface %p, ignoring report %#x.\n", iface, packet->reportId);
++    io->Information = packet->reportBufferLen;
++    io->Status = STATUS_SUCCESS;
++}
++
++static const struct raw_device_vtbl sony_device_vtbl =
++{
++    obelisk_device_destroy,
++    obelisk_device_start,
++    obelisk_device_stop,
++    sony_get_report_descriptor,
++    sony_set_output_report,
++    sony_get_feature_report,
++    sony_set_feature_report,
++};
++
+ /* The SDL bus's button numbers for a mapped controller, by SDL gamepad button; -1 has none. */
+ static const int button_numbers[SI_BUTTON_COUNT] =
+ {
+@@ -256,13 +637,17 @@
+ /* obelisk_cs must be held */
+ static void obelisk_add_device(const struct si_ev_added *added)
+ {
++    static const WCHAR sonyW[] = {'S','o','n','y',' ','I','n','t','e','r','a','c','t','i','v','e',' ',
++                                  'E','n','t','e','r','t','a','i','n','m','e','n','t',0};
++    static UINT arrivals;
++    enum obelisk_kind kind = OBELISK_GAMEPAD;
+     struct device_desc desc =
+     {
+         .vid = added->vendor,
+         .pid = added->product,
+         .version = added->version,
+-        .input = -1,
+-        .uid = added->gamepad_id,
++        .bus_id = ~0u,
++        .index = added->gamepad_id,
+         .is_gamepad = TRUE,
+         .manufacturer = {'O','b','e','l','i','s','k',0},
+     };
+@@ -281,8 +666,31 @@
+     ntdll_umbstowcs(name, strlen(name) + 1, desc.product, ARRAY_SIZE(desc.product));
+     ntdll_umbstowcs(serial, strlen(serial) + 1, desc.serialnumber, ARRAY_SIZE(desc.serialnumber));
+ 
++    ntdll_umbstowcs(serial, strlen(serial) + 1, desc.parent, ARRAY_SIZE(desc.parent));
++    if (added->vendor == 0x054c && added->product == 0x0ce6) kind = OBELISK_DUALSENSE;
++    else if (added->vendor == 0x054c && added->product == 0x09cc) kind = OBELISK_DUALSHOCK4;
++    if (kind != OBELISK_GAMEPAD)
++    {
++        /* as a real one on USB: the HID interface after the headset's, and no XInput */
++        desc.interface = 3;
++        desc.bus_type = BUS_TYPE_USB;
++        desc.bus_id = 0x030000;
++        desc.is_gamepad = FALSE;
++        desc.is_hidraw = TRUE;
++        memcpy(desc.manufacturer, sonyW, sizeof(sonyW));
++    }
+     TRACE("gamepad %u, desc %s.\n", added->gamepad_id, debugstr_device_desc(&desc));
+ 
++    if (kind != OBELISK_GAMEPAD)
++    {
++        if (!(impl = raw_device_create(&sony_device_vtbl, sizeof(struct obelisk_device)))) return;
++        impl->gamepad_id = added->gamepad_id;
++        impl->kind = kind;
++        impl->index = arrivals++;
++        list_add_tail(&device_list, &impl->unix_device.entry);
++        bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
++        return;
++    }
+     if (!(impl = hid_device_create(&obelisk_device_vtbl, sizeof(struct obelisk_device)))) return;
+     impl->gamepad_id = added->gamepad_id;
+     if (build_report_descriptor(&impl->unix_device, !!(added->caps & SI_CAP_RUMBLE)))
+@@ -332,6 +740,15 @@
+         const struct si_ev_state *state = (const struct si_ev_state *)payload;
+         struct hid_device_state *report;
+         if (hdr->len < sizeof(*state) || !(impl = find_device(state->gamepad_id))) break;
++        if (impl->kind != OBELISK_GAMEPAD)
++        {
++            BYTE report[SONY_INPUT_REPORT_SIZE];
++            /* a raw device has no state of its own: before it starts, the state is lost */
++            if (!impl->started) break;
++            build_sony_report(impl, state, report);
++            bus_event_queue_input_report(&event_queue, &impl->unix_device, report, sizeof(report));
++            break;
++        }
+         /* a gamepad not yet started keeps its state for its first report */
+         set_report_from_state(&impl->unix_device, state);
+         if (!impl->started) break;
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -969,6 +969,8 @@
+     unsigned int init_code;
+     unsigned int wait_code;
+     struct bus_event *bus_event;
++    /* the bus already chose how to present each device: no hidraw preference applies */
++    BOOL keep_devices;
+ };
+ 
+ static DWORD CALLBACK bus_main_thread(void *args)
+@@ -1006,7 +1008,7 @@
+             UINT buttons;
+ 
+             usages = get_device_usages(event->device, &buttons);
+-            if (!desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
++            if (!bus.keep_devices && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
+             {
+                 struct device_remove_params params = {.device = event->device};
+                 WARN("ignoring %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
+@@ -1317,6 +1319,19 @@
+     return bus_main_thread_start(&bus);
+ }
+ 
++static NTSTATUS obelisk_driver_init(void)
++{
++    struct bus_main_params bus =
++    {
++        .name = L"Obelisk",
++        .init_code = obelisk_init,
++        .wait_code = obelisk_wait,
++        .keep_devices = TRUE,
++    };
++
++    return bus_main_thread_start(&bus);
++}
++
+ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+ {
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation(irp);
+@@ -1333,6 +1348,7 @@
+         mouse_device_create();
+         keyboard_device_create();
+ 
++        if (!obelisk_driver_init()) options.obelisk_gamepads = TRUE;
+         if (!sdl_driver_init()) options.disable_input = TRUE;
+         udev_driver_init();
+         iohid_driver_init();
+@@ -1343,6 +1359,7 @@
+         irp->IoStatus.Status = STATUS_SUCCESS;
+         break;
+     case IRP_MN_REMOVE_DEVICE:
++        winebus_call(obelisk_stop, NULL);
+         winebus_call(sdl_stop, NULL);
+         winebus_call(udev_stop, NULL);
+         winebus_call(iohid_stop, NULL);
+diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -234,6 +234,10 @@
+ extern NTSTATUS iohid_bus_wait(void *);
+ extern NTSTATUS iohid_bus_stop(void *);
+ 
++extern NTSTATUS obelisk_bus_init(void *);
++extern NTSTATUS obelisk_bus_wait(void *);
++extern NTSTATUS obelisk_bus_stop(void *);
++
+ extern void bus_event_cleanup(struct bus_event *event);
+ extern void bus_event_queue_destroy(struct list *queue);
+ extern BOOL bus_event_queue_device_removed(struct list *queue, struct unix_device *device);
+diff --git a/dlls/winebus.sys/unixlib.c b/dlls/winebus.sys/unixlib.c
+--- a/dlls/winebus.sys/unixlib.c
++++ b/dlls/winebus.sys/unixlib.c
+@@ -316,6 +316,9 @@
+     iohid_bus_init,
+     iohid_bus_wait,
+     iohid_bus_stop,
++    obelisk_bus_init,
++    obelisk_bus_wait,
++    obelisk_bus_stop,
+     mouse_device_create,
+     keyboard_device_create,
+     unix_device_remove,
+diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -66,6 +66,7 @@
+     BOOL disable_udevd;
+     BOOL split_controllers;
+     BOOL map_controllers;
++    BOOL obelisk_gamepads; /* the Obelisk bus serves the gamepads */
+     UINT mappings_count;
+     struct list devices;
+     char **mappings;
+@@ -148,6 +149,9 @@
+     iohid_init,
+     iohid_wait,
+     iohid_stop,
++    obelisk_init,
++    obelisk_wait,
++    obelisk_stop,
+     mouse_create,
+     keyboard_create,
+     device_remove,
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -434,6 +434,7 @@
+ 
+ static const struct window_surface_funcs obelisk_surface_funcs =
+ {
++    sizeof(struct window_surface),
+     obelisk_surface_set_clip,
+     obelisk_surface_flush,
+     obelisk_surface_destroy
+@@ -458,7 +459,7 @@
+     info->bmiHeader.biBitCount    = 32;
+     info->bmiHeader.biSizeImage   = width * height * 4;
+     info->bmiHeader.biCompression = BI_RGB;
+-    *surface = window_surface_create( sizeof(struct window_surface), &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
++    *surface = window_surface_create( &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
+     TRACE( "hwnd %p rect %s surface %p\n", hwnd, wine_dbgstr_rect( surface_rect ), *surface );
+     return TRUE;
+ }
+diff --git a/dlls/wineobeliskaudio.drv/obeliskaudio.c b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+--- a/dlls/wineobeliskaudio.drv/obeliskaudio.c
++++ b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+@@ -76,7 +76,9 @@
+     UINT64 ring_written; /* render: frames published to the ring (ring->write_frames) */
+     UINT64 ring_read;    /* capture: frames taken from the ring (ring->read_frames) */
+ 
+-    BOOL playing, mute, please_quit;
++    BOOL playing, mute;
++    _Atomic BOOL please_quit;
++    HANDLE timer_thread;
+     UINT64 written_frames, last_pos_frames;
+     UINT32 period_frames, bufsize_frames, held_frames, tmp_buffer_frames, in_ring_frames;
+     UINT32 lcl_offs_frames; /* offs into local_buffer where valid data starts */
+@@ -331,8 +333,6 @@
+ 
+ static NTSTATUS obelisk_main_loop(void *args)
+ {
+-    struct main_loop_params *params = args;
+-    NtSetEvent(params->event, NULL);
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -612,10 +612,10 @@
+     struct obelisk_stream *stream = handle_get_stream(params->stream);
+     SIZE_T size;
+ 
+-    if(params->timer_thread){
++    if(stream->timer_thread){
+         stream->please_quit = TRUE;
+-        NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
+-        NtClose(params->timer_thread);
++        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
++        NtClose(stream->timer_thread);
+     }
+ 
+     stream_command(stream, WSD_AUDIO_CLOSE);
+@@ -636,8 +636,11 @@
+     return STATUS_SUCCESS;
+ }
+ 
++static void obelisk_timer_loop(void *args);
++
+ static NTSTATUS obelisk_start(void *args)
+ {
++    static const WCHAR name[] = {'w','s','d','_','a','u','d','i','o',0};
+     struct start_params *params = args;
+     struct obelisk_stream *stream = handle_get_stream(params->stream);
+ 
+@@ -649,6 +652,8 @@
+     if(stream->playing)
+         return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
+ 
++    if (!stream->timer_thread && create_unix_thread(&stream->timer_thread, name, obelisk_timer_loop, stream))
++        return obelisk_unlock_result(stream, &params->result, E_FAIL);
+     stream->playing = TRUE;
+     stream_command(stream, WSD_AUDIO_START);
+ 
+@@ -806,10 +811,9 @@
+     atomic_store_explicit((_Atomic UINT64 *)&stream->ring->read_frames, stream->ring_read, memory_order_release);
+ }
+ 
+-static NTSTATUS obelisk_timer_loop(void *args)
+-{
+-    struct timer_loop_params *params = args;
+-    struct obelisk_stream *stream = handle_get_stream(params->stream);
++static void obelisk_timer_loop(void *args)
++{
++    struct obelisk_stream *stream = args;
+     LARGE_INTEGER delay, now, next;
+     int adjust;
+ 
+@@ -845,7 +849,6 @@
+ 
+     obelisk_unlock(stream);
+ 
+-    return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS obelisk_get_render_buffer(void *args)
+@@ -1310,13 +1313,13 @@
+     obelisk_process_attach,
+     obelisk_not_implemented,
+     obelisk_main_loop,
++    obelisk_main_loop,
+     obelisk_get_endpoint_ids,
+     obelisk_create_stream,
+     obelisk_release_stream,
+     obelisk_start,
+     obelisk_stop,
+     obelisk_reset,
+-    obelisk_timer_loop,
+     obelisk_get_render_buffer,
+     obelisk_release_render_buffer,
+     obelisk_get_capture_buffer,
+@@ -1368,19 +1371,6 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS obelisk_wow64_main_loop(void *args)
+-{
+-    struct
+-    {
+-        PTR32 event;
+-    } *params32 = args;
+-    struct main_loop_params params =
+-    {
+-        .event = ULongToHandle(params32->event)
+-    };
+-    return obelisk_main_loop(&params);
+-}
+-
+ static NTSTATUS obelisk_wow64_get_endpoint_ids(void *args)
+ {
+     struct
+@@ -1445,13 +1435,11 @@
+     struct
+     {
+         stream_handle stream;
+-        PTR32 timer_thread;
+         HRESULT result;
+     } *params32 = args;
+     struct release_stream_params params =
+     {
+         .stream = params32->stream,
+-        .timer_thread = ULongToHandle(params32->timer_thread)
+     };
+     obelisk_release_stream(&params);
+     params32->result = params.result;
+@@ -1874,14 +1862,14 @@
+ {
+     obelisk_process_attach,
+     obelisk_not_implemented,
+-    obelisk_wow64_main_loop,
++    obelisk_main_loop,
++    obelisk_main_loop,
+     obelisk_wow64_get_endpoint_ids,
+     obelisk_wow64_create_stream,
+     obelisk_wow64_release_stream,
+     obelisk_start,
+     obelisk_stop,
+     obelisk_reset,
+-    obelisk_timer_loop,
+     obelisk_wow64_get_render_buffer,
+     obelisk_release_render_buffer,
+     obelisk_wow64_get_capture_buffer,
+diff --git a/include/wine/asm.h b/include/wine/asm.h
+--- a/include/wine/asm.h
++++ b/include/wine/asm.h
+@@ -299,8 +299,8 @@
+                        ".byte 0xc3\n\t"           /* 14: ret */ \
+                        ".byte 0xeb,0x01\n\t"      /* 15: jmp 18 */ \
+                        ".byte 0xc3\n\t"           /* 17: ret */ \
+-                       ".byte 0xff,0x14,0x25\n\t" /* 18: callq *(0x7ffe1000) */ \
+-                       ".long 0x7ffe1000\n\t" \
++                       ".byte 0xff,0x14,0x25\n\t" /* 18: callq *(0x7ffe4000) */ \
++                       ".long 0x7ffe4000\n\t" \
+                        ".byte 0xc3" )             /* 1f: ret */
+ #elif defined __arm__
+ # define __ASM_SYSCALL_FUNC(id,name,args) \
+diff --git a/server/mapping.c b/server/mapping.c
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -253,6 +253,12 @@
+     unsigned int random = map_random();
+ 
+     host_page_mask = sysconf( _SC_PAGESIZE ) - 1;
++    {
++        /* SailOver: same override as ntdll's virtual.c, for hosts whose hardware page is larger than the guest's */
++        const char *env = getenv( "WINE_HOST_PAGE_SIZE" );
++        size_t size = env ? strtoul( env, NULL, 0 ) : 0;
++        if (size > host_page_mask + 1 && size <= 0x10000 && !(size & (size - 1))) host_page_mask = size - 1;
++    }
+     free_map_addr( 0x60000000, 0x1c000000 - ((random & 0xff) << 16) );
+     free_map_addr( 0x600000000000, (0x100000000000 - ((mem_size_t)random << 8)) & ~granularity_mask );
+ }
+@@ -639,7 +645,7 @@
+     unsigned int i;
+     mem_size_t total_size;
+     size_t file_size, map_size, max_size;
+-    off_t shared_pos, read_pos, write_pos;
++    off_t read_pos, write_pos;
+     char *buffer = NULL;
+     int shared_fd;
+     long toread;
+@@ -654,7 +660,9 @@
+         {
+             get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+             if (file_size > max_size) max_size = file_size;
+-            total_size += map_size;
++            /* SailOver: each shared section sits in the temp file at its own RVA (sparse file), so that file offset
++             * and address are congruent modulo any host page size (16 KiB hosts cannot mmap them otherwise) */
++            total_size = max( total_size, (mem_size_t)sec[i].VirtualAddress + map_size );
+         }
+     }
+     if (!total_size) return 1;  /* nothing to do */
+@@ -670,14 +678,12 @@
+ 
+     /* copy the shared sections data into the temp file */
+ 
+-    shared_pos = 0;
+     for (i = 0; i < nb_sec; i++)
+     {
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_SHARED)) continue;
+         if (!(sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)) continue;
+         get_section_sizes( &sec[i], align_mask, &map_size, &read_pos, &file_size );
+-        write_pos = shared_pos;
+-        shared_pos += map_size;
++        write_pos = sec[i].VirtualAddress;  /* SailOver: see above */
+         if (!sec[i].PointerToRawData || !file_size) continue;
+         toread = file_size;
+         while (toread)
+@@ -1403,7 +1409,7 @@
+                                         unsigned int attr, const struct security_descriptor *sd )
+ {
+     size_t size = max( sizeof(*shared_session) + sizeof(object_shm_t) * 512, 0x10000 );
+-    struct mapping_init_data data = { .size = round_size( size, host_page_mask ), .flags = SEC_COMMIT,
++    struct mapping_init_data data = { .size = round_size( size, 0xffff ), .flags = SEC_COMMIT,
+                                       .file_access = FILE_READ_DATA | FILE_WRITE_DATA };
+     struct object_params params = { .ops = &mapping_ops, .root = root, .name = name,
+                                     .attr = attr, .sd = sd, .init_data = &data };
+@@ -1443,7 +1449,7 @@
+     void *tmp;
+ 
+     new_size = max( old_size * 3 / 2, old_size + max( needed, 0x10000 ) );
+-    new_size = round_size( new_size, host_page_mask );
++    new_size = round_size( new_size, 0xffff );  /* SailOver: see create_session_mapping */
+     assert( new_size > old_size );
+ 
+     unix_fd = get_unix_fd( session_mapping->fd );

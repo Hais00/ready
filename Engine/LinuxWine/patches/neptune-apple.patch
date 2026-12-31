@@ -1,0 +1,245 @@
+SPDX-License-Identifier: GPL-3.0-only
+Ready adapter for the Neptune render service, Zagrios and contributors.
+Upstream MIT code includes Copyright 2015 Red Hat Inc., 2021 Google LLC
+and 2026 Turing Software LLC. Original file headers and COPYING retained.
+https://github.com/Zagrios/neptune.git at 8dbe6c045f819fbfcd9d374f0fb88f884095b346
+Apply in the virglrenderer directory of the pinned tree.
+
+diff --git a/server/render_context.c b/server/render_context.c
+index 91f187c..4472828 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -425,14 +425,6 @@ render_context_init_name(struct render_context *ctx,
+
+    strcpy(ctx->name, ctx_name);
+
+-   /* Overrides the executable name used only by mesa to load app-specific
+-    * driver configuration.
+-    */
+-   setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE", ctx->name, 0);
+-
+-   /* Host Mesa still sees the process name as "virgl_render_server" unless
+-    * additionally overridden by setenv("MESA_PROCESS_NAME", ...).
+-    */
+    render_context_set_thread_name(ctx_id, ctx->name);
+
+    return true;
+diff --git a/server/render_server.c b/server/render_server.c
+index efa7313..11f8b83 100644
+--- a/server/render_server.c
++++ b/server/render_server.c
+@@ -219,8 +219,15 @@ render_server_init(struct render_server *srv,
+    srv->context_args = ctx_args;
+    srv->client_fd = -1;
+
++#ifdef ENABLE_SAME_PROCESS_RENDER_SERVER
++   /* The in-process proxy supplies just this socket. Leave getopt alone. */
++   if (argc != 3 || strcmp(argv[1], "--socket-fd")) return false;
++   srv->client_fd = atoi(argv[2]);
++   if (!render_socket_is_valid(srv->client_fd)) return false;
++#else
+    if (!render_server_parse_options(srv, argc, argv))
+       return false;
++#endif
+
+    if (srv->context_args->ctx_fd >= 0) {
+       assert(srv->client_fd < 0);
+diff --git a/src/neptune/npt_library.c b/src/neptune/npt_library.c
+index acba38b..06e6a5f 100644
+--- a/src/neptune/npt_library.c
++++ b/src/neptune/npt_library.c
+@@ -7,6 +7,7 @@
+  */
+
+ #include "npt_library.h"
++#include <unistd.h>
+
+ #include <stdio.h>
+
+@@ -20,12 +21,14 @@
+
+ #ifdef HAVE_DLFCN_H
+
++extern const char *ready_neptune_library(void);
++
+ static void *
+ npt_library_open(const char *env_var, const char *default_name)
+ {
+-   const char *path = getenv(env_var);
+-   if (!path)
+-      path = default_name;
++   (void)default_name;
++   const char *path = ready_neptune_library();
++   if (!path || !strcmp(env_var, "NPT_D3D12_LIBRARY_PATH")) return NULL;
+
+    dlerror(); /* clear */
+    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+@@ -163,29 +166,7 @@ npt_library_init(struct npt_d3d_library *lib)
+       }
+    }
+
+-   /* Persistently-mapped UPLOAD/READBACK heaps hand the guest's SHM
+-    * pages straight to the app, so vkd3d falling back to a private
+-    * allocation on a failed host import would silently make the GPU read
+-    * pages the guest never writes.  require_host_import turns that into a
+-    * loud failure the guest answers by degrading to its sync-copy path.
+-    * Must be set before the module loads: the config parses once. */
+-   {
+-      const char *cfg = getenv("VKD3D_CONFIG");
+-      if (!cfg || !strstr(cfg, "require_host_import")) {
+-         if (cfg && cfg[0]) {
+-            char merged[1024];
+-            int n = snprintf(merged, sizeof(merged),
+-                             "%s,require_host_import", cfg);
+-            if (n > 0 && (size_t)n < sizeof(merged))
+-               setenv("VKD3D_CONFIG", merged, 1);
+-            else
+-               npt_log("VKD3D_CONFIG too long; require_host_import NOT added");
+-         } else {
+-            setenv("VKD3D_CONFIG", "require_host_import", 1);
+-         }
+-      }
+-   }
+-
++   /* Ready uses only the packaged DXMT D3D11 and DXGI exports here. */
+    lib->d3d12_module = npt_library_open("NPT_D3D12_LIBRARY_PATH",
+                                          NPT_D3D12_LIBRARY_DEFAULT);
+    if (lib->d3d12_module) {
+@@ -221,18 +202,8 @@ npt_library_init(struct npt_d3d_library *lib)
+       }
+    }
+
+-   if (lib->d3d11_module) {
+-      const char *p = getenv("NPT_D3D11_LIBRARY_PATH");
+-      npt_log("loaded D3D11 library: %s", p ? p : NPT_D3D11_LIBRARY_DEFAULT);
+-   }
+-   if (lib->dxgi_module) {
+-      const char *p = getenv("NPT_DXGI_LIBRARY_PATH");
+-      npt_log("loaded DXGI library: %s", p ? p : NPT_DXGI_LIBRARY_DEFAULT);
+-   }
+-   if (lib->d3d12_module) {
+-      const char *p = getenv("NPT_D3D12_LIBRARY_PATH");
+-      npt_log("loaded D3D12 library: %s", p ? p : NPT_D3D12_LIBRARY_DEFAULT);
+-   }
++   if (lib->d3d11_module && lib->dxgi_module)
++      fprintf(stderr, "READY_LINUX_APPLE dxmt=1 pid=%d\n", getpid());
+
+ #ifdef __APPLE__
+    npt_library_load_embedder_api(lib);
+diff --git a/src/neptune/npt_renderer.c b/src/neptune/npt_renderer.c
+index 0428913..12db75c 100644
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -40,29 +40,7 @@ static struct npt_renderer_state npt_state;
+ static bool
+ npt_capset_probe_d3d12(void)
+ {
+-   const long override = npt_capset_d3d12_override();
+-   if (override >= 0)
+-      return override != 0;
+-
+-#ifdef HAVE_DLFCN_H
+-   const char *path = getenv(NPT_D3D12_LIBRARY_ENV);
+-   if (!path)
+-      path = NPT_D3D12_LIBRARY_DEFAULT;
+-
+-   void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+-   if (!handle) {
+-      npt_log("capset: no D3D12 on this host (%s: %s)", path, dlerror());
+-      return false;
+-   }
+-
+-   bool has_entry = dlsym(handle, "D3D12CreateDevice") != NULL;
+-   if (!has_entry)
+-      npt_log("capset: %s loaded but D3D12CreateDevice not found", path);
+-   dlclose(handle);
+-   return has_entry;
+-#else
+-   return false;
+-#endif
++   return false; /* This arm64 DXMT profile is D3D11 only. */
+ }
+
+ /* Backend-capability bits for the backend the render server will load.
+@@ -79,7 +57,7 @@ npt_capset_probe_d3d12(void)
+ static uint32_t
+ npt_capset_backend_caps(void)
+ {
+-   const char *backend = getenv("NPT_BACKEND");
++   const char *backend = "dxmt";
+    if (backend && !strcmp(backend, "dxmt")) {
+       /* Not EXTENDED_RESOURCE_SHARING: DXMT reports the cap but fails
+        * every SHARED_NTHANDLE texture create, so advertising it would
+@@ -111,9 +89,6 @@ npt_get_capset(void *capset, UNUSED uint32_t flags)
+       c->caps_flags |= npt_capset_backend_caps() |
+                        VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_COM_QUERY_VERSION;
+
+-      const long override = npt_capset_caps_override();
+-      if (override >= 0)
+-         c->caps_flags = (uint32_t)override;
+       npt_log("capset: wire=%u caps=0x%08x", c->wire_format_version,
+               c->caps_flags);
+    }
+diff --git a/src/proxy/proxy_server.c b/src/proxy/proxy_server.c
+index cda2616..bd8cfc2 100644
+--- a/src/proxy/proxy_server.c
++++ b/src/proxy/proxy_server.c
+@@ -190,8 +190,6 @@ proxy_server_start_thread(void *args)
+    };
+    struct render_context_args ctx_args;
+
+-   /* must reset the global getopt index */
+-   optind = 1;
+
+    bool ok = render_server_main(ARRAY_SIZE(argv) - 1, argv, &ctx_args);
+
+diff --git a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+index 35a0861..d68d11f 100644
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -413,7 +413,6 @@ int vtest_block_read(struct vtest_input *input, void *buf, int size)
+    char *ptr = buf;
+    int left;
+    int ret;
+-   static int savefd = -1;
+
+    left = size;
+    do {
+@@ -426,27 +425,6 @@ int vtest_block_read(struct vtest_input *input, void *buf, int size)
+       ptr += ret;
+    } while (left);
+
+-   if (getenv("VTEST_SAVE")) {
+-      if (savefd == -1) {
+-#if defined (__FreeBSD__)
+-        savefd = open(getenv("VTEST_SAVE"),
+-                      O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC | O_SYNC, S_IRUSR | S_IWUSR);
+-
+-#else
+-        savefd = open(getenv("VTEST_SAVE"),
+-                      O_CLOEXEC | O_CREAT | O_WRONLY | O_TRUNC | O_DSYNC, S_IRUSR | S_IWUSR);
+-#endif
+-         if (savefd == -1) {
+-            perror("error opening save file");
+-            exit(1);
+-         }
+-      }
+-      if (write(savefd, buf, size) != size) {
+-         perror("failed to save");
+-         exit(1);
+-      }
+-   }
+-
+    return size;
+ }
+
+diff --git a/vtest/vtest_server.c b/vtest/vtest_server.c
+index 5e01697..c3d3400 100644
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -911,3 +911,5 @@ static void vtest_server_close_socket(void)
+       server.socket = -1;
+    }
+ }
++
++#include "ReadyNeptune.inc"

@@ -1,0 +1,16 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 141dc72..9fd449f 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -2302,9 +2302,9 @@ namespace dxvk {
+ 
+     xfbHasher.update(pBufferStrides, sizeof(*pBufferStrides) * NumStrides);
+     xfbHasher.update(&RasterizedStream, sizeof(RasterizedStream));
+-    xfbHasher.finalize();
+ 
+-    auto xfbHash = xfbHasher.getDigest();
++    // Finalizing resets the hasher: the digest is what it returns.
++    auto xfbHash = xfbHasher.finalize();
+ 
+     return DxvkShaderHash(Stage, BytecodeLength,
+       binHash.data.data(), binHash.data.size(),

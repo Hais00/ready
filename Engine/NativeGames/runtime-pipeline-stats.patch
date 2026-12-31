@@ -1,0 +1,884 @@
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -280,6 +280,7 @@
+     pub(crate) instance: Instance,
+     pub(crate) physical: vk::PhysicalDevice,
+     pub(crate) device: ash::Device,
++    pub(crate) pipeline_statistics: Option<Box<crate::pipeline_stats::Capture>>,
+     /// The family of the device's queue, which ownership transfers name as the device's own.
+     pub(crate) family: u32,
+     extensions: Vec<CString>,
+@@ -564,6 +565,10 @@
+     /// lie ([`Descriptors`]). [`Gauges::descriptor_buffer`](crate::Gauges::descriptor_buffer)
+     /// says what the device took.
+     pub descriptors: Descriptors,
++    /// Capture bounded, anonymous executable statistics for ordinary final pipelines if the
++    /// driver offers VK_KHR_pipeline_executable_properties. Defaults off. An enabled device uses
++    /// no persistent pipeline cache; helpers that require their existing compile contract are not captured.
++    pub pipeline_statistics: bool,
+     /// Reuse a segment's closing memory barrier for a terminal buffer-only blit run, where
+     /// nothing needs a barrier between the blits and the segment's end. Disabled by default.
+     pub fold_terminal_blit_barriers: bool,
+@@ -938,12 +943,31 @@
+         .filter(|_| !consumers);
+         let mut descriptor_buffer =
+             vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
++        let stats_name = ash::khr::pipeline_executable_properties::NAME;
++        let mut stats_features = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
++        let statistics_support = if !options.pipeline_statistics
++            || !queried.extensions.iter().any(|name| name.as_c_str() == stats_name)
++        {
++            0
++        } else if extensions.iter().any(|name| name.as_c_str() == stats_name) {
++            3
++        } else {
++            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut stats_features);
++            // SAFETY: this is the queried physical device, which lists the extension.
++            unsafe { vk_instance.get_physical_device_features2(raw, &mut features) };
++            if stats_features.pipeline_executable_info == vk::TRUE { 2 } else { 1 }
++        };
++        let statistics_enabled = statistics_support == 2;
+         let mut info = vk::DeviceCreateInfo::default()
+             .queue_create_infos(&queue_infos)
+             .push_next(&mut features);
+         if descriptors.is_some() {
+             pointers.push(ash::ext::descriptor_buffer::NAME.as_ptr());
+             info = info.push_next(&mut descriptor_buffer);
++        }
++        if statistics_enabled {
++            pointers.push(stats_name.as_ptr());
++            info = info.push_next(&mut stats_features);
+         }
+         let mut info = info.enabled_extension_names(&pointers);
+         // SAFETY: `info.p_next` heads the floor's chain, and the links live through the call.
+@@ -964,6 +988,26 @@
+         #[cfg(any(all(test, any(m2v_gpu, m2v_cpu_icd)), m2v_draws_checked))]
+         let device = unsafe { crate::recorded_calls::recorded(vk_instance, device) };
+         drop(links);
++        let statistics_available = statistics_enabled && [
++            c"vkGetPipelineExecutablePropertiesKHR",
++            c"vkGetPipelineExecutableStatisticsKHR",
++        ].iter().all(|name| {
++            // SAFETY: this is the device just created with the extension enabled.
++            (unsafe { (vk_instance.fp_v1_0().get_device_proc_addr)(device.handle(), name.as_ptr()) }).is_some()
++        });
++        let statistics_support = if statistics_enabled && !statistics_available { 1 } else { statistics_support };
++        let pipeline_statistics = options.pipeline_statistics.then(|| {
++            let fns = statistics_available.then(|| {
++                ash::khr::pipeline_executable_properties::Device::new(vk_instance, &device)
++            });
++            let isa = crate::pipeline_disassembly::Driver::from_id(queried.vulkan12.driver_id)
++                .filter(|_| statistics_available && {
++                    // SAFETY: this is the live device, with the feature and extension enabled.
++                    (unsafe { (vk_instance.fp_v1_0().get_device_proc_addr)(device.handle(),
++                        c"vkGetPipelineExecutableInternalRepresentationsKHR".as_ptr()) }).is_some()
++                });
++            Box::new(crate::pipeline_stats::Capture::new(fns, statistics_support, isa))
++        });
+         let Queried {
+             properties,
+             vulkan11,
+@@ -1037,9 +1081,11 @@
+             .as_ref()
+             .filter(|_| arrays.buffers().is_some())
+             .map(|dir| dir.join("descriptor-buffer"));
+-        let cache_dir = descriptor_cache
+-            .as_deref()
+-            .or(options.pipeline_cache_dir.as_deref());
++        let cache_dir = if statistics_available {
++            None
++        } else {
++            descriptor_cache.as_deref().or(options.pipeline_cache_dir.as_deref())
++        };
+         let caches = Caches::new(
+             cache_dir,
+             (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
+@@ -1222,6 +1268,7 @@
+             instance,
+             physical: raw,
+             device,
++            pipeline_statistics,
+             family,
+             extensions,
+             consumer_features,
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -81,6 +81,8 @@
+ mod pass;
+ mod past;
+ mod pipeline;
++mod pipeline_disassembly;
++mod pipeline_stats;
+ mod pixel_format_info;
+ mod places;
+ mod positions;
+@@ -139,6 +141,7 @@
+ pub use d3d11::D3d11Plane;
+ pub use depth_stencil::DepthStencilState;
+ pub use device::{Descriptors, Device, DeviceOptions, RawDevice};
++pub use pipeline_stats::{PipelineExecutableSample, PipelineStatistics};
+ pub use early::{Early, EarlyCopy, EarlyLane};
+ pub use early_gate::{EarlyGateDrain, EarlyGateSample};
+ pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -4060,7 +4060,8 @@
+             |module: vk::ShaderModule,
+              cache: vk::PipelineCache,
+              flags: vk::PipelineCreateFlags,
+-             feedback: &mut vk::PipelineCreationFeedbackCreateInfo<'_>| {
++             feedback: &mut vk::PipelineCreationFeedbackCreateInfo<'_>,
++             capture: bool| {
+                 let mut stage = vk::PipelineShaderStageCreateInfo::default()
+                     .flags(self.interface.stage_flags)
+                     .stage(vk::ShaderStageFlags::COMPUTE)
+@@ -4084,7 +4085,15 @@
+                 // SAFETY: the module, the layout and the cache are the device's; the robustness is
+                 // the `pipelineRobustness` feature's, which device creation enabled where the
+                 // profile binds a kernel's buffers; the feedback is Vulkan 1.3's.
+-                unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
++                let make = |capture_flags| {
++                    let info = info.flags(info.flags | capture_flags);
++                    unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
++                };
++                if capture {
++                    core.with_pipeline_stats(Some(crate::pipeline_stats::Kind::Compute), make)
++                } else {
++                    make(vk::PipelineCreateFlags::empty())
++                }
+             };
+         match &self.code {
+             Code::Module(_) => {
+@@ -4096,7 +4105,7 @@
+                 let call = "vkCreateComputePipelines";
+                 let key = self.key(&words);
+                 let made = made_through_cache(core, &self.origin, key, call, |cache, feedback| {
+-                    create(module, cache, vk::PipelineCreateFlags::empty(), feedback)
++                    create(module, cache, vk::PipelineCreateFlags::empty(), feedback, true)
+                 });
+                 // SAFETY: the module is the device's, and the create that used it has returned; a
+                 // module may be destroyed while pipelines made of it are in use.
+@@ -4116,8 +4125,8 @@
+                 });
+                 crate::stage::made(core, heavy, of, pair, words, |cache, module, feedback| {
+                     let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+-                    create(module, cache, flags, feedback)
+-                })
++                    create(module, cache, flags, feedback, false)
++                }).inspect(|_| core.uncaptured_heavy_pipeline())
+             }
+         }
+     }
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4400,7 +4400,10 @@
+             let info = info.push_next(feedback);
+             // SAFETY: the libraries are the content's, live, of one form, its layout and render
+             // pass, and together hold every state subset once; the feedback is Vulkan 1.3's.
+-            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            core.with_pipeline_stats(Some(crate::pipeline_stats::Kind::Link), |capture_flags| {
++                let info = info.flags(info.flags | capture_flags);
++                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            })
+         })?;
+         core.counters.link(host_time().saturating_sub(began));
+         core.counters.count(Metric::PipelinesLinked);
+@@ -4709,7 +4712,10 @@
+                 // holds its constants fixed; the formats are the attachments' the translator maps
+                 // for the device, for the features device creation enabled; the feedback is
+                 // Vulkan 1.3's.
+-                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++                core.with_pipeline_stats(Some(crate::pipeline_stats::Kind::Graphics), |capture_flags| {
++                    let info = info.flags(info.flags | capture_flags);
++                    unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++                })
+             });
+         }
+         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+@@ -4720,7 +4726,10 @@
+             let info = info.push_next(feedback);
+             // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
+             // libraries (`floor::Capabilities::pipeline_libraries`), whose subset this is.
+-            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            core.with_pipeline_stats(None, |capture_flags| {
++                let info = info.flags(info.flags | capture_flags);
++                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
++            })
+         })
+     }
+ }
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline_disassembly.rs
+@@ -0,0 +1,237 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Bounded, opt-in counting of native instruction lines from recognized text only.
++use ash::{khr::pipeline_executable_properties as khr, vk};
++use std::ffi::CStr;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++const MAX_REPRESENTATIONS: usize = 16;
++const MAX_TEXT: usize = 512 << 10;
++const MAX_RUN_TEXT: u64 = 64 << 20;
++const MAX_RUN_QUERIES: u64 = 2048;
++
++#[derive(Clone, Copy)]
++pub(crate) enum Driver {
++    RadV,
++    Sass,
++}
++
++impl Driver {
++    pub(crate) fn from_id(id: vk::DriverId) -> Option<Self> {
++        match id {
++            vk::DriverId::MESA_RADV => Some(Self::RadV),
++            vk::DriverId::NVIDIA_PROPRIETARY => Some(Self::Sass),
++            _ => None,
++        }
++    }
++
++    fn accepts(self, info: &vk::PipelineExecutableInternalRepresentationKHR<'_>) -> bool {
++        if info.is_text != vk::TRUE { return false; }
++        let name = info.name.map(|c| c as u8);
++        let Ok(name) = CStr::from_bytes_until_nul(&name) else { return false };
++        match self {
++            Self::RadV => {
++                let desc = info.description.map(|c| c as u8);
++                name.to_bytes() == b"Assembly"
++                    && CStr::from_bytes_until_nul(&desc).is_ok_and(|desc| desc.to_bytes() == b"Final Assembly")
++            }
++            Self::Sass => [b"SASS".as_slice(), b"NVIDIA SASS", b"SASS Disassembly"]
++                .iter().any(|label| name.to_bytes().eq_ignore_ascii_case(label)),
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++#[repr(u64)]
++pub(crate) enum IsaStatus {
++    Parsed = 0,
++    NotOffered = 1,
++    QueryOrParse = 2,
++    RunQuota = 3,
++    Linked = 4,
++    Unavailable = 5,
++    Bounded = 6,
++}
++
++pub(crate) struct Probe {
++    driver: Driver,
++    queries: AtomicU64,
++    bytes: AtomicU64,
++}
++
++impl Probe {
++    pub(crate) fn new(driver: Driver) -> Self {
++        Self { driver, queries: AtomicU64::default(), bytes: AtomicU64::default() }
++    }
++
++    /// SAFETY: this pipeline is live, of `device`, and was created with internal capture. The
++    /// extension entry point and feature are available, and `info` names a valid executable.
++    pub(crate) unsafe fn count(
++        &self,
++        fns: &khr::Device,
++        device: vk::Device,
++        info: &vk::PipelineExecutableInfoKHR<'_>,
++    ) -> Result<[u64; 8], IsaStatus> {
++        if self.queries.fetch_add(1, Relaxed) >= MAX_RUN_QUERIES {
++            return Err(IsaStatus::RunQuota);
++        }
++        let query = fns.fp().get_pipeline_executable_internal_representations_khr;
++        let mut count = 0;
++        // SAFETY: as above; this requests a count only.
++        check(unsafe { query(device, info, &mut count, std::ptr::null_mut()) })?;
++        if count == 0 { return Err(IsaStatus::NotOffered); }
++        if count as usize > MAX_REPRESENTATIONS { return Err(IsaStatus::Bounded); }
++        let mut metadata = vec![vk::PipelineExecutableInternalRepresentationKHR::default(); count as usize];
++        // SAFETY: each pData is null, so this call requests metadata, never representation payloads.
++        check(unsafe { query(device, info, &mut count, metadata.as_mut_ptr()) })?;
++        if count as usize > metadata.len() { return Err(IsaStatus::Bounded); }
++        metadata.truncate(count as usize);
++        let mut known = metadata.iter().enumerate().filter(|(_, row)| self.driver.accepts(row));
++        let Some((index, row)) = known.next() else { return Err(IsaStatus::NotOffered) };
++        if known.next().is_some() { return Err(IsaStatus::QueryOrParse); }
++        let size = row.data_size;
++        if size == 0 { return Err(IsaStatus::QueryOrParse); }
++        if size > MAX_TEXT { return Err(IsaStatus::Bounded); }
++        if self.bytes.fetch_add(size as u64, Relaxed) > MAX_RUN_TEXT - size as u64 {
++            return Err(IsaStatus::RunQuota);
++        }
++        let mut text = vec![0; size];
++        // Supply exactly one data pointer, for the recognized text index. Every other
++        // representation, including nontext/binary formats, remains metadata-only.
++        let mut destination = vec![vk::PipelineExecutableInternalRepresentationKHR::default(); count as usize];
++        destination[index].p_data = text.as_mut_ptr().cast();
++        destination[index].data_size = text.len();
++        // SAFETY: as above, the selected representation has a live allocation of the specified size.
++        check(unsafe { query(device, info, &mut count, destination.as_mut_ptr()) })?;
++        if count as usize != destination.len() || !self.driver.accepts(&destination[index]) {
++            return Err(IsaStatus::QueryOrParse);
++        }
++        text.truncate(destination[index].data_size.min(text.len()));
++        if destination[index].data_size > size { return Err(IsaStatus::Bounded); }
++        let text = CStr::from_bytes_with_nul(&text).ok().and_then(|text| text.to_str().ok())
++            .ok_or(IsaStatus::QueryOrParse)?;
++        classify(self.driver, text).ok_or(IsaStatus::QueryOrParse)
++    }
++}
++
++fn check(result: vk::Result) -> Result<(), IsaStatus> {
++    match result {
++        vk::Result::SUCCESS => Ok(()),
++        vk::Result::INCOMPLETE => Err(IsaStatus::Bounded),
++        _ => Err(IsaStatus::QueryOrParse),
++    }
++}
++
++// The classes are exclusive, ordered as: vector/general ALU, scalar/uniform ALU,
++// memory, control, sync, texture/image, export, and other native instructions.
++fn classify(driver: Driver, text: &str) -> Option<[u64; 8]> {
++    let mut counts = [0; 8];
++    for line in text.lines() {
++        if let Some(class) = match driver { Driver::RadV => amd(line), Driver::Sass => nvidia(line) } {
++            counts[class] += 1;
++        }
++    }
++    counts.iter().any(|&count| count != 0).then_some(counts)
++}
++
++fn hex(text: &str) -> bool {
++    let text = text.strip_prefix("0x").unwrap_or(text);
++    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())
++}
++
++fn starts(value: &str, prefixes: &[&str]) -> bool {
++    prefixes.iter().any(|prefix| value.starts_with(prefix))
++}
++
++fn amd(line: &str) -> Option<usize> {
++    let mut line = line.split(';').next()?.trim();
++    if let Some((address, code)) = line.split_once(':') {
++        if hex(address.trim()) { line = code.trim_start(); }
++    }
++    // ACO emits either a bare mnemonic or a destination assignment. Try the bare
++    // form first so an equals sign in a trailing modifier is not an assignment.
++    amd_mnemonic(line).or_else(|| amd_mnemonic(line.split_once('=')?.1))
++}
++
++fn amd_mnemonic(line: &str) -> Option<usize> {
++    let op = line.split_ascii_whitespace().next()?;
++    if !op.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_') {
++        return None;
++    }
++    let class = if starts(op, &["s_wait", "s_barrier", "s_sleep"]) { 4 }
++        else if starts(op, &["s_branch", "s_cbranch", "s_call", "s_setpc", "s_swappc", "s_endpgm", "s_trap"]) { 3 }
++        else if starts(op, &["image_"]) { 5 }
++        else if op == "exp" || starts(op, &["exp_"]) { 6 }
++        else if starts(op, &["global_", "flat_", "ds_", "buffer_", "tbuffer_", "scratch_",
++                            "s_load", "s_store", "s_buffer_", "s_atomic"]) { 2 }
++        else if starts(op, &["v_"]) { 0 }
++        else if starts(op, &["s_"]) { 1 }
++        else if starts(op, &["p_", "vopd_", "sopp_"]) { 7 }
++        else { return None };
++    // ACO pseudo-instructions are not emitted machine instructions.
++    (!op.starts_with("p_")).then_some(class)
++}
++
++fn nvidia(line: &str) -> Option<usize> {
++    let mut line = line.trim();
++    let mut addressed = false;
++    if let Some(comment) = line.strip_prefix("/*") {
++        let (offset, rest) = comment.split_once("*/")?;
++        if !hex(offset.trim()) { return None; }
++        line = rest.trim_start();
++        addressed = true;
++    }
++    let (instruction, _) = line.split_once(';')?;
++    let mut words = instruction.split_ascii_whitespace();
++    let first = words.next()?;
++    let op = if first.starts_with('@') { words.next()? } else { first };
++    let op = op.split('.').next()?;
++    if !op.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
++        || !op.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_') {
++        return None;
++    }
++    let class = match op {
++        "LD" | "LDG" | "LDL" | "LDS" | "LDC" | "ULDC" | "ST" | "STG" | "STL" | "STS"
++        | "ATOM" | "ATOMG" | "ATOMS" | "RED" | "LDGSTS" | "CPASYNC" => 2,
++        "BRA" | "BRX" | "CALL" | "JCAL" | "RET" | "EXIT" | "JMP" | "JMX" | "BSSY"
++        | "BSYNC" | "BREAK" | "CONT" | "SSY" | "SYNC" => 3,
++        "BAR" | "MEMBAR" | "DEPBAR" | "WARPSYNC" | "NANOSLEEP" => 4,
++        "TEX" | "TEXS" | "TLD" | "TLDS" | "TLD4" | "TXD" | "TMML" | "SULD" | "SUST"
++        | "SUATOM" | "SURED" => 5,
++        "OUT" => 6,
++        "UMOV" | "ULOP3" | "UIADD3" | "UISETP" | "UIMAD" | "USHF" | "UPRMT" | "ULEA" => 1,
++        "MOV" | "FADD" | "FMUL" | "FFMA" | "HADD2" | "HMUL2" | "HFMA2" | "DADD" | "DMUL"
++        | "DFMA" | "MUFU" | "FSETP" | "IADD" | "IADD3" | "IMAD" | "ISETP" | "LOP3"
++        | "SHF" | "SHL" | "SHR" | "I2F" | "F2I" | "F2F" | "LEA" | "PRMT" | "POPC" => 0,
++        _ if addressed => 7,
++        _ => return None,
++    };
++    Some(class)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn original_amd_text_counts_instruction_lines_not_labels_and_ir() {
++        let text = "entry:\n00: s_load_dword s0, s[2:3], 0 ; comment\nv_add_u32 v0, s0, v0\n\
++                    s_waitcnt vmcnt(0)\ns_cbranch_scc0 BB0\nimage_sample v0, v1, s0\nexp mrt0 v0\n\
++                    s_mov_b32 s0, s1\n%0 = load_deref\np_parallelcopy s0, s1\n";
++        assert_eq!(classify(Driver::RadV, text), Some([1, 1, 1, 1, 1, 1, 1, 0]));
++        assert_eq!(classify(Driver::RadV, "%0 = load_deref\n"), None);
++        let assigned = "s4: %42:s[1-2] = s_load_dword s[3-4], 0 ; comment\n\
++                        10: %7:v1 = v_add_u32 v0, v2\n\
++                        s_waitcnt vmcnt(0) ; line with trailing = modifier\n";
++        assert_eq!(classify(Driver::RadV, assigned), Some([1, 0, 1, 0, 1, 0, 0, 0]));
++    }
++
++    #[test]
++    fn original_sass_text_counts_predicated_and_unknown_native_lines() {
++        let text = "entry:\n/*0000*/ @!P0 LDG.E R0, [R2];\n/*0008*/ /* 0x00 */\n\
++                    /*0010*/ IADD3 R1, R0, R2, R3;\n/*0020*/ UIADD3 UR0, UR1, UR2, UR3;\n\
++                    /*0030*/ BAR.SYNC 0;\n/*0040*/ TEX R0, R1;\n/*0050*/ EXIT;\n\
++                    /*0060*/ OUT R0, R1;\n/*0070*/ FUTURE R0;\n";
++        assert_eq!(classify(Driver::Sass, text), Some([1; 8]));
++        assert_eq!(classify(Driver::Sass, ".version 8.0\nadd.u32 %r0, %r1, %r2;"), None);
++    }
++}
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline_stats.rs
+@@ -0,0 +1,432 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! Bounded numeric statistics of actual final Vulkan pipelines, for explicit diagnostics.
++use crate::device::{lock, Core};
++use crate::pipeline::Created;
++use crate::pipeline_disassembly::{Driver as IsaDriver, IsaStatus, Probe as IsaProbe};
++use ash::{khr::pipeline_executable_properties as khr, vk};
++use std::ffi::CStr;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::Mutex;
++
++const MAX_PIPELINES: u64 = 4096;
++const MAX_EXECUTABLES: usize = 64;
++const MAX_STATISTICS: usize = 128;
++const MAX_OUTPUT: usize = 8192;
++// The renderer emits one metadata row per executable and one row per statistic. Leave
++// substantial room in its bounded trace FIFO for the ordinary tail of a diagnostic run.
++const MAX_OUTPUT_ROWS: usize = 158_000;
++const MAX_LOCAL_MEMORY: u64 = 4 << 30;
++
++#[derive(Clone, Copy)]
++#[repr(u64)]
++pub(crate) enum Kind {
++    Compute = 1,
++    Graphics = 2,
++    Link = 3,
++}
++
++/// One driver's executable record. These are diagnostic ordinals, not Vulkan handles or keys.
++#[non_exhaustive]
++pub struct PipelineExecutableSample {
++    /// Device-local ordinal assigned to this final pipeline when the capture was attempted.
++    pub pipeline: u64,
++    /// Pipeline creation path: 1 ordinary compute, 2 whole graphics, 3 linked final graphics.
++    pub class: u64,
++    /// Zero-based index of this executable in the driver's query for the final pipeline.
++    pub executable: u64,
++    /// Vulkan shader-stage bits for the executable. A merged executable can cover several stages.
++    pub stages: u64,
++    /// Subgroup size returned by the driver, or zero when it does not report one.
++    pub subgroup_size: u64,
++    /// Allowlisted statistic codes and nonnegative integer values. No driver strings.
++    pub statistics: Vec<(u64, u64)>,
++    /// Outcome of the optional native text inspection, as the renderer reports it in row 85.
++    pub isa_status: u64,
++    /// Number of recognized native instruction lines in a complete accepted text representation.
++    pub isa_instructions: u64,
++}
++
++/// Numeric capture results. A driver may support the feature yet supply no recognized statistics.
++#[non_exhaustive]
++#[derive(Default)]
++pub struct PipelineStatistics {
++    /// Whether this device enabled the feature and found both query entry points.
++    pub active: bool,
++    /// Negotiation result: 0 extension absent, 1 feature or entry point absent, 2 enabled,
++    /// 3 the consumer already owns this extension.
++    pub support: u64,
++    /// Successful program final pipeline creates over this device's lifetime, including uncaptured finals.
++    pub created: u64,
++    /// Final pipelines admitted to the query quota over this device's lifetime.
++    pub queried: u64,
++    /// Final pipeline queries since the last drain that succeeded but had no recognized measurements.
++    pub empty: u64,
++    /// Final pipelines since the last drain whose executable or statistic query failed or exceeded its limit.
++    pub failed: u64,
++    /// Final pipelines omitted by the lifetime query quota or this drain's output quota.
++    pub omitted: u64,
++    /// Unrecognized, unsupported or duplicate statistic values in completed queries since the last drain.
++    pub unrecognized: u64,
++    /// Implausibly large driver Local Memory Size values omitted since the previous drain.
++    pub invalid_local_memory: u64,
++    /// Successful compiler-helper finals over this device's lifetime that kept their original creation flags.
++    pub heavy_uncaptured: u64,
++    /// Creation retries over this device's lifetime following explicit feature or extension refusal.
++    /// This total includes graphics library creates as well as final creates.
++    pub fallback_creates: u64,
++    /// Complete executable records retained since the previous drain, before any consumer output loss.
++    pub samples: Vec<PipelineExecutableSample>,
++    output_rows: usize,
++}
++
++impl PipelineStatistics {
++    fn keep_final(&mut self, final_records: Vec<PipelineExecutableSample>) {
++        let rows: usize = final_records.iter().map(|sample| 2 + sample.statistics.len()).sum();
++        if final_records.len() > MAX_OUTPUT - self.samples.len()
++            || rows > MAX_OUTPUT_ROWS - self.output_rows
++        {
++            self.omitted += 1;
++            return;
++        }
++        self.output_rows += rows;
++        self.samples.extend(final_records);
++    }
++}
++
++pub(crate) struct Capture {
++    fns: Option<khr::Device>,
++    isa: Option<IsaProbe>,
++    seen: AtomicU64,
++    queried: AtomicU64,
++    heavy: AtomicU64,
++    fallbacks: AtomicU64,
++    results: Mutex<PipelineStatistics>,
++}
++
++impl Capture {
++    pub(crate) fn new(fns: Option<khr::Device>, support: u64, isa: Option<IsaDriver>) -> Self {
++        let active = fns.is_some();
++        Self {
++            fns,
++            isa: isa.map(IsaProbe::new),
++            seen: AtomicU64::default(),
++            queried: AtomicU64::default(),
++            heavy: AtomicU64::default(),
++            fallbacks: AtomicU64::default(),
++            results: Mutex::new(PipelineStatistics { active, support, ..PipelineStatistics::default() }),
++        }
++    }
++
++    pub(crate) fn take(&self) -> PipelineStatistics {
++        let mut results = lock(&self.results);
++        let support = results.support;
++        let mut drained = std::mem::replace(&mut *results, PipelineStatistics {
++            active: self.fns.is_some(),
++            support,
++            ..PipelineStatistics::default()
++        });
++        drained.created = self.seen.load(Relaxed);
++        let admitted = self.queried.load(Relaxed);
++        drained.queried = admitted.min(MAX_PIPELINES);
++        drained.omitted += admitted.saturating_sub(MAX_PIPELINES);
++        drained.heavy_uncaptured = self.heavy.load(Relaxed);
++        drained.fallback_creates = self.fallbacks.load(Relaxed);
++        drained
++    }
++
++    fn record(&self, device: vk::Device, fns: &khr::Device, pipeline: vk::Pipeline, kind: Kind, isa_captured: bool) {
++        let previous = self.queried.fetch_add(1, Relaxed);
++        if previous >= MAX_PIPELINES { return; }
++        let ordinal = previous + 1;
++        let fp = fns.fp();
++        let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
++        // SAFETY: this just-created pipeline is of `device`, and the feature is enabled.
++        let Some(properties) = bounded(MAX_EXECUTABLES, |n, rows| unsafe {
++            (fp.get_pipeline_executable_properties_khr)(device, &info, n, rows)
++        }) else {
++            lock(&self.results).failed += 1;
++            return;
++        };
++        let mut results = Vec::new();
++        let mut unknown = 0;
++        let mut invalid_local = 0;
++        for (executable, properties) in properties.into_iter().enumerate() {
++            let info = vk::PipelineExecutableInfoKHR::default()
++                .pipeline(pipeline)
++                .executable_index(executable as u32);
++            // SAFETY: the index is from this pipeline and it was created with CAPTURE_STATISTICS.
++            let Some(statistics) = bounded(MAX_STATISTICS, |n, rows| unsafe {
++                (fp.get_pipeline_executable_statistics_khr)(device, &info, n, rows)
++            }) else {
++                // Keep no executable prefix of a final whose later query failed.
++                lock(&self.results).failed += 1;
++                return;
++            };
++            let mut recognized = Vec::new();
++            for statistic in statistics {
++                let bytes = statistic.name.map(|c| c as u8);
++                let name = CStr::from_bytes_until_nul(&bytes).ok();
++                let pair = name.and_then(|name| code(name.to_bytes()))
++                    .zip(value(&statistic));
++                match pair {
++                    Some((kind, value)) if invalid_statistic(kind, value) => invalid_local += 1,
++                    Some((kind, value)) if !recognized.iter().any(|&(code, _)| code == kind) => {
++                        recognized.push((kind, value));
++                    }
++                    _ => unknown += 1,
++                }
++            }
++            let isa = match (kind, self.isa.as_ref(), isa_captured) {
++                (Kind::Link, _, _) => Err(IsaStatus::Linked),
++                (_, Some(probe), true) => {
++                    // SAFETY: this pipeline is live and passed creation with the IR flag.
++                    unsafe { probe.count(fns, device, &info) }
++                }
++                _ => Err(IsaStatus::Unavailable),
++            };
++            let (isa_status, isa_instructions) = match isa {
++                Ok(counts) => {
++                    let total = counts.iter().sum();
++                    recognized.push((26, total));
++                    recognized.extend(counts.into_iter().enumerate().map(|(i, count)| (27 + i as u64, count)));
++                    (IsaStatus::Parsed as u64, total)
++                }
++                Err(status) => (status as u64, 0),
++            };
++            results.push(PipelineExecutableSample {
++                pipeline: ordinal,
++                class: kind as u64,
++                executable: executable as u64,
++                stages: u64::from(properties.stages.as_raw()),
++                subgroup_size: u64::from(properties.subgroup_size),
++                statistics: recognized,
++                isa_status,
++                isa_instructions,
++            });
++        }
++        let mut output = lock(&self.results);
++        output.unrecognized += unknown;
++        output.invalid_local_memory += invalid_local;
++        if results.iter().all(|sample| sample.statistics.is_empty()) {
++            output.empty += 1;
++        }
++        output.keep_final(results);
++    }
++}
++
++impl crate::Device {
++    /// Takes bounded executable samples and their interval counts. Admission and creation
++    /// totals describe this device's lifetime. Intended for diagnostic teardown.
++    pub fn take_pipeline_statistics(&self) -> PipelineStatistics {
++        self.core().pipeline_statistics.as_ref().map_or_else(PipelineStatistics::default, |stats| stats.take())
++    }
++}
++
++impl Core {
++    /// Capture only explicitly selected normal finals and the graphics libraries they link.
++    /// No statistics are read from library objects themselves.
++    pub(crate) fn with_pipeline_stats(
++        &self,
++        kind: Option<Kind>,
++        mut create: impl FnMut(vk::PipelineCreateFlags) -> Created,
++    ) -> Created {
++        let Some(stats) = self.pipeline_statistics.as_ref() else {
++            return create(vk::PipelineCreateFlags::empty());
++        };
++        let Some(fns) = stats.fns.as_ref() else {
++            let made = create(vk::PipelineCreateFlags::empty());
++            if kind.is_some() && made.is_ok() { stats.seen.fetch_add(1, Relaxed); }
++            return made;
++        };
++        if stats.queried.load(Relaxed) >= MAX_PIPELINES {
++            // Do not retain driver statistic data in more pipelines after reaching the quota.
++            let made = create(vk::PipelineCreateFlags::empty());
++            if kind.is_some() && made.is_ok() {
++                stats.seen.fetch_add(1, Relaxed);
++                stats.queried.fetch_add(1, Relaxed);
++            }
++            return made;
++        }
++        let flags = vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR;
++        // Graphics libraries can require consistent capture flags when linked. Keep their
++        // established statistics-only path and do not request IR from linked finals.
++        let mut isa_captured = stats.isa.is_some() && matches!(kind, Some(Kind::Compute | Kind::Graphics));
++        let mut made = create(if isa_captured {
++            flags | vk::PipelineCreateFlags::CAPTURE_INTERNAL_REPRESENTATIONS_KHR
++        } else {
++            flags
++        });
++        if isa_captured && explicit_refusal(&made) {
++            stats.fallbacks.fetch_add(1, Relaxed);
++            isa_captured = false;
++            made = create(flags);
++        }
++        match made {
++            Ok(ref pipelines) => {
++                if let (Some(kind), Some(&pipeline)) = (kind, pipelines.first()) {
++                    stats.seen.fetch_add(1, Relaxed);
++                    stats.record(self.device.handle(), fns, pipeline, kind, isa_captured);
++                }
++                made
++            }
++            Err(_) if explicit_refusal(&made) => {
++                    stats.fallbacks.fetch_add(1, Relaxed);
++                    let retry = create(vk::PipelineCreateFlags::empty());
++                    if kind.is_some() && retry.is_ok() { stats.seen.fetch_add(1, Relaxed); }
++                    retry
++                }
++            _ => made,
++        }
++    }
++
++    /// The compiler helper's bounded path must keep its original flags and cache contract.
++    pub(crate) fn uncaptured_heavy_pipeline(&self) {
++        if let Some(stats) = self.pipeline_statistics.as_ref() {
++            stats.seen.fetch_add(1, Relaxed);
++            stats.heavy.fetch_add(1, Relaxed);
++        }
++    }
++}
++
++fn explicit_refusal(made: &Created) -> bool {
++    matches!(made, Err((handles, result))
++        if handles.iter().all(|p| *p == vk::Pipeline::null())
++            && matches!(*result, vk::Result::ERROR_FEATURE_NOT_PRESENT | vk::Result::ERROR_EXTENSION_NOT_PRESENT))
++}
++
++fn invalid_statistic(kind: u64, value: u64) -> bool {
++    // Observed NVIDIA desktop drivers can report, for example, 16 << 32 for a tiny kernel.
++    // Do not reinterpret the vendor's bit layout, truncate the value, or invent zero bytes.
++    kind == 11 && value > MAX_LOCAL_MEMORY
++}
++
++fn bounded<T: Clone + Default>(limit: usize, mut call: impl FnMut(*mut u32, *mut T) -> vk::Result) -> Option<Vec<T>> {
++    let mut count = 0;
++    if call(&mut count, std::ptr::null_mut()) != vk::Result::SUCCESS || count as usize > limit {
++        return None;
++    }
++    if count == 0 { return Some(Vec::new()); }
++    let mut rows = vec![T::default(); count as usize];
++    if call(&mut count, rows.as_mut_ptr()) != vk::Result::SUCCESS || count as usize > rows.len() {
++        return None;
++    }
++    rows.truncate(count as usize);
++    Some(rows)
++}
++
++fn value(stat: &vk::PipelineExecutableStatisticKHR<'_>) -> Option<u64> {
++    match stat.format {
++        // SAFETY: the declared format selects the corresponding union member.
++        vk::PipelineExecutableStatisticFormatKHR::UINT64 => Some(unsafe { stat.value.u64 }),
++        vk::PipelineExecutableStatisticFormatKHR::INT64 => u64::try_from(unsafe { stat.value.i64 }).ok(),
++        _ => None,
++    }
++}
++
++fn code(name: &[u8]) -> Option<u64> {
++    let names: &[&[&[u8]]] = &[
++        &[b"Instructions", b"Instruction Count", b"Instrs"],
++        &[b"Code Size", b"CodeSize", b"Binary Size"],
++        &[b"SGPRs", b"Scalar Registers"],
++        &[b"VGPRs", b"Vector Registers"],
++        &[b"Spilled SGPRs", b"SpillSGPRs"],
++        &[b"Spilled VGPRs", b"SpillVGPRs"],
++        &[b"LDS Size", b"LDS"],
++        &[b"Scratch Size", b"Scratch Bytes Per Wave", b"Scratch"],
++        &[b"Max Waves", b"MaxWaves"],
++        &[b"Registers Per Thread", b"Register Count"],
++        &[b"Local Memory Size"],
++        &[b"Max Threads", b"Maximum Threads"],
++        &[b"Subgroups per SIMD"],
++        &[b"VALU"],
++        &[b"SALU"],
++        &[b"VMEM"],
++        &[b"SMEM"],
++        &[b"Branches"],
++        &[b"Copies"],
++        &[b"VMEM Clause"],
++        &[b"SMEM Clause"],
++        &[b"Pre-Sched SGPRs"],
++        &[b"Pre-Sched VGPRs"],
++        &[b"Latency"],
++        &[b"Inverse Throughput"],
++    ];
++    names.iter().position(|aliases| aliases.iter().any(|alias| name.eq_ignore_ascii_case(alias)))
++        .map(|index| 1 + index as u64)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn unsupported_capture_preserves_its_reason_and_distinguishes_uncaptured_finals() {
++        let capture = Capture::new(None, 1, None);
++        capture.seen.store(3, Relaxed);
++        capture.heavy.store(1, Relaxed);
++        let snapshot = capture.take();
++        assert!(!snapshot.active);
++        assert_eq!(snapshot.support, 1);
++        assert_eq!(snapshot.created, 3);
++        assert_eq!(snapshot.queried, 0);
++        assert_eq!(snapshot.heavy_uncaptured, 1);
++        assert!(snapshot.samples.is_empty());
++    }
++
++    #[test]
++    fn implausible_local_memory_is_omitted_without_reinterpreting_the_value() {
++        assert!(invalid_statistic(11, 16u64 << 32));
++        assert!(!invalid_statistic(11, 4u64 << 30));
++        assert!(!invalid_statistic(11, 16));
++        assert!(!invalid_statistic(2, 16u64 << 32));
++    }
++
++    #[test]
++    fn driver_hash_and_arbitrary_statistic_names_are_not_reported() {
++        assert_eq!(code(b"driverhash"), None);
++        assert_eq!(code(b"binary size"), Some(2));
++        assert_eq!(code(b"Local Memory Size"), Some(11));
++        assert_eq!(code(b"Scratch Bytes Per Wave"), Some(8));
++        assert_eq!(code(b"Subgroups per SIMD"), Some(13));
++        assert_eq!(code(b"VMEM Clause"), Some(20));
++        assert_eq!(code(b"Inverse Throughput"), Some(25));
++    }
++
++    #[test]
++    fn output_budget_omits_whole_finals_instead_of_reporting_a_prefix() {
++        let mut output = PipelineStatistics { output_rows: MAX_OUTPUT_ROWS - 2, ..Default::default() };
++        let sample = |executable| PipelineExecutableSample {
++            pipeline: 1, class: 1, executable, stages: 0, subgroup_size: 0, statistics: Vec::new(),
++            isa_status: IsaStatus::Unavailable as u64, isa_instructions: 0,
++        };
++        output.keep_final(vec![sample(0), sample(1)]);
++        assert_eq!(output.omitted, 1);
++        assert!(output.samples.is_empty());
++        output.keep_final(vec![sample(0)]);
++        assert_eq!(output.samples.len(), 1);
++    }
++
++    #[test]
++    fn the_query_limit_does_not_hide_successful_heavy_finals() {
++        let capture = Capture::new(None, 0, None);
++        capture.queried.store(MAX_PIPELINES + 3, Relaxed);
++        capture.seen.store(MAX_PIPELINES + 4, Relaxed);
++        capture.heavy.store(1, Relaxed);
++        let output = capture.take();
++        assert_eq!(output.queried, MAX_PIPELINES);
++        assert_eq!(output.omitted, 3);
++        assert_eq!(output.created, MAX_PIPELINES + 4);
++        assert_eq!(output.heavy_uncaptured, 1);
++    }
++
++    #[test]
++    fn over_limit_query_never_requests_data() {
++        let result = bounded::<vk::PipelineExecutablePropertiesKHR<'_>>(2, |count, rows| {
++            assert!(rows.is_null());
++            // SAFETY: bounded passes a pointer to its count.
++            unsafe { *count = 3 };
++            vk::Result::SUCCESS
++        });
++        assert!(result.is_none());
++    }
++}

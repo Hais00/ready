@@ -1,0 +1,46 @@
+{
+  "440": {
+    "success": true,
+    "data": {
+      "type": "game",
+      "name": "Team Fortress 2 &amp; Classic",
+      "steam_appid": 440,
+      "is_free": true,
+      "controller_support": "full",
+      "short_description": "Nine distinct classes &mdash; tactical fun.",
+      "about_the_game": "<style>.x{color:red}</style><script>alert(1)</script><p>Nine distinct classes &amp; arenas.</p>",
+      "supported_languages": "English<strong>*</strong>, French<br>German<strong>*</strong><br>*languages with full audio support",
+      "developers": ["Valve", "Valve"],
+      "publishers": ["Valve"],
+      "header_image": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/header.jpg",
+      "background_raw": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/page_bg_raw.jpg",
+      "capsule_imagev5": "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/440/capsule_184x69.jpg",
+      "pc_requirements": {
+        "minimum": "<strong>Minimum:</strong><br><ul><li><strong>Memory:</strong> 512 MB RAM</li><li><strong>Storage:</strong> 15 GB available space</li></ul>"
+      },
+      "mac_requirements": {
+        "minimum": "<strong>Minimum:</strong><br><ul><li><strong>Memory:</strong> 1 GB RAM</li><li><strong>Hard Drive:</strong> 1.5 GiB available space</li></ul>"
+      },
+      "platforms": {
+        "windows": true,
+        "mac": true,
+        "linux": true
+      },
+      "categories": [
+        { "id": 1, "description": "Multi-player" },
+        { "id": 9, "description": "Co-op" }
+      ],
+      "genres": [
+        { "id": "1", "description": "Action" },
+        { "id": "37", "description": "Free To Play" }
+      ],
+      "achievements": {
+        "total": 520
+      },
+      "release_date": {
+        "coming_soon": false,
+        "date": "Oct 10, 2007"
+      }
+    }
+  }
+}

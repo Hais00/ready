@@ -1,0 +1,14 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -1488,7 +1488,11 @@
+         info->maintenance_7_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR;
+         vk_prepend_struct(&info->features2, &info->maintenance_7_features);
+         vk_prepend_struct(&info->properties2, &info->maintenance_7_properties);
++    }
+ 
++    /* Wine converts these for 32-bit programs without initializing the nested properties. */
++    if (vulkan_info->KHR_maintenance7 && sizeof(void *) == 8)
++    {
+         layered_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_PROPERTIES_KHR;
+ 
+         /* assume a potentially single-layered implementation: at some point in the future it might be interesting to go deeper */

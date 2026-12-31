@@ -1,0 +1,203 @@
+Turn on the float modes of x86 only where floats are computed (ARM64EC).
+
+x86-64 code that calls native code (Wine, and Ready's ARM64EC DXVK, vkd3d-proton and NVAPI) wrote FPCR twice per call:
+NEP and AH off for the native code, on again after it. A write that changes FPCR stalls Apple's cores for about 10 ns,
+more than most of these calls take. Now an entry of a compiled unit turns the modes on only if the code after it computes
+floats before it leaves the unit, and only if they are off; leaving for native code writes only if they are on.
+Engine/FEX/tests/float_modes.c compares the results of 46 instructions with Rosetta's and measures a call.
+
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -634,9 +634,24 @@
+   }
+ }
+ 
++void Arm64Emitter::EnterFloatMode(ARMEmitter::Register TmpReg) {
++#ifndef VIXL_SIMULATOR
++  if (!EmitterCTX->HostFeatures.SupportsAFP) {
++    return;
++  }
++  // Reading FPCR costs next to nothing, a write that changes it stalls the core (10 ns on Apple's M4).
++  ARMEmitter::ForwardLabel Done;
++  mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
++  (void)tbnz(TmpReg, 2, &Done); // NEP; it and AH only change together
++  orr(ARMEmitter::Size::i64Bit, TmpReg, TmpReg, (1U << 2) | (1U << 1)); // NEP and AH, see FillSpecialRegs
++  msr(ARMEmitter::SystemRegister::FPCR, TmpReg);
++  (void)Bind(&Done);
++#endif
++}
++
+ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options) {
+ #ifndef VIXL_SIMULATOR
+-  if (EmitterCTX->HostFeatures.SupportsAFP) {
++  if (Options.SetAFP && EmitterCTX->HostFeatures.SupportsAFP) {
+     // Enable AFP features when filling JIT state.
+     mrs(TmpReg, ARMEmitter::SystemRegister::FPCR);
+ 
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -138,12 +138,19 @@
+     // supports FEAT_AFP.
+     bool SetFIZ {};
+ 
++    // Whether to turn on the modes of FEAT_AFP that x86 needs. The entries of ARM64EC leave that to the
++    // code that computes with floats (EnterFloatMode).
++    bool SetAFP {true};
++
+     // Whether or not FillSpecialRegs should load our SVE predicate temporaries
+     // with certain canned values that accelerate some operations. Will (obviously)
+     // not load predicates, even if set to true, on host systems that do not support SVE.
+     bool SetPredRegs {};
+   };
+   void FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Register TmpReg2, const FillSpecialRegsOptions& Options);
++
++  // Turns on the modes of FEAT_AFP that x86 needs, unless they are on. Keeps the flags.
++  void EnterFloatMode(ARMEmitter::Register TmpReg);
+ 
+   // Correlate an ARM register back to an x86 register index.
+   // Returning REG_INVALID if there was no mapping.
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -122,7 +122,9 @@
+ 
+   ldr(REG_CALLRET_SP, STATE_PTR(CpuStateFrame, State.callret_sp));
+ 
+-  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetPredRegs = true});
++  // Most of what runs between two calls of native code computes no float: it copies, takes locks, records commands.
++  // Units that do compute them turn the modes on themselves (Arm64JITCore::EmitEntryPoint).
++  FillSpecialRegs(TMP1, TMP2, {.SetFIZ = false, .SetAFP = false, .SetPredRegs = true});
+ 
+   // As ARM64EC uses this as an entrypoint for both guest calls and host returns, opportunistically try to return
+   // using the call-ret stack to avoid unbalancing it.
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -43,6 +43,7 @@
+ #include <type_traits>
+ #include <unistd.h>
+ #ifdef _WIN32
++#include <array>
+ #include <atomic>
+ #else
+ #include <FEXHeaderUtils/Syscalls.h>
+@@ -829,7 +830,59 @@
+ #endif
+ }
+ 
+-void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
++#ifdef ARCHITECTURE_arm64ec
++// Native code runs without the modes of FEAT_AFP that x86 needs, and entering the JIT from there does not turn them on.
++// Fills FloatBlocks with the blocks that compute floats before they leave the unit, themselves or through a jump: the
++// entries of those turn the modes on. Writing FPCR on every return of a native call would cost more than most calls.
++void Arm64JITCore::FindFloatBlocks() {
++  // By name, so that no operation is forgotten: these prefixes hold every one that computes, compares or converts floats
++  // (and a few that do not). Loads, moves, shuffles and integer vectors work the same in both modes.
++  static const auto Floats = [] {
++    std::array<bool, IR::IROps::OP_LAST + 1> Result {};
++    for (size_t Op = 0; Op < Result.size(); ++Op) {
++      const auto Name = IR::GetName(static_cast<IR::IROps>(Op));
++      for (std::string_view Prefix : {"VF", "VSToF", "VBFCVT", "Vector_", "Float_", "FCmp", "F64", "F80"}) {
++        Result[Op] |= Name.starts_with(Prefix);
++      }
++    }
++    return Result;
++  }();
++
++  FloatBlocks.assign(IR->GetHeader()->BlockCount, false);
++  FloatJumps.clear();
++  if (!CTX->HostFeatures.SupportsAFP) {
++    return;
++  }
++  const auto BlockID = [this](IR::OrderedNodeWrapper Target) {
++    return IR->GetOp<IR::IROp_CodeBlock>(Target)->ID;
++  };
++  bool Changed = false;
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    const auto ID = BlockHeader->CW<IR::IROp_CodeBlock>()->ID;
++    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      if (Floats[IROp->Op] || (IROp->Op == IR::OP_SELECT && IsFPR(IROp->C<IR::IROp_Select>()->Cmp1))) {
++        FloatBlocks[ID] = Changed = true;
++      } else if (IROp->Op == IR::OP_JUMP) {
++        FloatJumps.emplace_back(ID, BlockID(IROp->C<IR::IROp_Jump>()->TargetBlock));
++      } else if (IROp->Op == IR::OP_CONDJUMP) {
++        FloatJumps.emplace_back(ID, BlockID(IROp->C<IR::IROp_CondJump>()->TrueBlock));
++        FloatJumps.emplace_back(ID, BlockID(IROp->C<IR::IROp_CondJump>()->FalseBlock));
++      }
++    }
++  }
++  while (Changed) {
++    Changed = false;
++    // Backwards: most jumps go forwards, so one round reaches nearly everything.
++    for (auto Jump = FloatJumps.rbegin(); Jump != FloatJumps.rend(); ++Jump) {
++      if (FloatBlocks[Jump->second] && !FloatBlocks[Jump->first]) {
++        FloatBlocks[Jump->first] = Changed = true;
++      }
++    }
++  }
++}
++#endif
++
++void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool Floats) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+   adr_OrRestart(TMP1, &HeaderLabel);
+@@ -839,6 +892,10 @@
+     EmitTFCheck();
+   }
+ 
++  if (Floats) {
++    EnterFloatMode(TMP1);
++  }
++
+   if (SpillSlots) {
+     const auto TotalSpillSlotsSize = SpillSlots * MaxSpillSlotSize;
+ 
+@@ -891,6 +948,9 @@
+   this->IR = IR;
+   RequiresFarARM64Jumps = false;
+   SSANodeMultiplier = 24;
++#ifdef ARCHITECTURE_arm64ec
++  FindFloatBlocks();
++#endif
+ 
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
+@@ -1004,7 +1064,7 @@
+         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+         DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
+ 
+-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
++        EmitEntryPoint(JITCodeHeaderLabel, CheckTF, BlockIROp->ID < FloatBlocks.size() && FloatBlocks[BlockIROp->ID]);
+       }
+ 
+       if (PendingCallReturnTargetLabel) {
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -655,7 +655,12 @@
+ 
+   void EmitSuspendInterruptCheck();
+ 
+-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
++  // Floats: turn on the float modes of x86 first (Arm64Emitter::EnterFloatMode).
++  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool Floats);
++  // ARM64EC only, empty elsewhere: the blocks of the unit being compiled that lead to floats, by ID; and its jumps.
++  void FindFloatBlocks();
++  fextl::vector<bool> FloatBlocks;
++  fextl::vector<std::pair<uint32_t, uint32_t>> FloatJumps;
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+ 
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -56,9 +56,12 @@
+ .global ExitFunctionEC
+ ExitFunctionEC:
+   // Clear any the AFP NEP and AH bits in FPCR as native code won't expect their behaviour.
++  // They are set only after code that computed floats, and writing FPCR costs much more than reading it.
+   mrs x17, fpcr
++  tbz x17, #2, 1f // NEP
+   and x17, x17, #~6 // NEP + AH
+   msr fpcr, x17
++1:
+   ldr x17, [x18, #0x1788] // TEB->ChpeV2CpuAreaInfo
+   strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
+   ldr x17, [x17, #0x20] // ChpeV2CpuAreaInfo->SuspendDoorbell

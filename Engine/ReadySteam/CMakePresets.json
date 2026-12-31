@@ -1,0 +1,196 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_CXX_STANDARD": "20",
+        "CMAKE_CXX_STANDARD_REQUIRED": "ON",
+        "CMAKE_CXX_EXTENSIONS": "OFF",
+        "CMAKE_POSITION_INDEPENDENT_CODE": "ON",
+        "CMAKE_IGNORE_PREFIX_PATH": "/opt/homebrew;/usr/local;/opt/local",
+        "CMAKE_IGNORE_PATH": "/opt/homebrew;/usr/local;/opt/local",
+        "CMAKE_FIND_USE_PACKAGE_REGISTRY": "OFF",
+        "CMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY": "OFF"
+      }
+    },
+    {
+      "name": "darwin-base",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "/usr/bin/clang",
+        "CMAKE_CXX_COMPILER": "/usr/bin/clang++",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "14.0",
+        "CMAKE_FIND_FRAMEWORK": "LAST"
+      }
+    },
+    {
+      "name": "darwin-arm64",
+      "displayName": "macOS ARM64 (Apple Silicon)",
+      "inherits": "darwin-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/darwin-arm64",
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "READY_STEAM_PRESET_NAME": "darwin-arm64",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/darwin-arm64"
+      }
+    },
+    {
+      "name": "darwin-x86_64",
+      "displayName": "macOS x86-64 (Rosetta)",
+      "inherits": "darwin-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/darwin-x86_64",
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "READY_STEAM_PRESET_NAME": "darwin-x86_64",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/darwin-x86_64"
+      }
+    },
+    {
+      "name": "windows-base",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_SYSTEM_NAME": "Windows",
+        "READY_STEAM_BUILD_TESTS": "OFF",
+        "READY_STEAM_BUILD_CLI": "OFF",
+        "READY_STEAM_BUILD_HOST": "ON"
+      }
+    },
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x86-64 (llvm-mingw static PE)",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/windows-x64",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "AMD64",
+        "CMAKE_C_COMPILER": "x86_64-w64-mingw32-clang",
+        "CMAKE_CXX_COMPILER": "x86_64-w64-mingw32-clang++",
+        "CMAKE_RC_COMPILER": "x86_64-w64-mingw32-windres",
+        "READY_STEAM_PRESET_NAME": "windows-x64",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/windows-x64"
+      }
+    },
+    {
+      "name": "windows-x86",
+      "displayName": "Windows x86 32-bit (llvm-mingw static PE)",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/windows-x86",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "X86",
+        "CMAKE_C_COMPILER": "i686-w64-mingw32-clang",
+        "CMAKE_CXX_COMPILER": "i686-w64-mingw32-clang++",
+        "CMAKE_RC_COMPILER": "i686-w64-mingw32-windres",
+        "READY_STEAM_PRESET_NAME": "windows-x86",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/windows-x86"
+      }
+    },
+    {
+      "name": "windows-arm64",
+      "displayName": "Windows ARM64 (llvm-mingw static PE)",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/windows-arm64",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "ARM64",
+        "CMAKE_C_COMPILER": "aarch64-w64-mingw32-clang",
+        "CMAKE_CXX_COMPILER": "aarch64-w64-mingw32-clang++",
+        "CMAKE_RC_COMPILER": "aarch64-w64-mingw32-windres",
+        "READY_STEAM_PRESET_NAME": "windows-arm64",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/windows-arm64"
+      }
+    },
+    {
+      "name": "windows-arm64ec",
+      "displayName": "Windows ARM64EC (llvm-mingw static PE)",
+      "inherits": "windows-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/windows-arm64ec",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "ARM64EC",
+        "CMAKE_C_COMPILER": "arm64ec-w64-mingw32-clang",
+        "CMAKE_CXX_COMPILER": "arm64ec-w64-mingw32-clang++",
+        "CMAKE_RC_COMPILER": "arm64ec-w64-mingw32-windres",
+        "READY_STEAM_PRESET_NAME": "windows-arm64ec",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/windows-arm64ec"
+      }
+    },
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_SYSTEM_NAME": "Linux",
+        "READY_STEAM_BUILD_HOST": "ON"
+      }
+    },
+    {
+      "name": "linux-x86_64",
+      "displayName": "Linux x86-64",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/linux-x86_64",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "x86_64",
+        "READY_STEAM_PRESET_NAME": "linux-x86_64",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/linux-x86_64"
+      }
+    },
+    {
+      "name": "linux-aarch64",
+      "displayName": "Linux AArch64",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/../../Build/ReadySteam/linux-aarch64",
+      "cacheVariables": {
+        "CMAKE_SYSTEM_PROCESSOR": "aarch64",
+        "READY_STEAM_PRESET_NAME": "linux-aarch64",
+        "READY_STEAM_DEPS_DIR": "${sourceDir}/../../Build/ReadySteamDeps/linux-aarch64"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "darwin-arm64", "configurePreset": "darwin-arm64" },
+    { "name": "darwin-x86_64", "configurePreset": "darwin-x86_64" },
+    { "name": "windows-x64", "configurePreset": "windows-x64" },
+    { "name": "windows-x86", "configurePreset": "windows-x86" },
+    { "name": "windows-arm64", "configurePreset": "windows-arm64" },
+    { "name": "windows-arm64ec", "configurePreset": "windows-arm64ec" },
+    { "name": "linux-x86_64", "configurePreset": "linux-x86_64" },
+    { "name": "linux-aarch64", "configurePreset": "linux-aarch64" }
+  ],
+  "testPresets": [
+    {
+      "name": "darwin-arm64",
+      "configurePreset": "darwin-arm64",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "darwin-x86_64",
+      "configurePreset": "darwin-x86_64",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-x86_64",
+      "configurePreset": "linux-x86_64",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "linux-aarch64",
+      "configurePreset": "linux-aarch64",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

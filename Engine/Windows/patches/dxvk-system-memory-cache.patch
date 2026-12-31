@@ -1,0 +1,24 @@
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 5f490b58..2c290a48 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1353,8 +1353,17 @@ namespace dxvk {
+     if (bufferUsage & ~m_globalBufferUsageFlags)
+       memoryTypeMask = findGlobalBufferMemoryTypeMask(bufferUsage);
+ 
+-    memoryTypeMask &= getMemoryTypeMask(properties);
+-    return DxvkLocalAllocationCache(this, memoryTypeMask);
++    uint32_t cacheTypeMask = memoryTypeMask & getMemoryTypeMask(properties);
++
++    // Without host-visible video memory, createBufferResource takes system
++    // memory instead. Cache the type that it takes, or each discard of a
++    // buffer locks the allocator twice and finds nothing the first time.
++    if (!cacheTypeMask) {
++      cacheTypeMask = memoryTypeMask & getMemoryTypeMask(properties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++      cacheTypeMask &= -cacheTypeMask;
++    }
++
++    return DxvkLocalAllocationCache(this, cacheTypeMask);
+   }
+ 
+ 

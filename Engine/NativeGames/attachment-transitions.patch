@@ -1,0 +1,445 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2933,6 +2933,18 @@
+             let run = self.blit_run.take().expect("a terminal buffer run");
+             crate::blit::record_terminal_buffer_run(&core, self, *run);
+         }
++        let mut named = InlineBarriers::new();
++        // Keep a separate home barrier wherever a copy-back, late synchronize, presentation,
++        // feedback move or host/event visibility could observe it.
++        let pass_homed = moves.is_empty()
++            && self.open_pass.is_some()
++            && self.loops.is_empty()
++            && self.blit_run.is_none()
++            && self.gpu.late.is_none()
++            && !self.overs_ahead()
++            && !self.host_written
++            && self.last().signals.is_empty()
++            && self.end_open_pass_in_segment(&mut named);
+         self.settle_pass();
+         debug_assert!(
+             !self.loops.unread(),
+@@ -2979,12 +2991,13 @@
+                 // move to the present layout makes no later command wait, so a barrier with one
+                 // orders memory; so does one with nothing to name, as a later command still runs
+                 // after this segment's reads.
+-                let mut named = InlineBarriers::new();
+-                let alone = !host
+-                    && back.is_empty()
+-                    && moves.is_empty()
+-                    && self.unordered.barriers(moves, &mut named)
+-                    && !named.is_empty();
++                debug_assert!(!pass_homed || (!host && back.is_empty() && moves.is_empty()));
++                let alone = pass_homed
++                    || (!host
++                        && back.is_empty()
++                        && moves.is_empty()
++                        && self.unordered.barriers(moves, &mut named)
++                        && !named.is_empty());
+                 let (reach, images) = match alone {
+                     true => (None, named.as_slice()),
+                     false if host => (Some(Reach::Host), moves),
+--- a/crates/metal2vulkan-runtime/src/joined.rs
++++ b/crates/metal2vulkan-runtime/src/joined.rs
+@@ -40,6 +40,7 @@
+ use crate::over::Reached;
+ use crate::pass::{Pass, RenderPassDescriptor};
+ use crate::render::RenderPipelineState;
++use crate::render_encoder::InlineBarriers;
+ use crate::texture::{TextureInner, TextureObject};
+ use crate::times;
+ use crate::unordered::Early;
+@@ -422,19 +423,26 @@
+     #[inline]
+     pub(crate) fn end_open_pass(&mut self) {
+         if let Some(open) = self.open_pass.take() {
+-            self.end_pass(open);
++            self.end_pass(open, None);
+         }
+     }
+ 
++    /// Ends the open rendering and, where its home moves can order the segment's end, puts
++    /// the barriers for that end in `named`. The caller must record them before any other command.
++    pub(crate) fn end_open_pass_in_segment(&mut self, named: &mut InlineBarriers) -> bool {
++        (self.open_pass.take()).is_some_and(|open| self.end_pass(open, Some(named)))
++    }
++
+     #[cold]
+     #[inline(never)]
+-    fn end_pass(&mut self, open: OpenPass) {
++    fn end_pass(&mut self, open: OpenPass, at_end: Option<&mut InlineBarriers>) -> bool {
+         let OpenPass {
+             mut pass, command, ..
+         } = open;
+-        crate::render_encoder::end_open(self, &pass, command);
++        let deferred = crate::render_encoder::end_open(self, &pass, command, at_end);
+         pass.clear();
+         self.gpu_kept().pass = Some(pass);
++        deferred
+     }
+ 
+     /// The rendering left open, for the render encoder `d` describes, where it goes on in it: `d`
+@@ -442,7 +450,10 @@
+     /// for nothing a rendering's begin or end records; and no signal came between. It is counted
+     /// ([`Metrics::renderings_joined`](crate::Metrics::renderings_joined)).
+     pub(crate) fn rejoin(&mut self, d: &RenderPassDescriptor) -> Option<OpenPass> {
+-        let goes_on = (self.open_pass.as_ref()).is_some_and(|open| open.pass.goes_on(d));
++        let goes_on = self
++            .open_pass
++            .as_ref()
++            .is_some_and(|open| open.pass.goes_on(d, !open.state.pass_drew));
+         if !goes_on
+             || self.opens_command_buffer()
+             || self.owed().is_some()
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -51,7 +51,7 @@
+ use crate::floor::DriverBug;
+ use crate::ring::Reserved;
+ use crate::texture::{
+-    barrier_layers, Attachment, AttachmentView, OverCopy, ResolveCopy, ResolvedDepth, Texture,
++    barrier_layers, Attachment, AttachmentView, OverCopy, ResolveCopy, ResolvedDepth, StorageMode, Texture,
+     TextureObject,
+ };
+ use crate::Device;
+@@ -1293,8 +1293,9 @@
+     /// Whether the pass `d` describes goes on in a rendering of this one, which stored each
+     /// attachment ([`left_open`](Self::left_open)): it has the same attachments, each at the same
+     /// level and slice, loads each or does not care for it, renders the same area and layers in
+-    /// the same OpenGL mode, and resolves nothing.
+-    pub(crate) fn goes_on(&self, d: &RenderPassDescriptor) -> bool {
++    /// the same OpenGL mode, and resolves nothing. An identical clear can also continue a
++    /// rendering with one privately owned color attachment where no draw has run since its clear.
++    pub(crate) fn goes_on(&self, d: &RenderPassDescriptor, no_draws: bool) -> bool {
+         let layers = d.render_target_array_length.max(1);
+         let same = |texture: &Option<Texture>, t: Option<&Target>, [level, slice]: [u32; 2]| match (
+             texture, t,
+@@ -1308,6 +1309,22 @@
+                     && t.attachment.layer == layer + slice
+             }
+             _ => false,
++        };
++        let repeated_clear = |c: &RenderPassColorAttachmentDescriptor, t: &Target| {
++            no_draws
++                && self.colors.len() == 1
++                && self.layers == 1
++                && self.depth.is_none()
++                && self.stencil.is_none()
++                && t.moves()
++                && t.store == vk::AttachmentStoreOp::STORE
++                && t.texture.descriptor().storage_mode == StorageMode::Private
++                && t.texture.memory_alone()
++                && t.texture.copied_over().is_none()
++                && t.texture.descriptor().pixel_format == PixelFormat::RGBA8Unorm
++                && matches!(t.texture.emulation(), FormatEmulation::Direct)
++                && t.attachment.word.is_none()
++                && t.clear_color().is_some_and(|value| same_direct_clear(c, value))
+         };
+         // Its load writes nothing, and its store is a store alone.
+         let keeps = |load, store, resolve: &Option<Texture>| {
+@@ -1326,7 +1343,8 @@
+             && colors.iter().zip(&self.colors).all(|(c, target)| {
+                 same(&c.texture, target.as_ref(), [c.level, c.slice])
+                     && (c.texture.is_none()
+-                        || keeps(c.load_action, c.store_action, &c.resolve_texture))
++                        || keeps(c.load_action, c.store_action, &c.resolve_texture)
++                        || target.as_ref().is_some_and(|t| repeated_clear(c, t)))
+             })
+             && past.iter().all(|c| c.texture.is_none())
+             && same(&z.texture, self.depth.as_ref(), [z.level, z.slice])
+@@ -2716,6 +2734,45 @@
+     (s * 255.0).round_ties_even().clamp(0.0, 255.0) as u32
+ }
+ 
++/// The second descriptor requests the same direct normalized color as the first load.
++fn same_direct_clear(c: &RenderPassColorAttachmentDescriptor, prior: vk::ClearColorValue) -> bool {
++    if c.load_action != LoadAction::Clear
++        || c.store_action != StoreAction::Store
++        || c.resolve_texture.is_some()
++    {
++        return false;
++    }
++    let Some(next) = clear_color(PixelFormat::RGBA8Unorm, FormatEmulation::Direct, c.clear_color)
++    else {
++        return false;
++    };
++    // SAFETY: both values are direct normalized RGBA8 clears written as float lanes.
++    unsafe { prior.float32.map(f32::to_bits) == next.float32.map(f32::to_bits) }
++}
++
++#[cfg(test)]
++#[test]
++fn an_identical_direct_clear_requires_a_store_and_the_same_values() {
++    let mut c = RenderPassColorAttachmentDescriptor {
++        load_action: LoadAction::Clear,
++        store_action: StoreAction::Store,
++        clear_color: ClearColor {
++            red: 1.0,
++            green: 0.0,
++            blue: 0.0,
++            alpha: 1.0,
++        },
++        ..Default::default()
++    };
++    let prior = vk::ClearColorValue { float32: [1.0, 0.0, 0.0, 1.0] };
++    assert!(same_direct_clear(&c, prior));
++    c.clear_color.green = 1.0;
++    assert!(!same_direct_clear(&c, prior));
++    c.clear_color.green = 0.0;
++    c.store_action = StoreAction::DontCare;
++    assert!(!same_direct_clear(&c, prior));
++}
++
+ /// The Vulkan clear value of `color` for a color attachment of `pf` held as `emulation`: an
+ /// integer channel's value truncated toward zero and saturated to its range, NaN 0; any other
+ /// channel's as a `float`, in the image's channels: a rotated format's, and `A8Unorm`'s held in
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -11252,8 +11252,15 @@
+ }
+ 
+ /// Ends the rendering of `pass` in `command` that its encoder's end left open (`crate::joined`), as
+-/// that end does every other.
+-pub(crate) fn end_open(building: &mut Building, pass: &Pass, command: vk::CommandBuffer) {
++/// that end does every other. Where the segment's end is next, its caller may supply `at_end`
++/// for the home moves. True where those moves, with any earlier renderings' writes, order the
++/// whole segment and the caller records them in its closing barrier.
++pub(crate) fn end_open(
++    building: &mut Building,
++    pass: &Pass,
++    command: vk::CommandBuffer,
++    at_end: Option<&mut InlineBarriers>,
++) -> bool {
+     let core = Arc::clone(building.device.core());
+     let mut back = InlineBarriers::new();
+     for t in pass.targets() {
+@@ -11268,7 +11275,23 @@
+         loop_ends(&core, building, command);
+         pass.end(&core.device, command);
+     }
++    if let Some(named) = at_end {
++        // A layout transition can write memory through the image. An alias could need those
++        // writes made visible through another resource by a barrier after the move. Keep the
++        // existing order for any moving image whose memory may be shared or externally reached.
++        let own_colors = !back.is_empty()
++            && pass.targets().filter(|t| t.moves()).all(|t| {
++                t.attachment.aspects == vk::ImageAspectFlags::COLOR && t.texture.memory_alone()
++            });
++        if own_colors && building.unordered().barriers(back.as_slice(), named) {
++            building.count_by(Metric::HomeMoves, home_moves(back.as_slice()));
++            return true;
++        }
++        // `barriers` may have filled part of the list before discovering it needs memory reach.
++        *named = InlineBarriers::new();
++    }
+     ended(building, command, &back);
++    false
+ }
+ 
+ /// Notes in `unordered` that the pass being encoded reads `texture`, its second plane too, and
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2373,8 +2373,8 @@
+     /// in its cause: textures' moves home in an upload, a replace and a read of a texture's image
+     /// through the staging region (each a barrier away from home and one back) and each upload's
+     /// end, all upload barriers; a command buffer's blit between two textures, two blit barriers;
+-    /// a pass that renders a texture whose home is the shader-read layout, its start and its move
+-    /// home; and the segment's end. Counted against the barrier commands the device's table saw.
++    /// a pass that renders a texture whose home is the shader-read layout, its start and the
++    /// segment's end that moves it home. Counted against the barrier commands the device's table saw.
+     /// Under unified image layouts the texture is at home in the general layout, which the pass
+     /// renders it in: it moves nothing, so its end records no barrier, owing the segment's end
+     /// the order (`floor::Capabilities::unified_layouts`).
+@@ -2421,6 +2421,12 @@
+             color.texture = Some(target.clone());
+             color.load_action = LoadAction::Clear;
+             color.store_action = StoreAction::Store;
++            color.clear_color = ClearColor {
++                red: 1.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
+             let encoder = (command_buffer.render_command_encoder(&pass))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             encoder.end_encoding();
+@@ -2429,10 +2435,10 @@
+             assert_eq!(read, written, "{name}: the bytes through the copy");
+             let after = (device.counters().metrics(), barriers(handle));
+             let recorded = after.1 - before.1;
+-            // At least: a move home, two for the replace, an upload's end, two for the blit, two
+-            // for the pass (none under unified image layouts, where it moves nothing after the
+-            // blit's last barrier), the segment's end, two for the read and its upload's end.
+-            let least = if unified { 10 } else { 12 };
++            // At least: a move home, two for the replace, an upload's end, two for the blit, one
++            // for the pass start without unified layouts, the segment's end that also moves the
++            // target home, two for the read and its upload's end.
++            let least = if unified { 10 } else { 11 };
+             assert!(
+                 recorded >= least,
+                 "{name}: {recorded} barrier commands recorded"
+@@ -2453,12 +2459,13 @@
+             );
+             let uploads = grown[5];
+             assert!(uploads >= 6, "{name}: {uploads} upload barriers");
+-            let pass_home = u64::from(!unified);
+             assert_eq!(
+                 grown,
+-                [pass_home, pass_home, 2, 0, 1, uploads, 0],
++                [u64::from(!unified), 0, 2, 0, 1, uploads, 0],
+                 "{name}: pass start, pass home, blit, dispatch hazard, segment end, upload, other"
+             );
++            let bytes = [255, 0, 0, 255].repeat((WIDTH * HEIGHT) as usize);
++            assert_eq!(texels_of(&target, 0, 0, bytes.len()), bytes, "{name}: the clear");
+             println!(
+                 "layouts: {name}: {recorded} barriers recorded, each counted in its cause: \
+                  {grown:?}"
+@@ -2466,6 +2473,132 @@
+         });
+     }
+ 
++    #[test]
++    fn an_open_pass_moves_home_before_a_following_copy_or_signal() {
++        let _recording = Recording::start();
++        each_device(|name, _, device| {
++            let unified = device.core().capabilities.unified_layouts;
++            let first = IndexClass::Texture.range().start;
++            device.grant_indices(IndexClass::Texture, first, 2)
++                .expect("a grant");
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
++            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++            let target = device.new_texture(&d, Some(first)).expect("an attachment");
++            let out = device.new_texture(&d, Some(first + 1)).expect("an image");
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut pass = RenderPassDescriptor::default();
++            let color = &mut pass.color_attachments[0];
++            color.texture = Some(target.clone());
++            color.load_action = LoadAction::Clear;
++            color.store_action = StoreAction::Store;
++            color.clear_color = ClearColor {
++                red: 1.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
++            let at = TexturePlace::default();
++            let size = [WIDTH, HEIGHT, 1];
++            let bytes = [255, 0, 0, 255].repeat((WIDTH * HEIGHT) as usize);
++            for signal in [false, true] {
++                let event = device.new_event().expect("an event");
++                let before = device.counters().metrics();
++                let cb = queue.command_buffer().expect("a command buffer");
++                cb.render_command_encoder(&pass)
++                    .expect("a pass")
++                    .end_encoding();
++                if signal {
++                    cb.encode_signal_event(&event, 1).expect("a signal");
++                } else {
++                    let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++                    blit.copy_from_texture(&target, at, size, &out, at)
++                        .expect("a copy");
++                    blit.end_encoding();
++                }
++                ran(name, &cb);
++                let after = device.counters().metrics();
++                assert_eq!(
++                    after.pass_home_barriers - before.pass_home_barriers,
++                    u64::from(!unified),
++                    "{name}: signal={signal}"
++                );
++                let read = if signal { &target } else { &out };
++                assert_eq!(
++                    texels_of(read, 0, 0, bytes.len()),
++                    bytes,
++                    "{name}: signal={signal}"
++                );
++            }
++        });
++    }
++
++    #[test]
++    fn repeated_private_color_clear_skips_intermediate_layout_moves_even_with_marks() {
++        let _recording = Recording::start();
++        each_device(|name, _, device| {
++            let first = IndexClass::Texture.range().start;
++            device.grant_indices(IndexClass::Texture, first, 1)
++                .expect("a grant");
++            let mut d =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
++            d.storage_mode = StorageMode::Private;
++            d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++            let target = device.new_texture(&d, Some(first)).expect("an attachment");
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut pass = RenderPassDescriptor::default();
++            let color = &mut pass.color_attachments[0];
++            color.texture = Some(target.clone());
++            color.load_action = LoadAction::Clear;
++            color.store_action = StoreAction::Store;
++            color.clear_color = ClearColor {
++                red: 1.0,
++                green: 0.0,
++                blue: 0.0,
++                alpha: 1.0,
++            };
++            let mut checked = crate::pass::Pass::default();
++            checked.check(device.core(), &pass).expect("a checked pass");
++            let moving = checked.targets().any(|target| target.moves());
++            for (marks, same) in [(false, true), (true, true), (false, false)] {
++                let mut next = pass.clone();
++                if !same {
++                    next.color_attachments[0].clear_color.red = 0.0;
++                    next.color_attachments[0].clear_color.green = 1.0;
++                }
++                let before = device.counters().metrics();
++                let cb = queue.command_buffer().expect("a command buffer");
++                let armed = marks && cb.ready_arm();
++                cb.render_command_encoder(&pass)
++                    .expect("the first clear")
++                    .end_encoding();
++                let marked = armed && cb.ready_mark();
++                cb.render_command_encoder(&next)
++                    .expect("the second clear")
++                    .end_encoding();
++                if marked {
++                    assert!(cb.ready_mark(), "{name}: mark after the second clear");
++                }
++                ran(name, &cb);
++                let after = device.counters().metrics();
++                assert_eq!(
++                    after.renderings_joined - before.renderings_joined,
++                    u64::from(moving && same),
++                    "{name}: marks={marks}, same={same}"
++                );
++                let moves = 2 * u64::from(moving) * if same { 1 } else { 2 };
++                assert_eq!(
++                    after.home_moves - before.home_moves,
++                    moves,
++                    "{name}: marks={marks}, same={same}"
++                );
++                let pixel = if same { [255, 0, 0, 255] } else { [0, 255, 0, 255] };
++                let bytes = pixel.repeat((WIDTH * HEIGHT) as usize);
++                assert_eq!(texels_of(&target, 0, 0, bytes.len()), bytes, "{name}");
++            }
++        });
++    }
++
+     /// Every image barrier rt records that moves an image out of its home layout or back is
+     /// counted in [`crate::Metrics::home_moves`], and no other: new textures of shader-read usage
+     /// (a replace's destination, a blit's two sides, a mipmap chain's texture) and a target of
+@@ -2655,12 +2788,12 @@
+             // At least two for the replace, the last copy of its upload, that upload's end and the
+             // read's.
+             assert!(submit >= 4, "{name}: {submit} submit barriers");
+-            // At least two for the blit, two for the pass (none under unified image layouts, where
+-            // the target moves nothing), the segment's end and two for the read.
++            // At least two for the blit, the pass start without unified image layouts, the
++            // segment's end (including any move home) and two for the read.
+             let least = if device.core().capabilities.unified_layouts {
+                 5
+             } else {
+-                7
++                6
+             };
+             assert!(
+                 all - submit >= least,

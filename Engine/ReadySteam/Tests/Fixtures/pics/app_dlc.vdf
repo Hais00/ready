@@ -1,0 +1,48 @@
+"appinfo"
+{
+	"appid"		"500"
+	"common"
+	{
+		"name"		"Base Game With DLC"
+		"type"		"Game"
+		"oslist"		"windows"
+	}
+	"depots"
+	{
+		"501"
+		{
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"700000000000000001"
+					"size"		"1000000"
+					"download"		"500000"
+				}
+			}
+		}
+		"502"
+		{
+			"dlcappid"		"509"
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"700000000000000002"
+					"size"		"2000000"
+					"download"		"1000000"
+				}
+			}
+		}
+	}
+}

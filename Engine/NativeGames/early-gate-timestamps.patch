@@ -1,0 +1,607 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -4210,7 +4210,12 @@
+         lookup: crate::bound::ViewLookup<'_>,
+     ) -> Result<crate::bound::SetUse, Error> {
+         use crate::bound::SetUse;
+-        let crate::bound::ViewLookup { size, descriptors, same, .. } = lookup;
++        let crate::bound::ViewLookup {
++            size,
++            descriptors,
++            same,
++            ..
++        } = lookup;
+         if same && self.views.is_bound() {
+             return Ok(SetUse::Current);
+         }
+@@ -4231,9 +4236,13 @@
+                 };
+                 self.tally.count(Metric::RingWrites);
+                 self.tally.count_by(Metric::DescriptorBytesWritten, written);
+-                self.tally.count_by(Metric::BufferDescriptorSlotsWritten, descriptors.len() as u64);
++                self.tally.count_by(
++                    Metric::BufferDescriptorSlotsWritten,
++                    descriptors.len() as u64,
++                );
+                 if skipped != 0 {
+-                    self.tally.count_by(Metric::BufferDescriptorSerializationsSkipped, skipped);
++                    self.tally
++                        .count_by(Metric::BufferDescriptorSerializationsSkipped, skipped);
+                 }
+                 let region = (placed.address - placed.offset, placed.offset);
+                 self.views.wrote_region(lookup, region);
+@@ -5834,6 +5843,11 @@
+         }
+     }
+     core.pool.ended();
++    if error.is_none() {
++        if let Some(early) = &core.early {
++            early.collect_gate(core);
++        }
++    }
+     let diagnostics = gpu.ready.take().and_then(|ready| {
+         // The successful retirement observed all the GPU work. A lost or partially withdrawn
+         // command buffer leaves the dedicated pool in the device's teardown list without read,
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -641,6 +641,9 @@
+     /// For tests of the lane: compare at each submission what the host wrote with what was
+     /// announced ([`Metrics::early_unannounced`](crate::Metrics::early_unannounced)). Slow.
+     pub early_check: bool,
++    /// Sample the GPU interval across some main-queue waits for a separate early-copy queue.
++    /// Adds timestamp-only submit infos without adding a synchronization dependency.
++    pub early_gate_timing: bool,
+     /// No Metal counterpart: whether the render states of a vertex descriptor read their
+     /// attributes in the shader, through pushed addresses, in place of Vulkan's vertex input.
+     ///
+@@ -1050,8 +1053,13 @@
+             // SAFETY: the device was made with each of the plan's queues.
+             let beside = (plan.beside)
+                 .map(|(family, index)| unsafe { device.get_device_queue(family, index) });
++            let gate = options.early_gate_timing
++                && queue_family.timestamp_valid_bits != 0
++                && plan
++                    .beside
++                    .is_some_and(|(other, index)| other != family || index != 0);
+             let family = plan.beside.map_or(family, |(family, _)| family);
+-            Arc::new(Lane::new(beside, family, options.early_check))
++            Arc::new(Lane::new(beside, family, options.early_check, gate))
+         });
+         let ticks = Ticks::new(
+             properties.limits.timestamp_period,
+diff --git a/crates/metal2vulkan-runtime/src/early.rs b/crates/metal2vulkan-runtime/src/early.rs
+--- a/crates/metal2vulkan-runtime/src/early.rs
++++ b/crates/metal2vulkan-runtime/src/early.rs
+@@ -46,9 +46,11 @@
+ use crate::complete::timeline;
+ use crate::counters::Metric;
+ use crate::device::{lock, Core, Device};
++use crate::early_gate::{EarlyGateDrain, Monitor, STRIDE};
+ use crate::error::{Error, Refusal};
+ use crate::memory::Mapping;
+-use crate::submit::{at_all, vk_submit, Info};
++use crate::submit::{at_all, short_of_memory, vk_submit, Info};
++use crate::times::host_time;
+ 
+ /// Whether a device takes the lane ([`DeviceOptions::early`](crate::DeviceOptions::early)).
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+@@ -236,10 +238,11 @@
+     pending: Mutex<Pending>,
+     flight: Mutex<Flight>,
+     shadow: Option<Mutex<Shadow>>,
++    gate: Option<Box<Monitor>>,
+ }
+ 
+ impl Lane {
+-    pub(crate) fn new(beside: Option<vk::Queue>, family: u32, check: bool) -> Lane {
++    pub(crate) fn new(beside: Option<vk::Queue>, family: u32, check: bool, gate: bool) -> Lane {
+         Lane {
+             beside,
+             family,
+@@ -249,6 +252,7 @@
+             pending: Mutex::default(),
+             flight: Mutex::default(),
+             shadow: check.then(Mutex::default),
++            gate: gate.then(|| Box::new(Monitor::default())),
+         }
+     }
+ 
+@@ -344,12 +348,22 @@
+             self.ready.store(false, Ordering::Relaxed);
+         }
+         let value = flight.last + 1;
+-        let command = match flight.taken.is_empty() {
+-            true => None,
++        let sampling = self.gate.as_ref().filter(|_| {
++            self.beside.is_some()
++                && !flight.taken.is_empty()
++                && value.is_multiple_of(STRIDE)
++                // That workaround chains every submit info with extra timeline dependencies.
++                && !core.has_bug(crate::floor::DriverBug::WrongPages)
++        });
++        let (command, bytes) = match flight.taken.is_empty() {
++            true => (None, 0),
+             // SAFETY: the caller's; the flight's lock is held.
+             false => match unsafe { self.record(core, flight) } {
+-                Ok(command) => Some(command),
++                Ok((command, bytes)) => (Some(command), bytes),
+                 Err(error) => {
++                    if let Some(gate) = sampling {
++                        gate.dropped(1);
++                    }
+                     self.restore(flight, keeps);
+                     return Err(error);
+                 }
+@@ -357,6 +371,7 @@
+         };
+         let mut lead = None;
+         let (signal, wait);
++        let mut copy_submit_ns = 0;
+         if let (Some(command), Some(queue)) = (command, self.beside) {
+             let semaphore = self.semaphore(core)?;
+             let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
+@@ -364,9 +379,15 @@
+             let submit = [vk::SubmitInfo2::default()
+                 .command_buffer_infos(&commands)
+                 .signal_semaphore_infos(&signals)];
++            if sampling.is_some() {
++                copy_submit_ns = host_time();
++            }
+             // SAFETY: the command buffer is executable and pending nowhere; the queue is used
+             // under the main queue's lock alone.
+             if let Err(error) = unsafe { vk_submit(&core.device, queue, &submit) } {
++                if let Some(gate) = sampling {
++                    gate.dropped(1);
++                }
+                 flight.free.push(command);
+                 self.restore(flight, keeps);
+                 return Err(error);
+@@ -403,11 +424,53 @@
+         }
+         let result = match lead {
+             Some(lead) => {
+-                let mut all = Vec::with_capacity(infos.len() + 1);
++                let mut stream = sampling.and_then(|gate| gate.try_stream());
++                let probe = stream.as_mut().and_then(|stream| {
++                    let gate = sampling.expect("a selected bracket");
++                    gate.dropped(stream.collect(core));
++                    // The lane's signal only retires the copy. A real, all-commands main
++                    // progress signal in the original submission is what retires the probes.
++                    let progress = infos
++                        .iter()
++                        .rev()
++                        .flat_map(|info| info.signals.iter().rev())
++                        .find(|signal| {
++                            signal.semaphore == core.done.progress
++                                && signal.stage_mask == vk::PipelineStageFlags2::ALL_COMMANDS
++                        })?;
++                    stream.take(core, progress.value)
++                });
++                if probe.is_none() {
++                    if let Some(gate) = sampling {
++                        gate.dropped(1);
++                    }
++                }
++                let mut all =
++                    Vec::with_capacity(infos.len() + 1 + 3 * usize::from(probe.is_some()));
++                if let Some(probe) = &probe {
++                    all.push(timestamp_info(probe.commands[0]));
++                    all.push(timestamp_info(probe.commands[1]));
++                }
+                 all.push(lead);
++                if let Some(probe) = &probe {
++                    all.push(timestamp_info(probe.commands[2]));
++                }
+                 // Each borrows for no longer than the lead.
+                 all.extend(infos.iter().map(again));
+-                go(&all)
++                let main_submit_ns = if probe.is_some() { host_time() } else { 0 };
++                let result = go(&all);
++                if let (Some(probe), Some(stream)) = (probe, stream.as_mut()) {
++                    match result {
++                        Ok(()) => {
++                            stream.submitted(probe, value, bytes, copy_submit_ns, main_submit_ns)
++                        }
++                        Err(error) => {
++                            stream.refused(probe, short_of_memory(error));
++                            sampling.expect("a selected bracket").dropped(1);
++                        }
++                    }
++                }
++                result
+             }
+             None => go(infos),
+         };
+@@ -540,7 +603,7 @@
+         &self,
+         core: &Core,
+         flight: &mut Flight,
+-    ) -> Result<vk::CommandBuffer, vk::Result> {
++    ) -> Result<(vk::CommandBuffer, u64), vk::Result> {
+         let device = &core.device;
+         self.semaphore(core)?;
+         if flight.pool == vk::CommandPool::null() {
+@@ -646,7 +709,7 @@
+         core.counters.count_by(Metric::EarlyRanges, copied.0);
+         core.counters.count_by(Metric::EarlyBytes, copied.1);
+         core.counters.count(Metric::EarlyBatches);
+-        Ok(command)
++        Ok((command, copied.1))
+     }
+ 
+     /// Drops what it keeps of the consumer's, at the device's teardown, the device idle.
+@@ -662,10 +725,20 @@
+         };
+         let batches = std::mem::take(&mut lock(&self.flight).batches);
+         drop((released, keeps, batches));
++    }
++
++    /// Reads completed main-queue probes, without waiting or blocking a submitting thread.
++    pub(crate) fn collect_gate(&self, core: &Core) {
++        if let Some(gate) = &self.gate {
++            gate.collect(core);
++        }
+     }
+ 
+     /// Destroys its pool and semaphore, the device idle.
+     pub(crate) fn destroy(&self, device: &ash::Device) {
++        if let Some(gate) = &self.gate {
++            gate.destroy(device);
++        }
+         let flight = lock(&self.flight);
+         // SAFETY: the device is idle, and nothing submits any more.
+         unsafe {
+@@ -683,6 +756,14 @@
+     match error {
+         Error::Vulkan { result, .. } => result,
+         _ => vk::Result::ERROR_UNKNOWN,
++    }
++}
++
++fn timestamp_info<'a>(command: vk::CommandBuffer) -> Info<'a> {
++    Info {
++        waits: &[],
++        commands: vec![vk::CommandBufferSubmitInfo::default().command_buffer(command)],
++        signals: &[],
+     }
+ }
+ 
+@@ -868,6 +949,17 @@
+ }
+ 
+ impl Device {
++    /// Takes completed early-copy wait samples and the losses since the last successful drain.
++    /// Does not query or wait for the GPU. Returns an empty drain if diagnostics are disabled
++    /// or the sampler is being used by the submit or completion thread.
++    pub fn drain_early_gate_samples(&self) -> EarlyGateDrain {
++        self.core()
++            .early
++            .as_ref()
++            .and_then(|lane| lane.gate.as_ref())
++            .map_or_else(EarlyGateDrain::default, |gate| gate.drain())
++    }
++
+     /// No Metal counterpart: the lane the device took ([`Early`]).
+     pub fn early_lane(&self) -> EarlyLane {
+         (self.core().early.as_ref()).map_or(EarlyLane::Off, |early| early.kind())
+diff --git a/crates/metal2vulkan-runtime/src/early_gate.rs b/crates/metal2vulkan-runtime/src/early_gate.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/early_gate.rs
+@@ -0,0 +1,295 @@
++//! Sparse same-main-queue timestamps around an existing early-copy timeline wait.
++use crate::device::Core;
++use crate::times::{self, Ticks};
++use ash::vk;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, MutexGuard};
++
++pub(crate) const STRIDE: u64 = 32;
++const SLOTS: usize = 4;
++const RESULTS: usize = 64;
++
++/// One diagnostic bracket around a separate early-copy queue's main-queue wait. The two
++/// GPU intervals include ordinary scheduling and timestamp submission overhead. Their
++/// difference estimates the added interval and does not isolate Thunderbolt or semaphore dwell.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct EarlyGateSample {
++    /// GPU nanoseconds between the adjacent no-wait timestamps.
++    pub control_ns: u64,
++    /// GPU nanoseconds between the timestamps bracketing the existing wait.
++    pub wait_ns: u64,
++    /// `wait_ns - control_ns`; may be negative.
++    pub excess_ns: i64,
++    /// Logical bytes recorded in the corresponding copy batch.
++    pub bytes: u64,
++    /// Runtime host-clock nanoseconds just before the separate copy submission call.
++    pub copy_submit_ns: u64,
++    /// Runtime host-clock nanoseconds just before handing the bracketed infos to main submission.
++    pub main_submit_ns: u64,
++    /// The early lane's timeline value waited on, distinct from main-queue progress.
++    pub timeline_value: u64,
++}
++
++/// Completed diagnostics and the sample losses since the last successful drain.
++#[derive(Default)]
++pub struct EarlyGateDrain {
++    /// Valid completed samples, in main submission order.
++    pub samples: Vec<EarlyGateSample>,
++    /// Selected samples dropped due to capacity, submission, recording, or readback failure.
++    pub dropped: u64,
++}
++
++#[derive(Default)]
++pub(crate) struct Monitor {
++    stream: Mutex<Stream>,
++    dropped: AtomicU64,
++}
++
++impl Monitor {
++    pub(crate) fn try_stream(&self) -> Option<MutexGuard<'_, Stream>> {
++        self.stream.try_lock().ok()
++    }
++
++    pub(crate) fn dropped(&self, n: u64) {
++        self.dropped.fetch_add(n, Relaxed);
++    }
++
++    pub(crate) fn collect(&self, core: &Core) {
++        if let Some(mut stream) = self.try_stream() {
++            self.dropped(stream.collect(core));
++        }
++    }
++
++    pub(crate) fn drain(&self) -> EarlyGateDrain {
++        let Some(mut stream) = self.try_stream() else {
++            return EarlyGateDrain::default();
++        };
++        EarlyGateDrain {
++            samples: std::mem::take(&mut stream.ready),
++            dropped: self.dropped.swap(0, Relaxed),
++        }
++    }
++
++    pub(crate) fn destroy(&self, device: &ash::Device) {
++        let mut stream = self
++            .stream
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if stream.pool != vk::CommandPool::null() {
++            // SAFETY: the same idle device teardown as the early lane and normal timestamp pools.
++            unsafe { device.destroy_command_pool(stream.pool, None) };
++        }
++        for slot in stream.slots.drain(..) {
++            // SAFETY: no GPU work uses this pool at teardown; may have been quarantined at loss.
++            unsafe { device.destroy_query_pool(slot.queries, None) };
++        }
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct Stream {
++    pool: vk::CommandPool,
++    slots: Vec<Slot>,
++    pending: Vec<(usize, Stamp)>,
++    ready: Vec<EarlyGateSample>,
++    last: u64,
++    disabled: bool,
++}
++
++struct Slot {
++    commands: [vk::CommandBuffer; 3],
++    queries: vk::QueryPool,
++    free: bool,
++}
++
++pub(crate) struct Probe {
++    slot: usize,
++    pub(crate) commands: [vk::CommandBuffer; 3],
++    progress: u64,
++}
++
++struct Stamp {
++    progress: u64,
++    value: u64,
++    bytes: u64,
++    copy_submit_ns: u64,
++    main_submit_ns: u64,
++}
++
++impl Stream {
++    pub(crate) fn take(&mut self, core: &Core, progress: u64) -> Option<Probe> {
++        // The Core's semaphore is never replaced, and its values increase. Do not compare or
++        // reuse a probe on apparent wrap, reset or an already-observed signal.
++        if self.disabled || progress <= self.last || progress <= core.done.confirmed() {
++            return None;
++        }
++        let slot = if let Some(slot) = self.slots.iter().position(|slot| slot.free) {
++            slot
++        } else {
++            if self.slots.len() == SLOTS {
++                return None;
++            }
++            let Ok(slot) = self.make(core) else {
++                self.disabled = true;
++                return None;
++            };
++            self.slots.push(slot);
++            self.slots.len() - 1
++        };
++        self.slots[slot].free = false;
++        Some(Probe {
++            slot,
++            commands: self.slots[slot].commands,
++            progress,
++        })
++    }
++
++    pub(crate) fn submitted(
++        &mut self,
++        probe: Probe,
++        value: u64,
++        bytes: u64,
++        copy_submit_ns: u64,
++        main_submit_ns: u64,
++    ) {
++        self.last = probe.progress;
++        self.pending.push((
++            probe.slot,
++            Stamp {
++                progress: probe.progress,
++                value,
++                bytes,
++                copy_submit_ns,
++                main_submit_ns,
++            },
++        ));
++    }
++
++    /// The only caller that frees the slot gives Vulkan's out-of-memory no-submit guarantee.
++    pub(crate) fn refused(&mut self, probe: Probe, not_submitted: bool) {
++        if not_submitted {
++            self.slots[probe.slot].free = true;
++        } else {
++            self.disabled = true;
++        }
++    }
++
++    fn make(&mut self, core: &Core) -> Result<Slot, vk::Result> {
++        let device = &core.device;
++        if self.pool == vk::CommandPool::null() {
++            let info = vk::CommandPoolCreateInfo::default().queue_family_index(core.family);
++            // SAFETY: this is the already selected main queue family on a live device.
++            self.pool = unsafe { device.create_command_pool(&info, None) }?;
++        }
++        let info = vk::QueryPoolCreateInfo::default()
++            .query_type(vk::QueryType::TIMESTAMP)
++            .query_count(3);
++        // SAFETY: the info specifies a new timestamp pool for the timestamp-capable family.
++        let queries = unsafe { device.create_query_pool(&info, None) }?;
++        times::reset(device, queries, 0, 3);
++        let make = || {
++            let info = vk::CommandBufferAllocateInfo::default()
++                .command_pool(self.pool)
++                .command_buffer_count(3);
++            // SAFETY: this recorder exclusively owns the command pool.
++            let new = unsafe { device.allocate_command_buffers(&info) }?;
++            let commands = [new[0], new[1], new[2]];
++            for (query, command) in commands.into_iter().enumerate() {
++                // No ONE_TIME_SUBMIT flag: after the original main progress signal completes and
++                // the dedicated queries reset, these executable primaries may be submitted again.
++                let begin = vk::CommandBufferBeginInfo::default();
++                // SAFETY: each is a new primary on the same device as the fresh reset query pool.
++                unsafe {
++                    device.begin_command_buffer(command, &begin)?;
++                    device.cmd_write_timestamp2(
++                        command,
++                        vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
++                        queries,
++                        query as u32,
++                    );
++                    device.end_command_buffer(command)?;
++                }
++            }
++            Ok(Slot {
++                commands,
++                queries,
++                free: true,
++            })
++        };
++        let made = make();
++        if made.is_err() {
++            // SAFETY: none of these commands was submitted, even if allocation or recording failed.
++            unsafe { device.destroy_query_pool(queries, None) };
++        }
++        made
++    }
++
++    pub(crate) fn collect(&mut self, core: &Core) -> u64 {
++        let confirmed = core.done.confirmed();
++        let end = self
++            .pending
++            .partition_point(|(_, stamp)| stamp.progress <= confirmed);
++        let mut dropped = 0;
++        for (index, stamp) in self.pending.drain(..end) {
++            let slot = &mut self.slots[index];
++            let mut raw = [0u64; 3];
++            // SAFETY: an actual original main progress signal after the three primaries was
++            // observed by the completion side. Queries are exclusively held by this slot.
++            let read = unsafe {
++                core.device.get_query_pool_results(
++                    slot.queries,
++                    0,
++                    &mut raw,
++                    vk::QueryResultFlags::TYPE_64,
++                )
++            };
++            if read.is_err() {
++                // Quarantine until teardown, including a device loss that occurred meanwhile.
++                dropped += 1;
++                continue;
++            }
++            times::reset(&core.device, slot.queries, 0, 3);
++            slot.free = true;
++            let pair = elapsed(core.ticks, raw);
++            if let Some((control_ns, wait_ns, excess_ns)) =
++                pair.filter(|_| self.ready.len() < RESULTS)
++            {
++                self.ready.push(EarlyGateSample {
++                    control_ns,
++                    wait_ns,
++                    excess_ns,
++                    bytes: stamp.bytes,
++                    copy_submit_ns: stamp.copy_submit_ns,
++                    main_submit_ns: stamp.main_submit_ns,
++                    timeline_value: stamp.value,
++                });
++            } else {
++                dropped += 1;
++            }
++        }
++        dropped
++    }
++}
++
++fn elapsed(ticks: Ticks, [a, b, c]: [u64; 3]) -> Option<(u64, u64, i64)> {
++    let (control, wait) = (ticks.nanos(a, b), ticks.nanos(b, c));
++    if !(control.is_finite() && wait.is_finite() && control >= 0.0 && wait >= 0.0) {
++        return None;
++    }
++    let (control, wait) = (control.round() as u64, wait.round() as u64);
++    let excess = i64::try_from(i128::from(wait) - i128::from(control)).ok()?;
++    Some((control, wait, excess))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn early_gate_keeps_signed_excess_and_checks_timestamp_order() {
++        let ticks = Ticks::new(1.0, 8);
++        assert_eq!(elapsed(ticks, [252, 0, 3]), Some((4, 3, -1)));
++        assert_eq!(elapsed(ticks, [0, 0, 0]), Some((0, 0, 0)));
++        assert_eq!(elapsed(ticks, [0, 2, 1]), None);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -43,6 +43,7 @@
+ mod driver_bugs;
+ mod dynamic;
+ mod early;
++mod early_gate;
+ mod either;
+ mod encoded;
+ mod encoded_dispatch;
+@@ -139,6 +140,7 @@
+ pub use depth_stencil::DepthStencilState;
+ pub use device::{Descriptors, Device, DeviceOptions, RawDevice};
+ pub use early::{Early, EarlyCopy, EarlyLane};
++pub use early_gate::{EarlyGateDrain, EarlyGateSample};
+ pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
+ pub use encoded_dispatch::IndirectComputeCommand;
+ pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};

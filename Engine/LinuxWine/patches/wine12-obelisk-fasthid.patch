@@ -1,0 +1,1559 @@
+Ready: ReadFile on Obelisk's virtual gamepads without the device round trip
+SPDX-License-Identifier: LGPL-2.1-or-later
+Applies to Wine 12.0-rc1 (wine-mirror/wine 42c95e676ec8d00245af5839d39ba330dc6576d0)
+after wine12-linux.patch, wine12-eac-exports.patch, wine12-native-syscall-range.patch
+and wine12-exe-base.patch. Unix side only: ntdll.so and winebus.so.
+
+winebus.sys's Obelisk bus publishes every input report of its gamepads, as
+hidclass.sys returns it from ReadFile, in a MAP_SHARED file of the
+wineserver's directory (include/wine/obelisk_hid.h): the device's own report
+and, for an Xbox-style pad, the one of winexinput.sys's XInput HID device
+("&IG_"). ntdll serves NtReadFile on a handle opened through a HID interface
+path, once it matched a live device of the bus (collection information,
+serial number, preparsed input length), from there: per-handle cursor with
+hidclass's queue length (HidD_SetNumInputBuffers), synchronous reads in a
+futex, overlapped reads completed by a system thread (buffer, IO_STATUS_BLOCK,
+event, APC); NtCancelIoFile(Ex), NtCancelSynchronousIoFile, NtClose and
+DUPLICATE_CLOSE_SOURCE end them as hidclass would. Completion ports,
+alertable synchronous handles and overlapped reads without event or APC stay
+on the normal path. Everything else (writes, feature and input report
+requests, WM_INPUT, enumeration) is unchanged, and hidclass keeps receiving
+every report. WINE_OBELISK_FASTHID=0 turns it off on both sides.
+---
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -53,6 +53,7 @@ SOURCES = \
+ 	unix/file.c \
+ 	unix/loader.c \
+ 	unix/loadorder.c \
++	unix/obelisk_hid.c \
+ 	unix/process.c \
+ 	unix/registry.c \
+ 	unix/security.c \
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -4355,7 +4355,11 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+     if (status == STATUS_BAD_DEVICE_TYPE)
+     {
+         status = server_open_file_object( handle, access, &new_attr, sharing, options );
+-        if (status == STATUS_SUCCESS) io->Information = FILE_OPENED;
++        if (status == STATUS_SUCCESS)
++        {
++            io->Information = FILE_OPENED;
++            obelisk_hid_opened( *handle, attr );
++        }
+         goto done;
+     }
+ 
+@@ -4945,6 +4949,7 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
++            if (!status && info->CompletionPort) obelisk_hid_completion_port( handle );
+         }
+         else status = STATUS_INVALID_PARAMETER_3;
+         break;
+@@ -5899,7 +5904,11 @@ NTSTATUS WINAPI NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, vo
+     if (!virtual_check_buffer_for_write( buffer, length )) return STATUS_ACCESS_VIOLATION;
+ 
+     if (status == STATUS_BAD_DEVICE_TYPE)
++    {
++        NTSTATUS ret;
++        if (obelisk_hid_read( handle, event, apc, apc_user, io, buffer, length, &ret )) return ret;
+         return server_read_file( handle, event, apc, apc_user, io, buffer, length, offset, key );
++    }
+ 
+     async_read = !(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
+ 
+@@ -6529,8 +6538,11 @@ NTSTATUS WINAPI NtDeviceIoControlFile( HANDLE handle, HANDLE event, PIO_APC_ROUT
+     }
+ 
+     if (status == STATUS_NOT_SUPPORTED || status == STATUS_BAD_DEVICE_TYPE)
+-        return server_ioctl_file( handle, event, apc, apc_context, io, code,
+-                                  in_buffer, in_size, out_buffer, out_size );
++    {
++        status = server_ioctl_file( handle, event, apc, apc_context, io, code,
++                                    in_buffer, in_size, out_buffer, out_size );
++        obelisk_hid_ioctl( handle, code, in_buffer, in_size, status );
++    }
+     return status;
+ }
+ 
+@@ -6779,6 +6791,14 @@ NTSTATUS WINAPI NtCancelIoFile( HANDLE handle, IO_STATUS_BLOCK *io_status )
+ {
+     TRACE( "%p %p\n", handle, io_status );
+ 
++    if (obelisk_hid_cancel( handle, NULL, TRUE ))
++    {
++        /* reads of the Obelisk gamepads that ntdll holds itself, then whatever the server has */
++        if (cancel_io( handle, NULL, io_status, TRUE ) == STATUS_INVALID_HANDLE) return STATUS_INVALID_HANDLE;
++        io_status->Status = STATUS_SUCCESS;
++        io_status->Information = 0;
++        return STATUS_SUCCESS;
++    }
+     return cancel_io( handle, NULL, io_status, TRUE );
+ }
+ 
+@@ -6790,6 +6810,13 @@ NTSTATUS WINAPI NtCancelIoFileEx( HANDLE handle, IO_STATUS_BLOCK *io, IO_STATUS_
+ {
+     TRACE( "%p %p %p\n", handle, io, io_status );
+ 
++    if (obelisk_hid_cancel( handle, io, FALSE ))
++    {
++        if (!io && cancel_io( handle, NULL, io_status, FALSE ) == STATUS_INVALID_HANDLE) return STATUS_INVALID_HANDLE;
++        io_status->Status = STATUS_SUCCESS;
++        io_status->Information = 0;
++        return STATUS_SUCCESS;
++    }
+     return cancel_io( handle, io, io_status, FALSE );
+ }
+ 
+@@ -6803,6 +6830,13 @@ NTSTATUS WINAPI NtCancelSynchronousIoFile( HANDLE handle, IO_STATUS_BLOCK *io, I
+ 
+     TRACE( "(%p %p %p)\n", handle, io, io_status );
+ 
++    if (obelisk_hid_cancel_sync( handle, io ))
++    {
++        io_status->Status = STATUS_SUCCESS;
++        io_status->Information = 0;
++        return STATUS_SUCCESS;
++    }
++
+     SERVER_START_REQ( cancel_sync )
+     {
+         req->handle = wine_server_obj_handle( handle );
+diff --git a/dlls/ntdll/unix/obelisk_hid.c b/dlls/ntdll/unix/obelisk_hid.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/ntdll/unix/obelisk_hid.c
+@@ -0,0 +1,914 @@
++/*
++ * ReadFile on Obelisk's virtual gamepads without the device round trip
++ *
++ * winebus.sys's Obelisk bus publishes every input report of its gamepads, as hidclass.sys returns
++ * it, in a file of the wineserver's directory (wine/obelisk_hid.h). NtReadFile on a HID handle of
++ * such a device takes the next report from there: the handle's own cursor plays the part of
++ * hidclass's per-handle queue (HidD_SetNumInputBuffers reports are kept, 32 by default, the oldest
++ * dropped). A read that finds no report waits for one: a synchronous one in a futex, an overlapped
++ * one in a list that a system thread of this process completes (buffer, IO_STATUS_BLOCK, event, APC)
++ * when the bus wakes the shared futex. Writes, feature and input report requests, WM_INPUT and
++ * device enumeration keep the normal path, which also keeps receiving every report.
++ *
++ * A handle is examined once, at its first read: HID collection information, serial number and
++ * preparsed data must match a live device of the bus. A handle tied to a completion port, opened
++ * for alertable synchronous I/O, or read overlapped without event or APC (whose callers wait on
++ * the file handle, which only wineserver signals) goes back to the normal path for good, after
++ * hidclass's queue was emptied. WINE_OBELISK_FASTHID=0 disables all of this.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#ifdef __linux__
++#include <sys/syscall.h>
++#include <linux/futex.h>
++#endif
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/wdm.h"
++#include "ddk/hidclass.h"
++#include "wine/hid.h"
++#include "wine/list.h"
++#include "wine/debug.h"
++#include "wine/obelisk_hid.h"
++#include "unix_private.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(obkhid);
++
++enum hid_kind { HID_UNPROBED, HID_OTHER, HID_FAST, HID_SLOW };
++
++struct hid_file
++{
++    struct hid_file *next;     /* in its hash bucket */
++    HANDLE handle;
++    LONG refs;
++    enum hid_kind kind;
++    BOOL closed;
++    BOOL has_port;
++    int slot;
++    unsigned int generation;
++    int stream;
++    unsigned int input_len;
++    ULONG options;
++    unsigned int cursor;       /* index of the next report of the slot */
++    unsigned int buffers;      /* hidclass's queue length for this handle */
++};
++
++struct hid_op
++{
++    struct list entry;
++    struct hid_file *file;
++    DWORD tid;
++    BOOL sync;
++    HANDLE event;
++    HANDLE thread;             /* for the APC */
++    PIO_APC_ROUTINE apc;
++    void *apc_user;
++    IO_STATUS_BLOCK *io;
++    void *buffer;
++    NTSTATUS status;
++    ULONG_PTR info;
++    LONG done;                 /* private futex of a synchronous reader */
++    UINT64 stamp;              /* of the report's publication */
++    BYTE data[OBK_HID_DATA0];
++};
++
++#define HASH_SIZE 256
++
++static pthread_mutex_t hid_mutex = PTHREAD_MUTEX_INITIALIZER;   /* files, ops, cursors */
++static pthread_mutex_t probe_mutex = PTHREAD_MUTEX_INITIALIZER; /* the examination of new handles */
++static struct hid_file *files[HASH_SIZE];
++static struct list ops = LIST_INIT( ops );
++static struct obk_hid_shm *shm;
++static int enabled = -1;
++static LONG helper_kick;
++static BOOL helper_parked;        /* the helper has no read to watch and sleeps on helper_kick */
++static BOOL helper_started;
++static HANDLE probe_event;
++static LONG file_count;           /* handles with a state: NtClose has nothing to do without */
++
++extern const char *obelisk_hid_server_dir(void);
++
++static inline unsigned int hash_handle( HANDLE handle )
++{
++    return (HandleToULong( handle ) >> 2) % HASH_SIZE;
++}
++
++static int futex_shared_wait( unsigned int *addr, unsigned int val, const struct timespec *timeout )
++{
++#ifdef __linux__
++    return syscall( __NR_futex, addr, FUTEX_WAIT, val, timeout, NULL, 0 );
++#else
++    return -1;
++#endif
++}
++
++static int futex_private_wait( LONG *addr, LONG val )
++{
++#ifdef __linux__
++    return syscall( __NR_futex, addr, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0 );
++#else
++    return -1;
++#endif
++}
++
++static void futex_private_wake( LONG *addr )
++{
++#ifdef __linux__
++    syscall( __NR_futex, addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0 );
++#endif
++}
++
++static BOOL is_enabled(void)
++{
++    if (enabled < 0)
++    {
++        const char *env = getenv( "WINE_OBELISK_FASTHID" );
++        enabled = !(env && !strcmp( env, "0" ));
++#ifndef __linux__
++        enabled = 0;
++#endif
++    }
++    return enabled;
++}
++
++/* the bus's file, once it exists; probe_mutex must be held */
++static BOOL map_shm(void)
++{
++    const char *dir = obelisk_hid_server_dir();
++    char path[PATH_MAX];
++    struct obk_hid_shm *map;
++    struct stat st;
++    int fd;
++
++    if (shm) return TRUE;
++    if (!dir) return FALSE;
++    snprintf( path, sizeof(path), "%s/" OBK_HID_FILE, dir );
++    if ((fd = open( path, O_RDWR | O_CLOEXEC )) < 0)
++    {
++        TRACE( "no %s: %s\n", path, strerror( errno ) );
++        return FALSE;
++    }
++    if (fstat( fd, &st ) || st.st_size != OBK_HID_SIZE)
++    {
++        close( fd );
++        return FALSE;
++    }
++    map = mmap( NULL, OBK_HID_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++    close( fd );
++    if (map == MAP_FAILED) return FALSE;
++    if (__atomic_load_n( &map->magic, __ATOMIC_SEQ_CST ) != OBK_HID_MAGIC || map->version != OBK_HID_VERSION ||
++        map->size != OBK_HID_SIZE)
++    {
++        munmap( map, OBK_HID_SIZE );
++        return FALSE;
++    }
++    __atomic_store_n( &shm, map, __ATOMIC_SEQ_CST );
++    TRACE( "shared reports of Obelisk's gamepads in %s\n", path );
++    return TRUE;
++}
++
++static BOOL slot_live( const struct obk_hid_slot *slot, unsigned int generation )
++{
++    return __atomic_load_n( &slot->state, __ATOMIC_ACQUIRE ) == OBK_SLOT_LIVE &&
++           __atomic_load_n( &slot->generation, __ATOMIC_ACQUIRE ) == generation;
++}
++
++/* hid_mutex must be held */
++static struct hid_file *find_file( HANDLE handle )
++{
++    struct hid_file *file;
++    for (file = files[hash_handle( handle )]; file; file = file->next)
++        if (file->handle == handle) return file;
++    return NULL;
++}
++
++static void release_file( struct hid_file *file )
++{
++    if (!InterlockedDecrement( &file->refs )) free( file );
++}
++
++/* synchronous ioctl through the normal path, with an event of ours; probe_mutex must be held.
++ * The buffers live in Windows memory: METHOD_NEITHER needs a user buffer. */
++static NTSTATUS probe_ioctl( HANDLE handle, ULONG code, const void *in, ULONG in_size, void *out, ULONG size,
++                             ULONG_PTR *info )
++{
++    static struct { IO_STATUS_BLOCK io; BYTE data[0x10000 - 64]; } *block;
++    LARGE_INTEGER timeout = {.QuadPart = -10000000}; /* 1 s */
++    NTSTATUS status;
++
++    if (in_size > sizeof(block->data) / 2 || size > sizeof(block->data) / 2) return STATUS_BUFFER_OVERFLOW;
++    if (!probe_event && NtCreateEvent( &probe_event, EVENT_ALL_ACCESS, NULL, NotificationEvent, FALSE ))
++        return STATUS_NO_MEMORY;
++    if (!block)
++    {
++        SIZE_T alloc = sizeof(*block);
++        void *addr = NULL;
++        if (NtAllocateVirtualMemory( NtCurrentProcess(), &addr, 0, &alloc, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE ))
++            return STATUS_NO_MEMORY;
++        block = addr;
++    }
++    memset( block, 0, sizeof(block->io) + size );
++    if (in_size) memcpy( block->data + sizeof(block->data) / 2, in, in_size );
++    status = NtDeviceIoControlFile( handle, probe_event, NULL, NULL, &block->io, code,
++                                    in_size ? block->data + sizeof(block->data) / 2 : NULL, in_size,
++                                    size ? block->data : NULL, size );
++    if (status == STATUS_PENDING)
++    {
++        if (NtWaitForSingleObject( probe_event, FALSE, &timeout ))
++        {
++            IO_STATUS_BLOCK cancel;
++            /* a driver that does not answer: leave the block to it */
++            NtCancelIoFileEx( handle, &block->io, &cancel );
++            block = NULL;
++            WARN( "handle %p, ioctl %#x does not complete\n", handle, (int)code );
++            return STATUS_IO_TIMEOUT;
++        }
++        status = block->io.Status;
++    }
++    if (!status)
++    {
++        if (info) *info = block->io.Information;
++        if (size) memcpy( out, block->data, min( size, block->io.Information ) );
++    }
++    return status;
++}
++
++/* empties hidclass's queue of the handle, for the normal path to start afresh */
++static void flush_hidclass_queue( HANDLE handle, unsigned int buffers )
++{
++    ULONG other = buffers == 2 ? 3 : 2;
++
++    pthread_mutex_lock( &probe_mutex );
++    probe_ioctl( handle, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &other, sizeof(other), NULL, 0, NULL );
++    probe_ioctl( handle, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &buffers, sizeof(buffers), NULL, 0, NULL );
++    pthread_mutex_unlock( &probe_mutex );
++}
++
++/* What a handle is: a HID device of the Obelisk bus, which stream of it, its I/O mode. */
++static void probe_file( struct hid_file *file )
++{
++    HID_COLLECTION_INFORMATION info;
++    struct hid_preparsed_data *preparsed = NULL;
++    WCHAR serial[64];
++    FILE_MODE_INFORMATION mode;
++    IO_STATUS_BLOCK io;
++    unsigned int i, generation = 0, found = OBK_HID_SLOTS, len;
++    enum hid_kind kind = HID_OTHER;
++    NTSTATUS status;
++    ULONG_PTR size = 0;
++    BOOL any = FALSE;
++
++    pthread_mutex_lock( &probe_mutex );
++    if (file->kind != HID_UNPROBED)  /* by another thread meanwhile */
++    {
++        pthread_mutex_unlock( &probe_mutex );
++        return;
++    }
++    if (!map_shm()) goto done;
++    for (i = 0; i < OBK_HID_SLOTS; i++)
++        if (__atomic_load_n( &shm->slot[i].state, __ATOMIC_ACQUIRE ) == OBK_SLOT_LIVE) any = TRUE;
++    if (!any) goto done;
++    if ((status = probe_ioctl( file->handle, IOCTL_HID_GET_COLLECTION_INFORMATION, NULL, 0, &info, sizeof(info), &size )) ||
++        size < sizeof(info))
++    {
++        TRACE( "handle %p: no HID collection information, status %#x size %u\n", file->handle, (int)status, (int)size );
++        goto done;
++    }
++    kind = HID_SLOW;
++    if (info.Polled) goto done;
++    memset( serial, 0, sizeof(serial) );
++    if ((status = probe_ioctl( file->handle, IOCTL_HID_GET_SERIALNUMBER_STRING, NULL, 0, serial, sizeof(serial) - sizeof(WCHAR), NULL )))
++    {
++        TRACE( "handle %p: no serial number, status %#x\n", file->handle, (int)status );
++        goto done;
++    }
++    TRACE( "handle %p: %04x:%04x v%04x serial %s\n", file->handle, info.VendorID, info.ProductID, info.VersionNumber,
++           debugstr_w(serial) );
++    for (i = 0; i < OBK_HID_SLOTS; i++)
++    {
++        struct obk_hid_slot *slot = &shm->slot[i];
++        unsigned int g = __atomic_load_n( &slot->generation, __ATOMIC_ACQUIRE );
++        if (__atomic_load_n( &slot->state, __ATOMIC_ACQUIRE ) != OBK_SLOT_LIVE) continue;
++        if (slot->vid != info.VendorID || slot->pid != info.ProductID || slot->version != info.VersionNumber) continue;
++        for (len = 0; len < ARRAY_SIZE(slot->serial) && slot->serial[len] == serial[len] && serial[len]; len++) ;
++        if (len >= ARRAY_SIZE(slot->serial) || slot->serial[len] != serial[len]) continue;
++        if (!slot_live( slot, g )) continue;
++        if (found != OBK_HID_SLOTS) goto done; /* two devices alike */
++        found = i;
++        generation = g;
++    }
++    if (found == OBK_HID_SLOTS)
++    {
++        TRACE( "handle %p: no such gamepad on the bus\n", file->handle );
++        goto done;
++    }
++    if (!info.DescriptorSize || info.DescriptorSize > 0x100000 || !(preparsed = malloc( info.DescriptorSize ))) goto done;
++    if (probe_ioctl( file->handle, IOCTL_HID_GET_COLLECTION_DESCRIPTOR, NULL, 0, preparsed, info.DescriptorSize, &size ) ||
++        size < offsetof( struct hid_preparsed_data, value_caps ) || memcmp( preparsed->magic, "HidP KDR", 8 ))
++        goto done;
++    {
++        struct obk_hid_slot *slot = &shm->slot[found];
++        unsigned int input_len = preparsed->input_report_byte_length;
++        int stream = -1;
++        if (input_len && input_len == slot->input_len[0]) stream = 0;
++        if (input_len && slot->streams > 1 && input_len == slot->input_len[1])
++            stream = stream < 0 ? 1 : -1; /* both streams alike: cannot tell */
++        if (stream < 0)
++        {
++            TRACE( "handle %p: %u-byte reports, the bus has %u and %u\n", file->handle, input_len,
++                   slot->input_len[0], slot->input_len[1] );
++            goto done;
++        }
++        if (NtQueryInformationFile( file->handle, &io, &mode, sizeof(mode), FileModeInformation )) goto done;
++
++        pthread_mutex_lock( &hid_mutex );
++        if (!file->has_port && !file->closed && slot_live( slot, generation ))
++        {
++            file->slot = found;
++            file->generation = generation;
++            file->stream = stream;
++            file->input_len = input_len;
++            file->options = mode.Mode;
++            file->buffers = 32;
++            file->cursor = __atomic_load_n( &slot->head, __ATOMIC_ACQUIRE );
++            kind = HID_FAST;
++        }
++        pthread_mutex_unlock( &hid_mutex );
++        TRACE( "handle %p: gamepad %04x:%04x %s, slot %u stream %d, %u-byte reports, mode %#x\n", file->handle,
++               info.VendorID, info.ProductID, debugstr_w(serial), found, stream, input_len, (int)mode.Mode );
++    }
++done:
++    pthread_mutex_lock( &hid_mutex );
++    file->kind = kind;
++    pthread_mutex_unlock( &hid_mutex );
++    pthread_mutex_unlock( &probe_mutex );
++    free( preparsed );
++    TRACE( "handle %p: %s\n", file->handle, kind == HID_FAST ? "fast" : kind == HID_SLOW ? "normal path" : "not ours" );
++}
++
++/* the state of a handle, examined at the first read; with a reference */
++static struct hid_file *get_file( HANDLE handle, BOOL probe )
++{
++    struct hid_file *file;
++    sigset_t sigset;
++
++    if (!__atomic_load_n( &file_count, __ATOMIC_ACQUIRE )) return NULL;
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    if ((file = find_file( handle ))) InterlockedIncrement( &file->refs );
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++    if (file && probe && file->kind == HID_UNPROBED) probe_file( file );
++    return file;
++}
++
++/* The next report for the handle in buffer; hid_mutex must be held.
++ * Returns STATUS_SUCCESS, STATUS_PENDING (none yet) or STATUS_DEVICE_NOT_CONNECTED (removed). */
++static NTSTATUS take_report( struct hid_file *file, BYTE *buffer, UINT64 *stamp )
++{
++    struct obk_hid_slot *slot = &shm->slot[file->slot];
++    unsigned int keep = min( max( file->buffers, 2 ) - 1, OBK_HID_RING - 1 );
++    BYTE data[OBK_HID_DATA0];
++    int tries;
++
++    for (tries = 0; tries < 64; tries++)
++    {
++        const struct obk_hid_report *entry;
++        unsigned int head, seq, n = file->cursor;
++        const BYTE *src;
++
++        if (!slot_live( slot, file->generation )) return STATUS_DEVICE_NOT_CONNECTED;
++        head = __atomic_load_n( &slot->head, __ATOMIC_ACQUIRE );
++        if (head == n) return STATUS_PENDING;
++        if (head - n > keep) n = file->cursor = head - keep;  /* hidclass drops the oldest */
++        entry = &slot->ring[n % OBK_HID_RING];
++        seq = __atomic_load_n( &entry->seq, __ATOMIC_ACQUIRE );
++        if (seq != n + 1) continue;  /* overwritten meanwhile: read the head again */
++        if (entry->len[file->stream] != file->input_len)
++        {
++            file->cursor = n + 1;  /* the bus could not make this stream's report */
++            continue;
++        }
++        src = file->stream ? entry->data1 : entry->data0;
++        memcpy( data, src, file->input_len );
++        *stamp = entry->stamp;
++        __atomic_thread_fence( __ATOMIC_ACQUIRE );
++        if (__atomic_load_n( &entry->seq, __ATOMIC_RELAXED ) != seq) continue;
++        if (!slot_live( slot, file->generation )) return STATUS_DEVICE_NOT_CONNECTED;
++        file->cursor = n + 1;
++        memcpy( buffer, data, file->input_len );
++        return STATUS_SUCCESS;
++    }
++    return STATUS_PENDING;
++}
++
++static UINT64 monotonic_ns(void)
++{
++    struct timespec now;
++    clock_gettime( CLOCK_MONOTONIC, &now );
++    return now.tv_sec * 1000000000ull + now.tv_nsec;
++}
++
++static int compare_float( const void *a, const void *b )
++{
++    return *(const float *)a < *(const float *)b ? -1 : *(const float *)a > *(const float *)b;
++}
++
++/* WINEDEBUG=+obkhid: publication -> helper and publication -> event set, every 1000 reports */
++static void record_delay( UINT64 stamp, UINT64 woken, UINT64 signaled )
++{
++    static float delays[2][1000];
++    static unsigned int count;
++    unsigned int i;
++
++    if (!stamp) return;
++    delays[0][count] = (woken - stamp) / 1000.0;
++    delays[1][count] = (signaled - stamp) / 1000.0;
++    if (++count < ARRAY_SIZE(delays[0])) return;
++    for (i = 0; i < 2; i++) qsort( delays[i], count, sizeof(float), compare_float );
++    TRACE( "publication -> helper p50 %.1f p90 %.1f p99 %.1f us, -> event p50 %.1f p90 %.1f p99 %.1f us\n",
++           delays[0][count / 2], delays[0][count * 9 / 10], delays[0][count * 99 / 100],
++           delays[1][count / 2], delays[1][count * 9 / 10], delays[1][count * 99 / 100] );
++    count = 0;
++}
++
++/* Completion as wineserver's async_set_result() does it: IO_STATUS_BLOCK, then APC or event. */
++static void complete_op( struct hid_op *op )
++{
++    UINT64 woken = TRACE_ON(obkhid) && !op->status ? monotonic_ns() : 0;
++
++    if (!op->status) memcpy( op->buffer, op->data, op->info );
++    op->io->Information = op->info;
++    __atomic_store_n( &op->io->Status, op->status, __ATOMIC_RELEASE );
++    if (op->event) NtSetEvent( op->event, NULL );
++    if (woken) record_delay( op->stamp, woken, monotonic_ns() );
++    if (op->apc)
++    {
++        NtQueueApcThread( op->thread, (PNTAPCFUNC)op->apc, (ULONG_PTR)op->apc_user, (ULONG_PTR)op->io, 0 );
++        NtClose( op->thread );
++    }
++    release_file( op->file );
++    if (op->sync)
++    {
++        __atomic_store_n( &op->done, 1, __ATOMIC_SEQ_CST );
++        futex_private_wake( &op->done );  /* the reader frees op */
++    }
++    else free( op );
++}
++
++static void complete_list( struct list *done )
++{
++    struct hid_op *op, *next;
++    LIST_FOR_EACH_ENTRY_SAFE( op, next, done, struct hid_op, entry )
++    {
++        list_remove( &op->entry );
++        complete_op( op );
++    }
++}
++
++/* The system thread that completes the reads waiting for a report. */
++static void CALLBACK helper_thread( void *arg )
++{
++    for (;;)
++    {
++        struct list done = LIST_INIT( done );
++        struct hid_op *op, *next;
++        unsigned int seq;
++        sigset_t sigset;
++        LONG kick;
++        BOOL waiting;
++
++        server_enter_uninterrupted_section( &hid_mutex, &sigset );
++        seq = __atomic_load_n( &shm->seq, __ATOMIC_SEQ_CST );
++        kick = __atomic_load_n( &helper_kick, __ATOMIC_SEQ_CST );
++        LIST_FOR_EACH_ENTRY_SAFE( op, next, &ops, struct hid_op, entry )
++        {
++            NTSTATUS status = take_report( op->file, op->data, &op->stamp );
++            if (status == STATUS_PENDING) continue;
++            op->status = status;
++            op->info = status ? 0 : op->file->input_len;
++            list_remove( &op->entry );
++            list_add_tail( &done, &op->entry );
++        }
++        waiting = !list_empty( &ops );
++        helper_parked = list_empty( &done ) && !waiting;
++        server_leave_uninterrupted_section( &hid_mutex, &sigset );
++
++        if (!list_empty( &done ))
++        {
++            complete_list( &done );
++            continue;
++        }
++        if (waiting)
++        {
++            struct timespec timeout = {1, 0};
++            __atomic_add_fetch( &shm->waiters, 1, __ATOMIC_SEQ_CST );
++            if (__atomic_load_n( &shm->seq, __ATOMIC_SEQ_CST ) == seq &&
++                __atomic_load_n( &helper_kick, __ATOMIC_SEQ_CST ) == kick)
++                futex_shared_wait( &shm->seq, seq, &timeout );
++            __atomic_sub_fetch( &shm->waiters, 1, __ATOMIC_SEQ_CST );
++        }
++        else
++        {
++            futex_private_wait( &helper_kick, kick );
++            server_enter_uninterrupted_section( &hid_mutex, &sigset );
++            helper_parked = FALSE;
++            server_leave_uninterrupted_section( &hid_mutex, &sigset );
++        }
++    }
++}
++
++/* hid_mutex must be held */
++static void kick_helper(void)
++{
++    /* A helper asleep on the shared word needs no kick: it rescans at the next report. */
++    __atomic_add_fetch( &helper_kick, 1, __ATOMIC_SEQ_CST );
++    if (helper_parked) futex_private_wake( &helper_kick );
++}
++
++/* hid_mutex must not be held */
++static BOOL start_helper(void)
++{
++    HANDLE thread;
++    BOOL ret;
++
++    if (__atomic_load_n( &helper_started, __ATOMIC_ACQUIRE )) return TRUE;
++    pthread_mutex_lock( &probe_mutex );
++    if (!(ret = helper_started))
++    {
++        if (!PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, 0, NULL, helper_thread, NULL ))
++        {
++            NtClose( thread );
++            __atomic_store_n( &helper_started, TRUE, __ATOMIC_RELEASE );
++            ret = TRUE;
++        }
++        else ERR( "no thread for the overlapped reads\n" );
++    }
++    pthread_mutex_unlock( &probe_mutex );
++    return ret;
++}
++
++/* back to the normal path for good */
++static void demote( struct hid_file *file )
++{
++    unsigned int buffers;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    if (file->kind != HID_FAST)
++    {
++        server_leave_uninterrupted_section( &hid_mutex, &sigset );
++        return;
++    }
++    file->kind = HID_SLOW;
++    buffers = file->buffers;
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++    TRACE( "handle %p back to the normal path\n", file->handle );
++    flush_hidclass_queue( file->handle, buffers );
++}
++
++/***********************************************************************
++ *           obelisk_hid_read
++ *
++ * NtReadFile on a device handle. Returns FALSE for the normal path, else the status in *ret.
++ */
++BOOL obelisk_hid_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                       IO_STATUS_BLOCK *io, void *buffer, ULONG length, NTSTATUS *ret )
++{
++    struct hid_file *file;
++    struct hid_op *op;
++    NTSTATUS status;
++    sigset_t sigset;
++    BOOL sync;
++
++    if (!is_enabled() || in_wow64_call()) return FALSE;
++    if (!(file = get_file( handle, TRUE ))) return FALSE;
++    if (file->kind != HID_FAST)
++    {
++        release_file( file );
++        return FALSE;
++    }
++    sync = !!(file->options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT));
++    if ((file->options & FILE_SYNCHRONOUS_IO_ALERT) || (!sync && !event && !apc) || (sync && apc) || file->has_port ||
++        !start_helper())
++    {
++        demote( file );
++        release_file( file );
++        return FALSE;
++    }
++    if (length < file->input_len)
++    {
++        release_file( file );
++        io->Status = *ret = STATUS_INVALID_BUFFER_SIZE;
++        io->Information = 0;
++        return TRUE;
++    }
++
++    if (!(op = calloc( 1, sizeof(*op) )))
++    {
++        release_file( file );
++        io->Status = *ret = STATUS_NO_MEMORY;
++        io->Information = 0;
++        return TRUE;
++    }
++    op->file = file;  /* the reference goes with it */
++    op->tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
++    op->sync = sync;
++    op->event = event;
++    op->apc = apc;
++    op->apc_user = apc_user;
++    op->io = io;
++    op->buffer = buffer;
++    if (apc && NtDuplicateObject( NtCurrentProcess(), NtCurrentThread(), NtCurrentProcess(), &op->thread,
++                                  0, 0, DUPLICATE_SAME_ACCESS ))
++        op->apc = NULL;
++    /* as the I/O manager does when a read starts; before the helper can see it */
++    if (event) NtResetEvent( event, NULL );
++
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    if (file->closed) status = STATUS_INVALID_HANDLE;
++    else if (file->kind != HID_FAST) status = STATUS_RETRY;
++    else status = take_report( file, op->data, &op->stamp );
++    if (status == STATUS_PENDING)
++    {
++        list_add_tail( &ops, &op->entry );
++        if (!sync) kick_helper();
++    }
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++
++    if (status == STATUS_RETRY)  /* demoted meanwhile */
++    {
++        if (op->apc) NtClose( op->thread );
++        release_file( file );
++        free( op );
++        return FALSE;
++    }
++    if (status == STATUS_PENDING && !sync)
++    {
++        *ret = STATUS_PENDING;
++        return TRUE;
++    }
++    if (status == STATUS_PENDING)
++    {
++        server_enter_uninterrupted_section( &hid_mutex, &sigset );
++        kick_helper();
++        server_leave_uninterrupted_section( &hid_mutex, &sigset );
++        while (!__atomic_load_n( &op->done, __ATOMIC_SEQ_CST )) futex_private_wait( &op->done, 0 );
++        *ret = op->status;
++        free( op );
++        return TRUE;
++    }
++    if (status == STATUS_DEVICE_NOT_CONNECTED) status = STATUS_DELETE_PENDING; /* hidclass, for a removed device */
++    if (status)
++    {
++        /* a read that fails at once signals nothing */
++        if (op->apc) NtClose( op->thread );
++        release_file( file );
++        free( op );
++        io->Information = 0;
++        io->Status = *ret = status;
++        return TRUE;
++    }
++    op->status = STATUS_SUCCESS;
++    op->info = file->input_len;
++    op->sync = FALSE;
++    op->stamp = 0;  /* no delay to record: the report waited for the reader */
++    complete_op( op );
++    *ret = STATUS_SUCCESS;
++    return TRUE;
++}
++
++/***********************************************************************
++ *           obelisk_hid_ioctl
++ *
++ * After an ioctl through the normal path: HidD_SetNumInputBuffers resizes (and so empties)
++ * hidclass's queue of the handle, which the cursor follows.
++ */
++void obelisk_hid_ioctl( HANDLE handle, ULONG code, const void *in, ULONG in_size, NTSTATUS status )
++{
++    struct hid_file *file;
++    sigset_t sigset;
++    ULONG count;
++
++    if (code != IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS || !shm || in_size != sizeof(ULONG) || !in) return;
++    if (status && status != STATUS_PENDING) return;
++    count = *(const ULONG *)in;
++    if (count < 2 || count > 512) return;
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    if ((file = find_file( handle )) && file->kind == HID_FAST && file->buffers != count)
++    {
++        file->buffers = count;
++        file->cursor = __atomic_load_n( &shm->slot[file->slot].head, __ATOMIC_ACQUIRE );
++    }
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++}
++
++/***********************************************************************
++ *           obelisk_hid_completion_port
++ *
++ * The handle gets a completion port: its reads stay on the normal path.
++ */
++void obelisk_hid_completion_port( HANDLE handle )
++{
++    struct hid_file *file;
++
++    if (!(file = get_file( handle, FALSE ))) return;
++    file->has_port = TRUE;
++    demote( file );
++    release_file( file );
++}
++
++/* hid_mutex must be held */
++static void take_ops( struct list *done, BOOL (*match)( struct hid_op *, const void * ), const void *context,
++                      NTSTATUS status )
++{
++    struct hid_op *op, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( op, next, &ops, struct hid_op, entry )
++    {
++        if (!match( op, context )) continue;
++        op->status = status;
++        op->info = 0;
++        list_remove( &op->entry );
++        list_add_tail( done, &op->entry );
++    }
++}
++
++struct cancel_params { HANDLE handle; IO_STATUS_BLOCK *io; DWORD tid; BOOL sync; };
++
++static BOOL match_cancel( struct hid_op *op, const void *context )
++{
++    const struct cancel_params *params = context;
++    if (params->sync != op->sync) return FALSE;
++    if (params->handle && op->file->handle != params->handle) return FALSE;
++    if (params->io && op->io != params->io) return FALSE;
++    if (params->tid && op->tid != params->tid) return FALSE;
++    return TRUE;
++}
++
++static BOOL match_file( struct hid_op *op, const void *context )
++{
++    return op->file == context;
++}
++
++/***********************************************************************
++ *           obelisk_hid_cancel
++ *
++ * NtCancelIoFile (only_thread) and NtCancelIoFileEx. TRUE when reads of ours were cancelled.
++ */
++BOOL obelisk_hid_cancel( HANDLE handle, IO_STATUS_BLOCK *io, BOOL only_thread )
++{
++    struct cancel_params params = {handle, io, 0, FALSE};
++    struct list done = LIST_INIT( done );
++    sigset_t sigset;
++
++    if (!shm) return FALSE;
++    if (only_thread) params.tid = HandleToULong( NtCurrentTeb()->ClientId.UniqueThread );
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    take_ops( &done, match_cancel, &params, STATUS_CANCELLED );
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++    if (list_empty( &done )) return FALSE;
++    complete_list( &done );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           obelisk_hid_cancel_sync
++ *
++ * NtCancelSynchronousIoFile on a thread blocked in a read of ours.
++ */
++BOOL obelisk_hid_cancel_sync( HANDLE thread, IO_STATUS_BLOCK *io )
++{
++    struct cancel_params params = {NULL, io, 0, TRUE};
++    struct list done = LIST_INIT( done );
++    THREAD_BASIC_INFORMATION info;
++    sigset_t sigset;
++
++    if (!shm) return FALSE;
++    if (NtQueryInformationThread( thread, ThreadBasicInformation, &info, sizeof(info), NULL )) return FALSE;
++    if (!(params.tid = HandleToULong( info.ClientId.UniqueThread ))) return FALSE;
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    take_ops( &done, match_cancel, &params, STATUS_CANCELLED );
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++    if (list_empty( &done )) return FALSE;
++    complete_list( &done );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           obelisk_hid_opened
++ *
++ * NtCreateFile opened a device: a HID device interface path (\??\HID#...) makes the handle a
++ * candidate, examined at its first read. Other handles never meet this code.
++ */
++void obelisk_hid_opened( HANDLE handle, const OBJECT_ATTRIBUTES *attr )
++{
++    static const WCHAR prefix[] = {'\\','?','?','\\','H','I','D','#'};
++    struct hid_file *file;
++    const WCHAR *name;
++    sigset_t sigset;
++    unsigned int i;
++
++    if (!attr || attr->RootDirectory || !attr->ObjectName || !attr->ObjectName->Buffer) return;
++    if (attr->ObjectName->Length < sizeof(prefix) || !is_enabled()) return;
++    name = attr->ObjectName->Buffer;
++    for (i = 0; i < ARRAY_SIZE(prefix); i++)
++    {
++        WCHAR c = name[i];
++        if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
++        if (c != prefix[i]) return;
++    }
++    if (!(file = calloc( 1, sizeof(*file) ))) return;
++    file->handle = handle;
++    file->refs = 1;
++    file->kind = HID_UNPROBED;
++    file->slot = -1;
++    InterlockedIncrement( &file_count );
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    if (!find_file( handle ))
++    {
++        unsigned int bucket = hash_handle( handle );
++        file->next = files[bucket];
++        files[bucket] = file;
++        file = NULL;
++    }
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++    free( file );
++}
++
++/***********************************************************************
++ *           obelisk_hid_detach
++ *
++ * NtClose or DUPLICATE_CLOSE_SOURCE, inside their fd cache section and before wineserver closes
++ * the handle (its number may be reused at once): forget the handle. Returns what
++ * obelisk_hid_detached() finishes after the section.
++ */
++void *obelisk_hid_detach( HANDLE handle )
++{
++    struct hid_file *file, **prev;
++
++    if (!__atomic_load_n( &file_count, __ATOMIC_ACQUIRE )) return NULL;
++    pthread_mutex_lock( &hid_mutex );  /* signals are blocked in the section */
++    for (prev = &files[hash_handle( handle )]; (file = *prev); prev = &file->next)
++        if (file->handle == handle) break;
++    if (file)
++    {
++        *prev = file->next;
++        file->closed = TRUE;
++    }
++    pthread_mutex_unlock( &hid_mutex );
++    return file;
++}
++
++/***********************************************************************
++ *           obelisk_hid_detached
++ *
++ * The reads of a closed handle end as hidclass ends them.
++ */
++void obelisk_hid_detached( void *ptr )
++{
++    struct list done = LIST_INIT( done );
++    struct hid_file *file = ptr;
++    sigset_t sigset;
++
++    if (!file) return;
++    server_enter_uninterrupted_section( &hid_mutex, &sigset );
++    take_ops( &done, match_file, file, STATUS_DEVICE_NOT_CONNECTED );
++    server_leave_uninterrupted_section( &hid_mutex, &sigset );
++    complete_list( &done );
++    release_file( file );
++}
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1148,6 +1148,13 @@ static int remove_fd_from_cache( HANDLE handle )
+ }
+ 
+ 
++/* for obelisk_hid.c: the shared reports of the Obelisk bus live beside the socket */
++const char *obelisk_hid_server_dir(void)
++{
++    return server_dir;
++}
++
++
+ /***********************************************************************
+  *           server_get_unix_fd
+  *
+@@ -1932,6 +1939,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+ {
+     sigset_t sigset;
+     unsigned int ret;
++    void *hid = NULL;
+     int fd = -1;
+ 
+     if (dest) *dest = 0;
+@@ -1967,6 +1975,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+     {
+         fd = remove_fd_from_cache( source );
+         close_inproc_sync( source );
++        hid = obelisk_hid_detach( source );
+     }
+ 
+     SERVER_START_REQ( dup_handle )
+@@ -1987,6 +1996,7 @@ NTSTATUS WINAPI NtDuplicateObject( HANDLE source_process, HANDLE source, HANDLE
+     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+ 
+     if (fd != -1) close( fd );
++    obelisk_hid_detached( hid );
+     return ret;
+ }
+ 
+@@ -2028,6 +2038,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+     sigset_t sigset;
+     HANDLE port;
+     unsigned int ret;
++    void *hid = NULL;
+     int fd;
+ 
+     if (HandleToLong( handle ) >= ~5 && HandleToLong( handle ) <= ~0)
+@@ -2041,6 +2052,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+      * retrieve it again */
+     fd = remove_fd_from_cache( handle );
+     close_inproc_sync( handle );
++    hid = obelisk_hid_detach( handle );
+ 
+     SERVER_START_REQ( close_handle )
+     {
+@@ -2052,6 +2064,7 @@ NTSTATUS WINAPI NtClose( HANDLE handle )
+     server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+ 
+     if (fd != -1) close( fd );
++    obelisk_hid_detached( hid );
+ 
+     if (ret != STATUS_INVALID_HANDLE || !handle) return ret;
+     if (!peb || !peb->BeingDebugged) return ret;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -254,6 +254,15 @@ extern void start_server( BOOL debug );
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
++extern BOOL obelisk_hid_read( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
++                              IO_STATUS_BLOCK *io, void *buffer, ULONG length, NTSTATUS *ret );
++extern void obelisk_hid_ioctl( HANDLE handle, ULONG code, const void *in, ULONG in_size, NTSTATUS status );
++extern void obelisk_hid_completion_port( HANDLE handle );
++extern void obelisk_hid_opened( HANDLE handle, const OBJECT_ATTRIBUTES *attr );
++extern BOOL obelisk_hid_cancel( HANDLE handle, IO_STATUS_BLOCK *io, BOOL only_thread );
++extern BOOL obelisk_hid_cancel_sync( HANDLE thread, IO_STATUS_BLOCK *io );
++extern void *obelisk_hid_detach( HANDLE handle );
++extern void obelisk_hid_detached( void *file );
+ extern void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+ extern unsigned int server_select( const union select_op *select_op, data_size_t size, UINT flags,
+                                    timeout_t abs_timeout, struct context_data *context, struct user_apc *user_apc );
+diff --git a/dlls/winebus.sys/bus_obelisk.c b/dlls/winebus.sys/bus_obelisk.c
+--- a/dlls/winebus.sys/bus_obelisk.c
++++ b/dlls/winebus.sys/bus_obelisk.c
+@@ -43,9 +43,17 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <pthread.h>
++#include <limits.h>
++#include <time.h>
++#include <sys/mman.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/uio.h>
+ #include <sys/un.h>
++#ifdef __linux__
++#include <sys/syscall.h>
++#include <linux/futex.h>
++#endif
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -62,6 +70,7 @@
+ 
+ #include "unix_private.h"
+ #include "obelisk_input_protocol.h"
++#include "wine/obelisk_hid.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -92,6 +101,7 @@ struct obelisk_device
+     UINT index;                   /* order of arrival, for the Bluetooth address */
+     BYTE sequence;                /* of the PlayStation input reports */
+     BYTE motors[2];               /* last rumble of a PlayStation pad, heavy then light */
++    int slot;                     /* in the shared reports (wine/obelisk_hid.h), -1 without */
+ };
+ 
+ static inline struct obelisk_device *impl_from_unix_device(struct unix_device *iface)
+@@ -126,6 +136,160 @@ static BOOL service_send(UINT type, const void *payload, UINT len)
+     return FALSE;
+ }
+ 
++/* The reports shared with ntdll, which serves ReadFile on these devices from them
++ * (wine/obelisk_hid.h). NULL when WINE_OBELISK_FASTHID=0 or without the wineserver's directory. */
++static struct obk_hid_shm *fasthid;
++
++static void fasthid_wake(void)
++{
++    __atomic_add_fetch(&fasthid->seq, 1, __ATOMIC_SEQ_CST);
++#ifdef __linux__
++    if (__atomic_load_n(&fasthid->waiters, __ATOMIC_SEQ_CST))
++        syscall(__NR_futex, &fasthid->seq, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
++#endif
++}
++
++/* The wineserver's directory, as ntdll's init_server_dir() names it: from the prefix's device and inode. */
++static BOOL get_server_dir(char *dir, size_t size)
++{
++    const char *prefix = getenv("WINEPREFIX"), *home = getenv("HOME");
++    char config[PATH_MAX], path[PATH_MAX + 32];
++    struct stat st;
++    size_t len;
++
++    if (prefix && prefix[0] == '/') snprintf(config, sizeof(config), "%s", prefix);
++    else if (!prefix && home && home[0] == '/') snprintf(config, sizeof(config), "%s/.wine", home);
++    else return FALSE;
++    for (len = strlen(config); len > 1 && config[len - 1] == '/'; len--) config[len - 1] = 0;
++    if (stat(config, &st)) return FALSE;
++    snprintf(dir, size, "/tmp/.wine-%u/server-%llx-%llx", getuid(), (unsigned long long)st.st_dev,
++             (unsigned long long)st.st_ino);
++    snprintf(path, sizeof(path), "%s/socket", dir);
++    return !lstat(path, &st) && S_ISSOCK(st.st_mode);
++}
++
++static void fasthid_init(void)
++{
++    const char *env = getenv("WINE_OBELISK_FASTHID");
++    char dir[PATH_MAX], path[PATH_MAX + 32];
++    struct obk_hid_shm *shm;
++    struct stat st;
++    UINT i;
++    int fd;
++
++    if (env && !strcmp(env, "0")) return;
++    if (!get_server_dir(dir, sizeof(dir)))
++    {
++        WARN("no wineserver directory, no shared reports\n");
++        return;
++    }
++    snprintf(path, sizeof(path), "%s/" OBK_HID_FILE, dir);
++    if ((fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) < 0) return;
++    if (fstat(fd, &st) || (st.st_size != OBK_HID_SIZE && ftruncate(fd, OBK_HID_SIZE)))
++    {
++        close(fd);
++        return;
++    }
++    shm = mmap(NULL, OBK_HID_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (shm == MAP_FAILED) return;
++
++    if (shm->magic != OBK_HID_MAGIC || shm->version != OBK_HID_VERSION || shm->size != OBK_HID_SIZE)
++    {
++        __atomic_store_n(&shm->magic, 0, __ATOMIC_SEQ_CST);
++        memset((char *)shm + sizeof(shm->magic), 0, OBK_HID_SIZE - sizeof(shm->magic));
++    }
++    /* gamepads of a previous winedevice.exe are gone */
++    for (i = 0; i < OBK_HID_SLOTS; i++)
++    {
++        struct obk_hid_slot *slot = &shm->slot[i];
++        if (__atomic_load_n(&slot->state, __ATOMIC_SEQ_CST) == OBK_SLOT_FREE) continue;
++        __atomic_store_n(&slot->state, OBK_SLOT_REMOVED, __ATOMIC_SEQ_CST);
++        __atomic_add_fetch(&slot->generation, 1, __ATOMIC_SEQ_CST);
++    }
++    shm->writer_pid = getpid();
++    shm->version = OBK_HID_VERSION;
++    shm->size = OBK_HID_SIZE;
++    __atomic_store_n(&shm->magic, OBK_HID_MAGIC, __ATOMIC_SEQ_CST);
++    fasthid = shm;
++    fasthid_wake();
++    TRACE("shared reports in %s\n", path);
++}
++
++/* A slot for a new device; obelisk_cs must be held. */
++static int fasthid_add(const struct device_desc *desc, UINT len0, UINT len1)
++{
++    struct obk_hid_slot *slot;
++    int i, found = -1;
++    UINT r;
++
++    if (!fasthid || !len0 || len0 > OBK_HID_DATA0 || len1 > OBK_HID_DATA1) return -1;
++    for (i = 0; i < OBK_HID_SLOTS && found < 0; i++)
++        if (__atomic_load_n(&fasthid->slot[i].state, __ATOMIC_SEQ_CST) == OBK_SLOT_FREE) found = i;
++    for (i = 0; i < OBK_HID_SLOTS && found < 0; i++)
++        if (__atomic_load_n(&fasthid->slot[i].state, __ATOMIC_SEQ_CST) == OBK_SLOT_REMOVED) found = i;
++    if (found < 0) return -1;
++
++    slot = &fasthid->slot[found];
++    __atomic_store_n(&slot->state, OBK_SLOT_INIT, __ATOMIC_SEQ_CST);
++    __atomic_add_fetch(&slot->generation, 1, __ATOMIC_SEQ_CST);
++    for (r = 0; r < OBK_HID_RING; r++) __atomic_store_n(&slot->ring[r].seq, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&slot->head, 0, __ATOMIC_SEQ_CST);
++    slot->streams = len1 ? 2 : 1;
++    slot->vid = desc->vid;
++    slot->pid = desc->pid;
++    slot->version = desc->version;
++    slot->input_len[0] = len0;
++    slot->input_len[1] = len1;
++    for (r = 0; r < ARRAY_SIZE(slot->serial) - 1 && desc->serialnumber[r]; r++) slot->serial[r] = desc->serialnumber[r];
++    slot->serial[r] = 0;
++    __atomic_store_n(&slot->state, OBK_SLOT_LIVE, __ATOMIC_SEQ_CST);
++    return found;
++}
++
++/* obelisk_cs must be held */
++static void fasthid_remove(struct obelisk_device *impl)
++{
++    struct obk_hid_slot *slot;
++
++    if (!fasthid || impl->slot < 0) return;
++    slot = &fasthid->slot[impl->slot];
++    impl->slot = -1;
++    __atomic_store_n(&slot->state, OBK_SLOT_REMOVED, __ATOMIC_SEQ_CST);
++    __atomic_add_fetch(&slot->generation, 1, __ATOMIC_SEQ_CST);
++    fasthid_wake();
++}
++
++/* The next report, as hidclass.sys returns it: padded with zeros to the input length;
++ * obelisk_cs must be held. */
++static void fasthid_publish(struct obelisk_device *impl, const BYTE *report0, UINT size0, const BYTE *report1)
++{
++    struct obk_hid_slot *slot;
++    struct obk_hid_report *entry;
++    UINT n;
++
++    if (!fasthid || impl->slot < 0) return;
++    slot = &fasthid->slot[impl->slot];
++    n = slot->head;
++    entry = &slot->ring[n % OBK_HID_RING];
++    __atomic_store_n(&entry->seq, 0, __ATOMIC_RELAXED);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    size0 = min(size0, slot->input_len[0]);
++    memcpy(entry->data0, report0, size0);
++    memset(entry->data0 + size0, 0, slot->input_len[0] - size0);
++    entry->len[0] = slot->input_len[0];
++    entry->len[1] = report1 ? slot->input_len[1] : 0;
++    if (report1) memcpy(entry->data1, report1, slot->input_len[1]);
++    {
++        struct timespec now;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        entry->stamp = now.tv_sec * 1000000000ull + now.tv_nsec;
++    }
++    __atomic_store_n(&entry->seq, n + 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&slot->head, n + 1, __ATOMIC_SEQ_CST);
++    fasthid_wake();
++}
++
+ static void obelisk_device_destroy(struct unix_device *iface)
+ {
+ }
+@@ -147,6 +311,7 @@ static void obelisk_device_stop(struct unix_device *iface)
+ 
+     pthread_mutex_lock(&obelisk_cs);
+     impl->started = FALSE;
++    fasthid_remove(impl);
+     list_remove(&impl->unix_device.entry);
+     pthread_mutex_unlock(&obelisk_cs);
+ }
+@@ -623,6 +788,64 @@ static void set_report_from_state(struct unix_device *iface, const struct si_ev_
+     }
+ }
+ 
++/* The report of winexinput.sys's XInput HID device for this gamepad's report: the 14-byte
++ * xinput_state after a zero report ID, computed like its translate_report_to_xinput_state()
++ * (HidP values of the axes, hat and first ten buttons, scaled with MulDiv's rounding). */
++#define XINPUT_REPORT_SIZE 15
++
++static LONG muldiv(LONG a, LONG b, LONG c)
++{
++    LONGLONG ret = (a >= 0) == (b >= 0) ? ((LONGLONG)a * b + c / 2) / c : ((LONGLONG)a * b - c / 2) / c;
++    return ret > 2147483647 || ret < -2147483647 ? -1 : ret;
++}
++
++static LONG scale_axis(const struct hid_device_state *state, UINT axis, LONG logical_min, LONG logical_max,
++                       LONG min, LONG max)
++{
++    const BYTE *field = state->report_buf + state->axis_byte_offsets[axis];
++    LONG value = field[0] | field[1] << 8;
++    if (logical_min < 0 && (value & 0x8000)) value -= 0x10000;
++    if (value < logical_min || value > logical_max) return 0;
++    return min + muldiv(value - logical_min, max - min, logical_max - logical_min);
++}
++
++static BOOL build_xinput_report(struct unix_device *iface, BYTE *report)
++{
++    const struct hid_device_state *state = &iface->hid_device_state;
++    UINT i, hat, count = 0, buttons = 0, lt, rt, ly, ry;
++    WORD values[7];
++
++    if (state->abs_axis_count < 6 || state->hatswitch_count < 1 || state->button_count < 14) return FALSE;
++    for (i = 0; i < 6; i++) if (state->axis_sizes[i] != 16) return FALSE;
++
++    hat = state->report_buf[state->hatswitch_start] & 0x0f;
++    if (hat >= 1 && hat <= 8) buttons = hat << 10;
++    for (i = 0; i < 14 && count < 10; i++)
++    {
++        if (!(state->report_buf[state->button_start + i / 8] & (1 << (i % 8)))) continue;
++        count++;
++        if (i < 10) buttons |= 1 << i;
++    }
++    ly = scale_axis(state, 1, -32768, 32767, 0, 65535);
++    ry = scale_axis(state, 3, -32768, 32767, 0, 65535);
++    lt = scale_axis(state, 4, 0, 32767, 0, 255);
++    rt = scale_axis(state, 5, 0, 32767, 0, 255);
++    values[0] = scale_axis(state, 0, -32768, 32767, 0, 65535);
++    values[1] = 65535 - ly;
++    values[2] = scale_axis(state, 2, -32768, 32767, 0, 65535);
++    values[3] = 65535 - ry;
++    values[4] = 0x8000 + ((LONG)lt - (LONG)rt) * 128;
++    values[5] = buttons;
++    values[6] = 0;
++    report[0] = 0;
++    for (i = 0; i < 7; i++)
++    {
++        report[1 + 2 * i] = values[i];
++        report[2 + 2 * i] = values[i] >> 8;
++    }
++    return TRUE;
++}
++
+ static NTSTATUS build_report_descriptor(struct unix_device *iface, BOOL rumble)
+ {
+     static const USAGE_AND_PAGE device_usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
+@@ -687,6 +910,7 @@ static void obelisk_add_device(const struct si_ev_added *added)
+         impl->gamepad_id = added->gamepad_id;
+         impl->kind = kind;
+         impl->index = arrivals++;
++        impl->slot = fasthid_add(&desc, SONY_INPUT_REPORT_SIZE, 0);
+         list_add_tail(&device_list, &impl->unix_device.entry);
+         bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+         return;
+@@ -699,6 +923,12 @@ static void obelisk_add_device(const struct si_ev_added *added)
+         free(impl);
+         return;
+     }
++    {
++        BYTE xinput[XINPUT_REPORT_SIZE];
++        /* winexinput.sys adds the XInput HID device ("&IG_") to every gamepad */
++        BOOL ig = build_xinput_report(&impl->unix_device, xinput);
++        impl->slot = fasthid_add(&desc, impl->unix_device.hid_device_state.report_len, ig ? XINPUT_REPORT_SIZE : 0);
++    }
+     list_add_tail(&device_list, &impl->unix_device.entry);
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+ }
+@@ -731,6 +961,7 @@ static void process_message(const struct si_hdr *hdr, const BYTE *payload)
+     {
+         const struct si_gamepad *gamepad = (const struct si_gamepad *)payload;
+         if (hdr->len < sizeof(*gamepad) || !(impl = find_device(gamepad->gamepad_id))) break;
++        fasthid_remove(impl);
+         bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+         impl->gamepad_id = 0; /* until it stops, matches no gamepad of the service */
+         break;
+@@ -746,6 +977,7 @@ static void process_message(const struct si_hdr *hdr, const BYTE *payload)
+             /* a raw device has no state of its own: before it starts, the state is lost */
+             if (!impl->started) break;
+             build_sony_report(impl, state, report);
++            fasthid_publish(impl, report, sizeof(report), NULL);
+             bus_event_queue_input_report(&event_queue, &impl->unix_device, report, sizeof(report));
+             break;
+         }
+@@ -753,6 +985,12 @@ static void process_message(const struct si_hdr *hdr, const BYTE *payload)
+         set_report_from_state(&impl->unix_device, state);
+         if (!impl->started) break;
+         report = &impl->unix_device.hid_device_state;
++        if (impl->slot >= 0)
++        {
++            BYTE xinput[XINPUT_REPORT_SIZE];
++            BOOL ig = fasthid->slot[impl->slot].streams > 1 && build_xinput_report(&impl->unix_device, xinput);
++            fasthid_publish(impl, report->report_buf, report->report_len, ig ? xinput : NULL);
++        }
+         bus_event_queue_input_report(&event_queue, &impl->unix_device, report->report_buf, report->report_len);
+         break;
+     }
+@@ -779,6 +1017,7 @@ static void read_service(void)
+         {
+             /* a service started again numbers its gamepads from scratch */
+             if (!impl->gamepad_id) continue;
++            fasthid_remove(impl);
+             bus_event_queue_device_removed(&event_queue, &impl->unix_device);
+             impl->gamepad_id = 0;
+         }
+@@ -852,6 +1091,7 @@ NTSTATUS obelisk_bus_init(void *args)
+     strcpy(service_addr.sun_path, path);
+ 
+     if (pipe(control_pipe) < 0) return STATUS_UNSUCCESSFUL;
++    fasthid_init();
+     fcntl(control_pipe[0], F_SETFD, FD_CLOEXEC);
+     fcntl(control_pipe[1], F_SETFD, FD_CLOEXEC);
+ 
+diff --git a/include/Makefile.in b/include/Makefile.in
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1140,6 +1140,7 @@ SOURCES = \
+ 	wine/mscvpdb.h \
+ 	wine/mssign.h \
+ 	wine/nsi.h \
++	wine/obelisk_hid.h \
+ 	wine/opengl_driver.h \
+ 	wine/orpc.idl \
+ 	wine/plugplay.idl \
+diff --git a/include/wine/obelisk_hid.h b/include/wine/obelisk_hid.h
+new file mode 100644
+--- /dev/null
++++ b/include/wine/obelisk_hid.h
+@@ -0,0 +1,77 @@
++/*
++ * Shared input reports of Obelisk's virtual gamepads
++ *
++ * winebus.sys's Obelisk bus (unix side, in winedevice.exe) builds every input report of its
++ * gamepads. It also publishes each one, as hidclass.sys would return it from ReadFile, in this
++ * file of the wineserver's directory, mapped MAP_SHARED by every process of the prefix. ntdll
++ * then serves ReadFile on a HID handle of such a device from here, without the round trip through
++ * wineserver, winedevice.exe, hidclass.sys and back. WINE_OBELISK_FASTHID=0 turns both sides off.
++ *
++ * One writer per slot (the bus thread). A report n of a slot lives in ring[n % OBK_HID_RING]: the
++ * writer stores 0 in its seq, then the data, then n + 1 in seq, then head = n + 1, then bumps the
++ * file's seq and wakes it (a shared futex) when anybody sleeps on it. A reader copies an entry and
++ * keeps it only when seq is n + 1 before and after the copy and the slot's generation did not change.
++ *
++ * Stream 0 is the device's own input report (report ID first, 0 when it has no IDs, padded to the
++ * collection's input length). Stream 1, for an Xbox-style gamepad, is the report of winexinput.sys's
++ * XInput HID device ("&IG_"), the 14-byte xinput_state after a zero report ID.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++#ifndef __WINE_OBELISK_HID_H
++#define __WINE_OBELISK_HID_H
++
++#include <stdint.h>
++
++#define OBK_HID_FILE     "obelisk-hid"
++#define OBK_HID_MAGIC    0x4448424fu /* "OBHD" */
++#define OBK_HID_VERSION  1u
++#define OBK_HID_SLOTS    16
++#define OBK_HID_RING     128         /* reports kept per device; a power of two */
++#define OBK_HID_DATA0    64
++#define OBK_HID_DATA1    48
++
++enum { OBK_SLOT_FREE = 0, OBK_SLOT_INIT = 1, OBK_SLOT_LIVE = 2, OBK_SLOT_REMOVED = 3 };
++
++struct obk_hid_report
++{
++    uint32_t seq;                    /* n + 1 when report n is complete, 0 while it is written */
++    uint16_t len[2];                 /* bytes of each stream, 0 when absent */
++    uint64_t stamp;                  /* CLOCK_MONOTONIC of the publication, in ns, for diagnostics */
++    uint8_t data0[OBK_HID_DATA0];
++    uint8_t data1[OBK_HID_DATA1];
++};
++
++struct obk_hid_slot
++{
++    uint32_t state;                  /* OBK_SLOT_* */
++    uint32_t generation;             /* bumped when the slot is taken or removed */
++    uint32_t head;                   /* reports published since the slot was taken */
++    uint32_t streams;                /* 1 or 2 */
++    uint16_t vid, pid, version;
++    uint16_t input_len[2];           /* hidclass's InputReportByteLength of each stream */
++    uint16_t serial[64];             /* the device's serial number string, UTF-16, NUL-terminated */
++    uint8_t  pad[256 - 26 - 128];
++    struct obk_hid_report ring[OBK_HID_RING];
++};
++
++struct obk_hid_shm
++{
++    uint32_t magic, version, size, writer_pid;
++    uint32_t seq;                    /* futex word: bumped after every report and removal */
++    uint32_t waiters;                /* readers asleep on seq */
++    uint32_t pad[10];
++    struct obk_hid_slot slot[OBK_HID_SLOTS];
++};
++
++#define OBK_HID_SIZE ((sizeof(struct obk_hid_shm) + 0xffff) & ~(size_t)0xffff)
++
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct obk_hid_report) == 128, "obk_hid_report layout");
++_Static_assert(sizeof(struct obk_hid_slot) == 256 + 128 * OBK_HID_RING, "obk_hid_slot layout");
++#endif
++
++#endif /* __WINE_OBELISK_HID_H */

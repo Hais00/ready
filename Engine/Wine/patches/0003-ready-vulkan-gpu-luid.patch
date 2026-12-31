@@ -1,0 +1,57 @@
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -8233,6 +8233,30 @@
+ }
+ 
+ /* Find the GPU LUID corresponding to a device UUID */
++/* No display GPU has the Vulkan UUID asked for. On macOS with an external GPU
++ * the display driver describes the Mac's own GPU, which the Vulkan driver does
++ * not expose: when the system has a single display GPU and Vulkan identified
++ * none (its UUID is unknown), it stands for the GPU applications render on
++ * (see add_gpu), and its LUID is that adapter's. */
++BOOL get_single_unidentified_gpu_luid( LUID *luid, UINT32 *node_mask )
++{
++    static const GUID empty_uuid;
++    struct gpu *gpu, *single = NULL;
++    unsigned int count = 0;
++    BOOL found = FALSE;
++
++    if (!lock_display_devices( FALSE )) return FALSE;
++    LIST_FOR_EACH_ENTRY( gpu, &gpus, struct gpu, entry ) { single = gpu; ++count; }
++    if (count == 1 && IsEqualGUID( &single->uuid, &empty_uuid ))
++    {
++        *luid = single->luid;
++        *node_mask = 1;
++        found = TRUE;
++    }
++    unlock_display_devices();
++    return found;
++}
++
+ BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, char *name )
+ {
+     BOOL found = FALSE;
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1771,6 +1771,8 @@
+     else           uuid = (const GUID *)id_host.deviceUUID;
+ 
+     device_luid_valid = get_gpu_info_from_uuid( uuid, &luid, &node_mask, properties2->properties.deviceName );
++    if (!device_luid_valid && (device_luid_valid = get_single_unidentified_gpu_luid( &luid, &node_mask )))
++        TRACE( "luid for %s: the single display GPU's\n", debugstr_guid(uuid) );
+     if (!device_luid_valid) WARN( "luid for %s not found\n", debugstr_guid(uuid) );
+ 
+     if (id)
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -207,6 +207,7 @@
+ extern void user_check_not_lock(void);
+ extern BOOL get_gpu_uuid_from_luid( const LUID *luid, GUID *uuid );
+ extern BOOL get_gpu_info_from_uuid( const GUID *uuid, LUID *luid, UINT32 *node_mask, char *name );
++extern BOOL get_single_unidentified_gpu_luid( LUID *luid, UINT32 *node_mask );
+ extern BOOL use_default_gamma_ramp(void);
+ extern BOOL get_float_gamma_ramp( float *ramp, LONG *serial );
+ extern BOOL get_global_gamma_ramp( void *data );

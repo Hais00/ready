@@ -1,0 +1,1124 @@
+Ready Linux AArch64 task ABI and ELF loader overlay.
+Base: https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810
+License: MIT (fexdarwin), GPL-3.0-only (LKD). Apply only to the isolated ARM64 stage.
+
+--- a/fexdarwin/include/LkdLoader.h
++++ b/fexdarwin/include/LkdLoader.h
+@@ -4,7 +4,7 @@
+ #include <string>
+ #include <vector>
+ 
+-struct GuestThread;
++#include <lkd/lkd.h>
+ 
+ // Top of the initial stack of every program: 64 MiB under the top of the guest window, above LKD's mmap base (window
+ // top - 128 MiB), like Linux places the stack above the mmap area. Set once the window is known (main.cpp).
+@@ -18,9 +18,11 @@
+   std::vector<std::string> Envp;
+   uint64_t StackTop {};           // guest address of the top of the initial stack
+   uint64_t Uid {1000}, Gid {1000};
+-  uint64_t HwCap {};              // AT_HWCAP (CPUID leaf 1 EDX on x86-64)
++  uint64_t HwCap {};              // AT_HWCAP for the EL0 execution engine
+ };
+ 
+-// Map the program (and its PT_INTERP) through LKD system calls and prepare the initial stack. Fills StartRip/StartRsp of
+-// the thread. Returns false with Err set on failure.
+-bool LkdLoadProgram(GuestThread* GT, const LkdLoadRequest& Req, std::string* Err);
++struct LkdEntry {
++  uint64_t pc, sp;
++};
++
++bool LkdLoadProgram(lkd_task* task, const LkdLoadRequest& Req, LkdEntry& start, std::string* Err);
+--- a/fexdarwin/src/LkdLoader.cpp
++++ b/fexdarwin/src/LkdLoader.cpp
+@@ -3,11 +3,9 @@
+ // the guest root, builds the initial stack (argc, argv, envp, auxv) and sets the entry registers. It only uses LKD system
+ // calls on behalf of the task (openat, pread64, mmap, mprotect, munmap, close), so the VMA table, /proc/self/maps and
+ // file identities are LKD's own. Guest pages are 4 KiB (AT_PAGESZ = 4096).
+-#include "Host.h"
+-#include "LkdGlue.h"
+ #include "LkdLoader.h"
+ 
+-#include <FEXCore/Core/X86Enums.h>
++#include <algorithm>
+ #include <lkd/syscall_nr.h>
+ 
+ #include <cstdlib>
+@@ -15,8 +13,6 @@
+ #include <string>
+ #include <vector>
+ 
+-namespace X = FEXCore::X86State;
+-
+ uint64_t LkdStackTop = 0x3fff'fffe'0000ULL;
+ 
+ // Kernel-internal call of LKD (src/lkd/src/include/lkd_internal.h): runs a syscall handler without the task
+@@ -30,7 +26,7 @@
+ namespace {
+ struct Elf64Ehdr { uint8_t ident[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
+ struct Elf64Phdr { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; };
+-constexpr uint32_t PT_LOAD = 1, PT_INTERP = 3, PT_PHDR = 6, PT_GNU_STACK = 0x6474e551;
++constexpr uint32_t PT_LOAD = 1, PT_INTERP = 3, PT_PHDR = 6;
+ constexpr uint64_t Page = 4096;
+ constexpr uint64_t PageDown(uint64_t V) { return V & ~(Page - 1); }
+ constexpr uint64_t PageUp(uint64_t V) { return (V + Page - 1) & ~(Page - 1); }
+@@ -48,7 +44,9 @@
+   int64_t Open(const std::string& GuestPath) {
+     if (GuestPath.size() + 1 > Page) return -LX_ENAMETOOLONG;
+     if (lkd_user_write(Scratch, GuestPath.c_str(), GuestPath.size() + 1) != 0) return -LX_EFAULT;
+-    return Sys(LKD_NR_openat, static_cast<uint64_t>(-100), Scratch, 0 /*O_RDONLY*/, 0);
++    const auto Check = Sys(LKD_NR_faccessat, LX_AT_FDCWD, Scratch, LX_X_OK);
++    if (Check < 0) return Check;
++    return Sys(LKD_NR_openat, LX_AT_FDCWD, Scratch, LX_O_RDONLY, 0);
+   }
+ 
+   bool PreadAll(int64_t Fd, void* Dst, uint64_t Len, uint64_t Off) {
+@@ -75,32 +73,73 @@
+     const int64_t Fd = Open(GuestPath);
+     if (Fd < 0) { Err = GuestPath + ": open failed " + std::to_string(Fd); return false; }
+     Elf64Ehdr Eh {};
+-    if (!PreadAll(Fd, &Eh, sizeof Eh, 0) || memcmp(Eh.ident, "\177ELF", 4) != 0 || Eh.ident[4] != 2 || Eh.machine != 62) {
+-      Err = GuestPath + ": not an x86-64 ELF64 file";
++    if (!PreadAll(Fd, &Eh, sizeof Eh, 0) || memcmp(Eh.ident, "\177ELF", 4) != 0 || Eh.ident[4] != 2 ||
++        Eh.ident[5] != 1 || Eh.ident[6] != 1 || Eh.machine != 183 || Eh.version != 1 ||
++        (Eh.type != 2 && Eh.type != 3) || Eh.ehsize != sizeof(Eh) ||
++        Eh.phentsize != sizeof(Elf64Phdr) || !Eh.phnum || Eh.phnum > 65536 / sizeof(Elf64Phdr) ||
++        Eh.phoff > INT64_MAX - 65536) {
++      Err = GuestPath + ": expected an AArch64 ELF64 executable";
+       Sys(LKD_NR_close, Fd);
+       return false;
+     }
++    struct CloseFile {
++      Loader& loader;
++      int64_t fd;
++      ~CloseFile() { loader.Sys(LKD_NR_close, fd); }
++    } closeFile { *this, Fd };
++    const int64_t Size = Sys(LKD_NR_lseek, Fd, 0, LX_SEEK_END);
++    if (Size < 0 || Eh.phoff + sizeof(Elf64Phdr) * Eh.phnum > static_cast<uint64_t>(Size)) {
++      Err = "truncated ELF program headers";
++      return false;
++    }
++    const auto InFile = [Size](const Elf64Phdr& P) {
++      return P.offset <= static_cast<uint64_t>(Size) && P.filesz <= static_cast<uint64_t>(Size) - P.offset;
++    };
+     std::vector<Elf64Phdr> Ph(Eh.phnum);
+     if (!PreadAll(Fd, Ph.data(), Eh.phnum * sizeof(Elf64Phdr), Eh.phoff)) { Err = GuestPath + ": cannot read program headers"; return false; }
+-    uint64_t Lo = ~0ULL, Hi = 0;
++    uint64_t Lo = ~0ULL, Hi = 0, Alignment = Page;
++    bool HasEntry = false;
+     for (auto& P : Ph) {
+-      if (P.type == PT_LOAD) { Lo = std::min(Lo, PageDown(P.vaddr)); Hi = std::max(Hi, PageUp(P.vaddr + P.memsz)); }
++      if (P.type == PT_LOAD) {
++        if (P.filesz > P.memsz || P.vaddr >= LkdStackTop || P.memsz > LkdStackTop - P.vaddr ||
++            (P.filesz && !InFile(P)) || (P.vaddr - P.offset) % Page ||
++            (P.align > 1 && ((P.align & (P.align - 1)) || (P.vaddr - P.offset) % P.align || P.align > (1ULL << 30)))) {
++          Err = "invalid PT_LOAD";
++          return false;
++        }
++        if (!P.memsz) continue;
++        Alignment = std::max(Alignment, P.align);
++        Lo = std::min(Lo, PageDown(P.vaddr));
++        Hi = std::max(Hi, PageUp(P.vaddr + P.memsz));
++        if ((P.flags & 1) && Eh.entry >= P.vaddr && Eh.entry - P.vaddr < P.filesz) HasEntry = true;
++      }
+       if (P.type == PT_INTERP) {
++        if (!Out->Interp.empty() || P.filesz < 2 || P.filesz > Page || !InFile(P)) {
++          Err = "invalid PT_INTERP";
++          return false;
++        }
+         std::string S(P.filesz, '\0');
+         if (!PreadAll(Fd, S.data(), P.filesz, P.offset)) { Err = "cannot read PT_INTERP"; return false; }
++        if (S.front() != '/' || S.find('\0') != S.size() - 1) { Err = "invalid interpreter path"; return false; }
+         Out->Interp = S.c_str();
+       }
+     }
++    if (Hi <= Lo || !HasEntry || (Eh.entry & 3)) {
++      Err = "invalid ELF entry point";
++      return false;
++    }
+     const bool Dyn = Eh.type == 3;
+-    uint64_t Bias = 0;
+-    if (Dyn) {
+-      // Reserve the whole image first (like load_elf_binary's total_mapping_size), then map segments with MAP_FIXED.
+-      const int64_t R = Sys(LKD_NR_mmap, Base, Hi - Lo, 0 /*PROT_NONE*/, 0x22 /*MAP_PRIVATE|MAP_ANONYMOUS*/, static_cast<uint64_t>(-1), 0);
+-      if (R < 0 && R > -4096) { Err = GuestPath + ": reserve failed " + std::to_string(R); return false; }
+-      Bias = static_cast<uint64_t>(R) - Lo;
+-    }
++    const uint64_t Extra = Dyn ? Alignment - Page : 0;
++    const uint64_t Length = Hi - Lo + Extra;
++    const int64_t R = Sys(LKD_NR_mmap, Dyn ? Base : Lo, Length, 0,
++                          LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | (Dyn ? 0 : LX_MAP_FIXED_NOREPLACE), -1);
++    if (R < 0 || static_cast<uint64_t>(R) < Lo) { Err = GuestPath + ": cannot reserve image"; return false; }
++    const uint64_t Bias = (static_cast<uint64_t>(R) - Lo + Alignment - 1) & ~(Alignment - 1);
++    const uint64_t Leading = Lo + Bias - R;
++    if (Leading) Sys(LKD_NR_munmap, R, Leading);
++    if (Extra > Leading) Sys(LKD_NR_munmap, Hi + Bias, Extra - Leading);
+     for (auto& P : Ph) {
+-      if (P.type != PT_LOAD) continue;
++      if (P.type != PT_LOAD || !P.memsz) continue;
+       const int Prot = ((P.flags & 4) ? 1 : 0) | ((P.flags & 2) ? 2 : 0) | ((P.flags & 1) ? 4 : 0);
+       const uint64_t SegStart = PageDown(P.vaddr + Bias);
+       const uint64_t FileEnd = P.vaddr + Bias + P.filesz;
+@@ -121,13 +160,15 @@
+         const int64_t R = Sys(LKD_NR_mmap, A, PageUp(MemEnd) - A, Prot, 0x32 /*MAP_PRIVATE|MAP_FIXED|MAP_ANONYMOUS*/, static_cast<uint64_t>(-1), 0);
+         if (R < 0 && R > -4096) { Err = GuestPath + ": bss mmap failed " + std::to_string(R); return false; }
+       }
+-      if (P.filesz && !(Prot & 2)) Sys(LKD_NR_mprotect, SegStart, PageUp(FileEnd) - SegStart, Prot);
++      if (P.filesz && !(Prot & 2) && Sys(LKD_NR_mprotect, SegStart, PageUp(FileEnd) - SegStart, Prot)) {
++        Err = "segment protection failed";
++        return false;
++      }
+       Out->StartCode = std::min(Out->StartCode, P.vaddr + Bias);
+       if ((P.flags & 1) && FileEnd > Out->EndCode) Out->EndCode = FileEnd;
+       if (P.vaddr + Bias > Out->StartData) Out->StartData = P.vaddr + Bias;
+       if (FileEnd > Out->EndData) Out->EndData = FileEnd;
+     }
+-    Sys(LKD_NR_close, Fd);
+     Out->Bias = Bias;
+     Out->Entry = Eh.entry + Bias;
+     Out->PhNum = Eh.phnum;
+@@ -146,8 +187,15 @@
+ };
+ } // namespace
+ 
+-bool LkdLoadProgram(GuestThread* GT, const LkdLoadRequest& Req, std::string* Err) {
+-  Loader L {GT->Task};
++bool LkdLoadProgram(lkd_task* task, const LkdLoadRequest& Req, LkdEntry& start, std::string* Err) {
++  Loader L {task};
++  size_t stackBytes = Req.GuestPath.size() + Req.ExecFn.size() + 1024;
++  for (const auto* strings : { &Req.Argv, &Req.Envp }) {
++    for (const auto& str : *strings) {
++      stackBytes += str.size() + 1 + sizeof(uint64_t);
++      if (stackBytes > LKD_EXEC_MAX_ARGS_BYTES) { *Err = "initial stack too large"; return false; }
++    }
++  }
+   // scratch page and stack
+   L.Scratch = static_cast<uint64_t>(L.Sys(LKD_NR_mmap, 0, Page, 3, 0x22, static_cast<uint64_t>(-1), 0));
+   if (static_cast<int64_t>(L.Scratch) < 0) { *Err = "scratch mmap failed"; return false; }
+@@ -159,23 +207,24 @@
+   }
+ 
+   Loader::Image Exe, Interp;
+-  // ELF_ET_DYN_BASE of x86-64 Linux (2/3 of TASK_SIZE).
+-  if (!L.Map(Req.GuestPath, 0x5555'5555'4000ULL, &Exe)) { *Err = L.Err; return false; }
++  const uint64_t PieBase = (Req.StackTop / 3 * 2 + (static_cast<uint64_t>(arc4random()) << 4)) & ~65535ULL;
++  if (!L.Map(Req.GuestPath, PieBase, &Exe)) { *Err = L.Err; return false; }
+   uint64_t Entry = Exe.Entry, InterpBase = 0;
+   if (!Exe.Interp.empty()) {
+     // The interpreter goes where a plain mmap puts it (top-down below the mmap base), as load_elf_interp does.
+     if (!L.Map(Exe.Interp, 0, &Interp)) { *Err = L.Err; return false; }
++    if (!Interp.Interp.empty()) { *Err = "nested PT_INTERP"; return false; }
+     Entry = Interp.Entry;
+-    InterpBase = Interp.LoadLow;
++    InterpBase = Interp.Bias;
+   }
+   // brk starts at the end of the executable's bss, as load_elf_binary sets mm->start_brk (no randomization).
+-  fexdarwin_lkd_set_image_layout(GT->Task, Exe.LoadHigh, 0);
++  fexdarwin_lkd_set_image_layout(task, Exe.LoadHigh, 0);
+   L.Sys(LKD_NR_brk, 0);
+ 
+   // Stack: 8 MiB below StackTop, PROT_READ|WRITE, then the Linux initial stack layout.
+   const uint64_t StackSize = 8ULL << 20;
+-  // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS | MAP_STACK.
+-  const int64_t SB = L.Sys(LKD_NR_mmap, Req.StackTop - StackSize, StackSize, 3, 0x32 | 0x20000, static_cast<uint64_t>(-1), 0);
++  const int64_t SB = L.Sys(LKD_NR_mmap, Req.StackTop - StackSize, StackSize, LX_PROT_READ | LX_PROT_WRITE,
++                            LX_MAP_PRIVATE | LX_MAP_FIXED_NOREPLACE | LX_MAP_ANONYMOUS | LX_MAP_STACK, -1, 0);
+   if (SB < 0 && SB > -4096) { *Err = "stack mmap failed " + std::to_string(SB); return false; }
+ 
+   // Initial stack as Linux builds it (fs/exec.c copy_strings, fs/binfmt_elf.c create_elf_tables): from the top, one
+@@ -183,7 +232,10 @@
+   // env_start..env_end are contiguous, /proc/<pid>/cmdline and environ read them), then the platform string, AT_RANDOM
+   // bytes, alignment, and argc/argv/envp/auxv.
+   uint64_t Sp = Req.StackTop - 8;
+-  auto PutBytes = [&](uint64_t At, const void* P, size_t N) { lkd_user_write(At, P, N); };
++  bool ok = true;
++  auto PutBytes = [&](uint64_t At, const void* P, size_t N) {
++    if (At < Req.StackTop - StackSize || lkd_user_write(At, P, N)) ok = false;
++  };
+   const std::string ExecFnS = Req.ExecFn.empty() ? Req.GuestPath : Req.ExecFn;
+   Sp -= ExecFnS.size() + 1;
+   const uint64_t ExecFn = Sp;
+@@ -203,9 +255,9 @@
+   std::vector<uint64_t> ArgP, EnvP;
+   const auto EnvRange = PlaceStrings(Req.Envp, &EnvP);
+   const auto ArgRange = PlaceStrings(Req.Argv, &ArgP);
+-  Sp -= 7;
++  Sp -= 8;
+   const uint64_t Platform = Sp;
+-  PutBytes(Platform, "x86_64", 7);
++  PutBytes(Platform, "aarch64", 8);
+   uint8_t Rnd[16];
+   arc4random_buf(Rnd, sizeof Rnd);
+   Sp -= sizeof Rnd;
+@@ -217,9 +269,9 @@
+     7 /*AT_BASE*/, InterpBase, 8 /*AT_FLAGS*/, 0, 9 /*AT_ENTRY*/, Exe.Entry, 11 /*AT_UID*/, Req.Uid, 12 /*AT_EUID*/, Req.Uid,
+     13 /*AT_GID*/, Req.Gid, 14 /*AT_EGID*/, Req.Gid, 15 /*AT_PLATFORM*/, Platform, 16 /*AT_HWCAP*/, Req.HwCap,
+     17 /*AT_CLKTCK*/, 100, 23 /*AT_SECURE*/, 0, 25 /*AT_RANDOM*/, Random, 26 /*AT_HWCAP2*/, 0, 31 /*AT_EXECFN*/, ExecFn,
+-    51 /*AT_MINSIGSTKSZ*/, 3632, 0 /*AT_NULL*/, 0};
++    51 /*AT_MINSIGSTKSZ*/, LX_MINSIGSTKSZ, 0 /*AT_NULL*/, 0};
+   const size_t Words = 1 + ArgP.size() + 1 + EnvP.size() + 1 + Aux.size();
+-  if (Words & 1) Sp -= 8; // keep rsp 16-byte aligned at entry
++  if (Words & 1) Sp -= 8; // keep SP 16-byte aligned at entry
+   std::vector<uint64_t> Block;
+   Block.push_back(ArgP.size());
+   for (auto P : ArgP) Block.push_back(P);
+@@ -228,18 +280,17 @@
+   Block.push_back(0);
+   Block.insert(Block.end(), Aux.begin(), Aux.end());
+   Sp -= Block.size() * 8;
+-  lkd_user_write(Sp, Block.data(), Block.size() * 8);
++  PutBytes(Sp, Block.data(), Block.size() * 8);
++  if (!ok) { *Err = "initial stack write failed"; return false; }
+ 
+   // Layout facts for /proc/<pid>/stat, auxv and PR_GET_AUXV.
+   const uint64_t Layout[11] = {Exe.StartCode, Exe.EndCode, Exe.StartData, Exe.EndData, Exe.LoadHigh, Sp,
+                                ArgRange.first, ArgRange.second, EnvRange.first, EnvRange.second, Exe.Entry};
+-  fexdarwin_lkd_set_proc_layout(GT->Task, Layout, Aux.data(), Aux.size() * 8);
++  fexdarwin_lkd_set_proc_layout(task, Layout, Aux.data(), Aux.size() * 8);
+ 
+   L.Sys(LKD_NR_munmap, L.Scratch, Page);
+   // mm->start_stack: the VMA holding it is reported as [stack] in /proc/<pid>/maps.
+-  fexdarwin_lkd_set_image_layout(GT->Task, Exe.LoadHigh, Sp);
+-  GT->StartRip = Entry;
+-  GT->StartRsp = Sp;
+-  GT->StartRax = 0;
++  fexdarwin_lkd_set_image_layout(task, Exe.LoadHigh, Sp);
++  start = { Entry, Sp };
+   return true;
+ }
+--- a/lkd/include/lkd/abi_x64.h
++++ b/lkd/include/lkd/abi_x64.h
+@@ -182,11 +182,11 @@
+ #define LX_O_NONBLOCK 0004000
+ #define LX_O_DSYNC 0010000
+ #define LX_O_ASYNC 0020000
+-#define LX_O_DIRECT 0040000
+-/* x86-64 value. glibc passes 0 for it, the kernel sets it on every open (F_GETFL shows 0x8000). */
+-#define LX_O_LARGEFILE 0100000
+-#define LX_O_DIRECTORY 0200000
+-#define LX_O_NOFOLLOW 0400000
++/* Linux arm64 keeps these flag values compatible with AArch32. */
++#define LX_O_DIRECTORY 0040000
++#define LX_O_NOFOLLOW 0100000
++#define LX_O_DIRECT 0200000
++#define LX_O_LARGEFILE 0400000
+ #define LX_O_NOATIME 01000000
+ #define LX_O_CLOEXEC 02000000
+ #define LX_O_SYNC 04010000
+@@ -455,7 +455,7 @@
+ #define LX_SS_ONSTACK 1
+ #define LX_SS_DISABLE 2
+ #define LX_SS_AUTODISARM (1u << 31)
+-#define LX_MINSIGSTKSZ 2048
++#define LX_MINSIGSTKSZ 5120
+ #define LX_SIGSTKSZ 8192
+ 
+ #define LX_SI_USER 0
+@@ -566,7 +566,7 @@
+     struct lx_ucontext uc;
+     struct lx_siginfo info;
+ };
+-#define LX_RED_ZONE 128
++#define LX_RED_ZONE 0
+ #define LX_FP_XSTATE_MAGIC1 0x46505853u
+ #define LX_FP_XSTATE_MAGIC2 0x46505845u
+ 
+@@ -867,23 +867,24 @@
+ #define LX_AT_MINSIGSTKSZ 51
+ 
+ /* ---- stat family ------------------------------------------------------------------------------ */
+-/* struct stat on x86-64: 144 bytes. */
++/* Linux AArch64 uses the asm-generic stat layout. */
+ struct lx_stat {
+     uint64_t st_dev;
+     uint64_t st_ino;
+-    uint64_t st_nlink;
+     uint32_t st_mode;
++    uint32_t st_nlink;
+     uint32_t st_uid;
+     uint32_t st_gid;
+-    uint32_t _pad0;
+     uint64_t st_rdev;
++    uint64_t _pad0;
+     int64_t st_size;
+-    int64_t st_blksize;
++    int32_t st_blksize;
++    uint32_t _pad1;
+     int64_t st_blocks;
+     int64_t st_atime_sec, st_atime_nsec;
+     int64_t st_mtime_sec, st_mtime_nsec;
+     int64_t st_ctime_sec, st_ctime_nsec;
+-    int64_t _unused[3];
++    int64_t _unused;
+ };
+ 
+ struct lx_statx_timestamp { int64_t tv_sec; uint32_t tv_nsec; int32_t _pad; };
+@@ -997,8 +998,8 @@
+ #define LX_EPOLL_CTL_DEL 2
+ #define LX_EPOLL_CTL_MOD 3
+ #define LX_EPOLL_CLOEXEC LX_O_CLOEXEC
+-/* x86-64 epoll_event is packed: 12 bytes, data at offset 4. */
+-struct __attribute__((packed)) lx_epoll_event { uint32_t events; uint64_t data; };
++/* Linux AArch64 gives data its natural alignment. */
++struct lx_epoll_event { uint32_t events; uint64_t data; };
+ 
+ #define LX_EFD_SEMAPHORE 1
+ #define LX_EFD_CLOEXEC LX_O_CLOEXEC
+@@ -1357,9 +1358,9 @@
+ _Static_assert(sizeof(struct lx_robust_list_head) == 24, "robust_list_head");
+ _Static_assert(sizeof(struct lx_iovec) == 16, "iovec");
+ _Static_assert(sizeof(struct lx_futex_waitv) == 24, "futex_waitv");
+-_Static_assert(sizeof(struct lx_stat) == 144, "stat");
+-_Static_assert(offsetof(struct lx_stat, st_mode) == 24, "stat.st_mode");
+-_Static_assert(offsetof(struct lx_stat, st_rdev) == 40, "stat.st_rdev");
++_Static_assert(sizeof(struct lx_stat) == 128, "stat");
++_Static_assert(offsetof(struct lx_stat, st_mode) == 16, "stat.st_mode");
++_Static_assert(offsetof(struct lx_stat, st_rdev) == 32, "stat.st_rdev");
+ _Static_assert(offsetof(struct lx_stat, st_size) == 48, "stat.st_size");
+ _Static_assert(offsetof(struct lx_stat, st_atime_sec) == 72, "stat.st_atime");
+ _Static_assert(offsetof(struct lx_stat, st_mtime_sec) == 88, "stat.st_mtime");
+@@ -1374,8 +1375,8 @@
+ _Static_assert(sizeof(struct lx_flock) == 32, "flock");
+ _Static_assert(sizeof(struct lx_termios) == 36, "termios");
+ _Static_assert(sizeof(struct lx_pollfd) == 8, "pollfd");
+-_Static_assert(sizeof(struct lx_epoll_event) == 12, "epoll_event packed");
+-_Static_assert(offsetof(struct lx_epoll_event, data) == 4, "epoll_event.data");
++_Static_assert(sizeof(struct lx_epoll_event) == 16, "epoll_event");
++_Static_assert(offsetof(struct lx_epoll_event, data) == 8, "epoll_event.data");
+ _Static_assert(sizeof(struct lx_inotify_event) == 16, "inotify_event");
+ _Static_assert(sizeof(struct lx_sockaddr_in) == 16 && sizeof(struct lx_sockaddr_in6) == 28, "sockaddr_in*");
+ _Static_assert(sizeof(struct lx_sockaddr_un) == 110 && sizeof(struct lx_sockaddr_nl) == 12, "sockaddr_un/nl");
+--- a/lkd/src/core/dispatch.c
++++ b/lkd/src/core/dispatch.c
+@@ -151,7 +151,10 @@
+     }
+     if (lkd_trace_level() >= 2) lkd_trace_entry(t, &rq);
+ 
+-    if (!skipped) ret = lkd_dispatch(t, &rq);
++    if (!skipped) {
++        ret = ready_ns_request(t, &rq);
++        if (!ret) ret = lkd_dispatch(t, &rq);
++    }
+ 
+     if (ret == LKD_RET_CONTEXT_REPLACED) { disp = LKD_CONTEXT_REPLACED; ret = 0; }
+     else if (ret == LKD_RET_EXIT_THREAD) { disp = LKD_EXIT_THREAD; ret = 0; }
+--- a/lkd/src/fs/memfd.c
++++ b/lkd/src/fs/memfd.c
+@@ -63,6 +63,7 @@
+ 
+ struct fs_memfd {
+     struct fs_file file;          /* must be first: own_offset/pos for reopened descriptions */
++    int read_fd; /* actual Darwin O_RDONLY description for /proc/self/fd and SCM_RIGHTS */
+     _Atomic uint32_t *seals;
+     _Atomic uint32_t private_seals;
+     uint32_t mode;                /* permission bits presented by fstat (chmod changes them) */
+@@ -416,6 +417,7 @@
+ {
+     struct fs_memfd *m = o->priv;
+     if (!m) return;
++    if (m->read_fd >= 0) close(m->read_fd);
+     free(m->file.host_path);
+     free(m);
+     o->priv = NULL;
+@@ -433,15 +435,22 @@
+     struct fs_memfd *m = o->priv;
+     struct fs_memfd *n = calloc(1, sizeof *n);
+     if (!n) return -LX_ENOMEM;
+-    int d = fcntl(o->host_fd, F_DUPFD_CLOEXEC, 0);
++    uint32_t mode = fl & LX_O_ACCMODE;
++    if (mode == LX_O_WRONLY || ((atomic_load(&o->status_flags) & LX_O_ACCMODE) == LX_O_RDONLY && mode != LX_O_RDONLY)) {
++        free(n);
++        return -LX_EACCES;
++    }
++    int d = fcntl(mode == LX_O_RDONLY ? m->read_fd : o->host_fd, F_DUPFD_CLOEXEC, 0);
+     if (d < 0) { free(n); return LKD_HOST_ERR(); }
++    n->read_fd = fcntl(m->read_fd, F_DUPFD_CLOEXEC, 0);
++    if (n->read_fd < 0) { int rc = (int)LKD_HOST_ERR(); close(d); free(n); return rc; }
+     n->seals = m->seals == &m->private_seals ? &n->private_seals : m->seals;
+     if (m->seals == &m->private_seals) atomic_store(&n->private_seals, atomic_load(&m->private_seals));
+     n->mode = m->mode;
+     memcpy(n->name, m->name, sizeof n->name);
+     n->file.own_offset = 1;
+     lkd_fdobj *no = lkd_fdobj_new(LKD_FD_MEMFD, &fs_memfd_ops, d, (fl & (LX_O_ACCMODE | LX_O_APPEND)) | LX_O_LARGEFILE, n);
+-    if (!no) { close(d); free(n); return -LX_ENOMEM; }
++    if (!no) { close(n->read_fd); close(d); free(n); return -LX_ENOMEM; }
+     no->ino = o->ino;
+     no->dev = o->dev;
+     no->gpath = o->gpath ? strdup(o->gpath) : NULL;
+@@ -453,7 +462,7 @@
+     return 0;
+ }
+ 
+-static int memfd_backing(void)
++static int memfd_backing(int *read_fd)
+ {
+     const char *dir = lkd_fs_host_shm_dir();
+     char tmpl[PATH_MAX];
+@@ -466,7 +475,16 @@
+     }
+     int fd = mkstemp(tmpl);
+     if (fd < 0) return -1;
+-    unlink(tmpl);
++    int ro = open(tmpl, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    int unlinked = unlink(tmpl);
++    struct stat a, b;
++    if (ro < 0 || unlinked || fstat(fd, &a) || fstat(ro, &b) ||
++        a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_nlink != 0) {
++        if (ro >= 0) close(ro);
++        close(fd);
++        return -1;
++    }
++    *read_fd = ro;
+     fcntl(fd, F_SETFD, FD_CLOEXEC);
+     return fd;
+ }
+@@ -496,10 +514,10 @@
+     if (flags & LX_MFD_NOEXEC_SEAL) { m->mode = 0666; seals = LX_F_SEAL_EXEC; }
+     else if (flags & LX_MFD_ALLOW_SEALING) seals = 0;
+     atomic_store(m->seals, seals);
+-    int hfd = memfd_backing();
++    int hfd = memfd_backing(&m->read_fd);
+     if (hfd < 0) { int64_t e = LKD_HOST_ERR(); free(m); return e == -LX_EMFILE ? -LX_EMFILE : -LX_ENOMEM; }
+     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_MEMFD, &fs_memfd_ops, hfd, LX_O_RDWR | LX_O_LARGEFILE, m);
+-    if (!o) { close(hfd); free(m); return -LX_ENOMEM; }
++    if (!o) { close(m->read_fd); close(hfd); free(m); return -LX_ENOMEM; }
+     char gp[LX_MFD_NAME_MAX + 16];
+     snprintf(gp, sizeof gp, "/memfd:%s", name);
+     o->gpath = strdup(gp);
+--- a/lkd/src/fs/sys_stat.c
++++ b/lkd/src/fs/sys_stat.c
+@@ -389,7 +389,7 @@
+     if (!r) return -LX_ENOMEM;
+     int rc = fs_resolve(t, LX_AT_FDCWD, path, FS_R_FOLLOW | FS_R_NOMAGIC, r);
+     if (rc == 0) rc = dir_search_ok(t, r);
+-    if (rc == 0 && t->proc && t->proc->cred.euid != 0) rc = -LX_EPERM;
++    if (rc == 0 && t->proc && t->proc->cred.euid != 0 && !(t->proc->cred.cap_eff & READY_CAP_CHROOT)) rc = -LX_EPERM;
+     if (rc == 0) fs_set_root(t, r->gpath);
+     free(r);
+     return rc;
+--- a/lkd/src/fs/vfs.c
++++ b/lkd/src/fs/vfs.c
+@@ -109,7 +109,8 @@
+     if (kind == FS_MNT_HOST) {
+         if (!realpath(host_dir, real)) return LKD_HOST_ERR();
+         if (stat(real, &st) < 0) return LKD_HOST_ERR();
+-        if (!S_ISDIR(st.st_mode)) return -LX_ENOTDIR;
++        /* A host-supplied runtime file can be a read-only mount of its own. */
++        if (!S_ISDIR(st.st_mode) && !(ro && S_ISREG(st.st_mode))) return -LX_ENOTDIR;
+         if (statfs(real, &sfs) < 0) return LKD_HOST_ERR();
+     }
+     pthread_mutex_lock(&g_mount_add_lock);
+--- a/lkd/src/include/fd.h
++++ b/lkd/src/include/fd.h
+@@ -143,6 +143,7 @@
+     LKD_FDREC_PIPE = 5,        /* fs: the guest status flags of a pipe end, sent right before its host pipe */
+     LKD_FDREC_SEQPACKET = 6,   /* net: an AF_UNIX SOCK_SEQPACKET end, sent right before its host datagram socket */
+     LKD_FDREC_CREDS = 7,       /* net: the SCM_CREDENTIALS a sender attached, last of a message's descriptors */
++    LKD_FDREC_STREAM = 8,      /* stream handoff: flags record, acknowledgment pipe, socket */
+     LKD_FDREC_TYPES
+ };
+ #define LKD_FDREC_MAX_DATA (16384u - 32u)
+--- a/lkd/src/include/task.h
++++ b/lkd/src/include/task.h
+@@ -12,6 +12,8 @@
+ 
+ #include "lkd_internal.h"
+ #include "ptrace.h"
++#include "Namespaces.h"
++#include "Seccomp.h"
+ 
+ #define LKD_TASK_MAGIC 0x4c4b4454u /* 'LKDT' */
+ #define LKD_COMM_LEN 16
+@@ -63,11 +65,13 @@
+     int32_t pid;                   /* == tgid == tid of the main thread, family-unique */
+     int32_t ppid, pgid, sid;       /* [reg] refreshed (with exit_signal) through lkd_proc_refresh_ids */
+     int32_t host_pid;              /* getpid() of the macOS process */
++    struct ready_namespaces ns;
+     struct lkd_creds cred;         /* [lock] simplification: per process, not per thread */
+     struct lx_rlimit rlimits[LX_RLIM_NLIMITS]; /* [lock] */
+     uint32_t personality;          /* [lock] */
+     uint8_t dumpable;              /* [lock] 0, 1, 2 as PR_SET_DUMPABLE */
+-    uint8_t no_new_privs;
++    _Atomic uint8_t no_new_privs;
++    _Atomic(struct ready_filter *) filter;
+     uint8_t child_subreaper;
+     int32_t exit_signal;           /* [reg] signal to the parent when the process dies (SIGCHLD once reparented) */
+     char *exe_path;                /* guest path (malloc), target of /proc/<pid>/exe */
+@@ -151,6 +155,7 @@
+ 
+ typedef struct lkd_proc_info {
+     int32_t pid, ppid, pgid, sid;
++    struct ready_namespaces ns;
+     int32_t host_pid;
+     char state;                    /* LKD_PS_* of the main thread, 'Z' for a zombie not yet reaped */
+     int32_t nthreads;
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -58,7 +58,8 @@
+ 
+ int mm_capable(lkd_task *t, int cap)
+ {
+-    return t && t->proc && (t->proc->cred.cap_eff >> cap) & 1;
++    /* User-namespace capabilities do not apply to the shared IPC namespace. */
++    return t && t->proc && !t->proc->ns.user_depth && (t->proc->cred.cap_eff >> cap) & 1;
+ }
+ 
+ /* ---- Invalidation list ------------------------------------------------------------------------- */
+@@ -479,12 +480,17 @@
+     uint64_t avail = fsz > off ? fsz - off : 0;
+     if (avail > n) avail = n;
+     while (done < avail) {
+-        ssize_t r = pread(v->bk->host_fd, h + done, avail - done, (off_t)(off + done + v->bk->hbias));
++        /* A DONTUNMAP or MADV_DONTNEED destination can be a private
++         * mapping of this same vnode. Never fault it in inside pread. */
++        uint8_t bytes[16384];
++        size_t chunk = avail - done < sizeof bytes ? avail - done : sizeof bytes;
++        ssize_t r = pread(v->bk->host_fd, bytes, chunk, (off_t)(off + done + v->bk->hbias));
+         if (r < 0) {
+             if (errno == EINTR) continue;
+             return (int)LKD_HOST_ERR();
+         }
+         if (r == 0) break; /* file shrank: the rest reads as zeros */
++        memcpy(h + done, bytes, (size_t)r);
+         done += (uint64_t)r;
+     }
+     if (done < n) memset(h + done, 0, n - done);
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -258,6 +258,7 @@
+     if ((flags & LX_MREMAP_FIXED) && !(flags & LX_MREMAP_MAYMOVE)) return -LX_EINVAL;
+     if ((flags & LX_MREMAP_DONTUNMAP) && (!(flags & LX_MREMAP_MAYMOVE) || old_len != new_len)) return -LX_EINVAL;
+     if (addr & (GP - 1)) return -LX_EINVAL;
++
+     old_len = GP_ALIGN(old_len);
+     new_len = GP_ALIGN(new_len);
+     if (!new_len) return -LX_EINVAL;
+@@ -268,6 +269,9 @@
+     mm_lock(mm);
+     mm_vma *v = vt_find(&mm->vt, addr);
+     if (!v) { ret = -LX_EFAULT; goto out; }
++    /* DONTUNMAP requires restoring the original file-backed pages. Avoid
++     * moving partial Darwin pages from a live executable between VMAs. */
++    if ((flags & LX_MREMAP_DONTUNMAP) && v->bk) { ret = -LX_EINVAL; goto out; }
+     if (flags & (LX_MREMAP_FIXED | LX_MREMAP_DONTUNMAP)) {
+         ret = remap_to(t, mm, addr, old_len, new_addr, new_len, flags, &iv);
+         goto out;
+--- a/lkd/src/net/net_init.c
++++ b/lkd/src/net/net_init.c
+@@ -78,6 +78,7 @@
+ {
+     (void)t;
+     lkd_fork_reinit_mutex(&g_net_lock, 0);
++    ready_handoff_after_fork();
+     for (int order = 0; order < 2; order++)
+         for (struct net_kqobj *k = g_kqobjs; k; k = k->next)
+             if (k->order == order && k->rebuild) k->rebuild(k->o);
+--- a/lkd/src/net/net_priv.h
++++ b/lkd/src/net/net_priv.h
+@@ -203,6 +203,8 @@
+ extern const lkd_fd_ops net_inotify_ops;
+ 
+ /* Global lock of the module tables (LKD_RANK_EVENTS). */
++int ready_handoff_stream(lkd_fdobj *o, int *fds, int cap);
++void ready_handoff_after_fork(void);
+ void net_lock(void);
+ void net_unlock(void);
+ 
+--- a/lkd/src/net/scm.c
++++ b/lkd/src/net/scm.c
+@@ -175,6 +175,17 @@
+             }
+             uint32_t rtype = 0, rflags = 0;
+             struct stat ps;
++            if (i + 2 < n && lkd_fdrec_peek(fd, &rtype, &rflags) && rtype == LKD_FDREC_STREAM &&
++                fstat(hfds[i + 1], &ps) == 0 && S_ISFIFO(ps.st_mode) &&
++                fstat(hfds[i + 2], &ps) == 0 && S_ISSOCK(ps.st_mode)) {
++                close(fd);
++                close(hfds[i + 1]); /* recvmsg already installed the stream on this side */
++                i += 2;
++                if (import_socket(hfds[i], &o) < 0) { close(hfds[i]); continue; }
++                atomic_store(&o->status_flags, LX_O_RDWR | (rflags & LX_O_NONBLOCK));
++                objs[k++] = o;
++                continue;
++            }
+             if (i + 1 < n && lkd_fdrec_peek(fd, &rtype, &rflags) && rtype == LKD_FDREC_PIPE && fstat(hfds[i + 1], &ps) == 0 &&
+                 S_ISFIFO(ps.st_mode) && lkd_fs_pipe_adopt(hfds[i + 1], rflags, &o) == 0) {
+                 close(fd);                          /* a pipe end: its record, then its host pipe (fs/pipe.c) */
+--- a/lkd/src/net/sockmsg.c
++++ b/lkd/src/net/sockmsg.c
+@@ -448,7 +448,10 @@
+                     if (!x) { ret = -LX_EBADF; break; }
+                     /* a SEQPACKET end keeps its record when it stays in LKD: the family, or this process */
+                     int fam = to_family || (to_self && net_sk(x) && net_is_seqpacket(net_sk(x)));
+-                    int k = net_scm_export(x, hfds + *nh, HOST_MAX_FDS - *nh, fam);
++                    int stream = (to_family || to_self) && net_sk(x) && net_sk(x)->domain == LX_AF_UNIX &&
++                                 net_sk(x)->type == LX_SOCK_STREAM;
++                    int k = stream ? ready_handoff_stream(x, hfds + *nh, HOST_MAX_FDS - *nh) :
++                                     net_scm_export(x, hfds + *nh, HOST_MAX_FDS - *nh, fam);
+                     lkd_fdobj_put(x);
+                     if (k < 0) { ret = k; break; }
+                     *nh += k;
+--- a/lkd/src/net/unixaddr.c
++++ b/lkd/src/net/unixaddr.c
+@@ -165,6 +165,14 @@
+     if (len < 2) return -LX_EINVAL;
+     uint16_t fam;
+     memcpy(&fam, raw, 2);
++    if (t && t->proc && t->proc->ns.net_owner) return -LX_EACCES;
++    const char *probe_port = getenv("READY_ARM_PROBE_PORT");
++    if (probe_port && sk->domain != LX_AF_UNIX) {
++        if (sk->domain != LX_AF_INET || len < 8 || for_bind ||
++            memcmp(raw + 4, "\177\0\0\1", 4) ||
++            strtoul(probe_port, NULL, 10) != (unsigned)raw[2] * 256u + raw[3])
++            return -LX_EACCES;
++    }
+     switch (sk->domain) {
+     case LX_AF_UNIX: {
+         if (fam != LX_AF_UNIX) return -LX_EINVAL;           /* unix_validate_addr */
+--- a/lkd/src/procfs/file.c
++++ b/lkd/src/procfs/file.c
+@@ -102,6 +102,10 @@
+ static int64_t gf_write(lkd_task *t, lkd_fdobj *o, uint64_t gva, uint64_t count, const int64_t *offset)
+ {
+     struct pf_file *f = o->priv;
++    if (f->n.kind == PK_UIDMAP || f->n.kind == PK_GIDMAP || f->n.kind == PK_SETGROUPS) {
++        if (offset && *offset) return -LX_EINVAL;
++        return ready_ns_write(t, f->n.kind, f->n.pid, gva, count);
++    }
+     if (f->n.kind == PK_COMM) {
+         char buf[64];
+         size_t n = count < sizeof buf - 1 ? (size_t)count : sizeof buf - 1;   /* comm_write: TASK_COMM_LEN buffer */
+@@ -257,10 +261,6 @@
+     if ((rc = pf_permission(t, n.mode, n.uid, n.gid, want)) < 0) return rc;
+     if (n.kind == PK_MEM) return pf_mem_open(t, &n, fl, out);
+     if ((rc = mem_open_check(t, &n)) < 0) return rc;
+-    if (n.kind == PK_CPUINFO && !pf_cpuid_available()) {
+-        lkd_log_once("procfs: /proc/cpuinfo needs the engine CPUID provider (lkd_procfs_set_cpuid): ENOSYS");
+-        return -LX_ENOSYS;
+-    }
+     struct pf_file *f = calloc(1, sizeof *f);
+     if (!f) return -LX_ENOMEM;
+     f->n = n;
+--- a/lkd/src/procfs/global.c
++++ b/lkd/src/procfs/global.c
+@@ -181,6 +181,11 @@
+ 
+ static void render_cpuinfo(struct pbuf *b)
+ {
++    if (!pf_cpuid_available()) {
++        for (int i = 0; i < pf_host_ncpu(); ++i)
++            pb_printf(b, "processor\t: %d\nFeatures\t: fp asimd\nCPU architecture: 8\n\n", i);
++        return;
++    }
+     struct lkd_cpuid_regs R[NL];
+     cpuid_all(R);
+     int ncpu = pf_host_ncpu();
+--- a/lkd/src/procfs/node.c
++++ b/lkd/src/procfs/node.c
+@@ -64,6 +64,8 @@
+  * absent in the modeled kernel: io (no CONFIG_TASK_IO_ACCOUNTING data, docs/status/procfs.md),
+  * map_files, ns, sched, stack, pagemap, oom_*, attr, loginuid, uid_map. */
+ static const struct pid_ent g_pid_ents[] = {
++    { "uid_map", PK_UIDMAP, 'f', 0644 }, { "gid_map", PK_GIDMAP, 'f', 0644 },
++    { "setgroups", PK_SETGROUPS, 'f', 0644 }, { "ns", PK_NSDIR, 'd', 0555 },
+     { "task", PK_TASKDIR, 'd', 0555 }, { "fd", PK_FDDIR, 'd', 0500 }, { "fdinfo", PK_FDINFODIR, 'd', 0555 },
+     { "net", PK_PNETDIR, 'd', 0555 }, { "environ", PK_ENVIRON, 'f', 0400 }, { "auxv", PK_AUXV, 'f', 0400 },
+     { "status", PK_STATUS, 'f', 0444 }, { "personality", PK_PERSONALITY, 'f', 0400 },
+@@ -160,6 +162,12 @@
+         if (e->type == 'd') set_dir(n, e->perm);
+         else if (e->type == 'l') { set_lnk(n); n->magic = 1; }
+         else set_reg(n, e->perm);
++        if (n->kind == PK_TASKDIR) {
++            int32_t tids[512];
++            int count = pf_be.tid_list(dir->pid, tids, 512);
++            if (count < 0) return count;
++            n->nlink = 2 + count;
++        }
+         own(n);
+         return 0;
+     }
+@@ -229,6 +237,7 @@
+                     found = 1;
+                 }
+             }
++            if (found && t && t->proc && !ready_ns_visible(t->proc, &pi->ns)) found = 0;
+             if (found) {
+                 n->kind = PK_PID;
+                 set_dir(n, 0555);
+@@ -257,6 +266,15 @@
+     case PK_PID:
+     case PK_TID:
+         return step_pid_dir(t, dir, name, n);
++    case PK_NSDIR:
++        pid_common(dir, n);
++        if (!strcmp(name, "user")) n->kind = PK_NS_USER;
++        else if (!strcmp(name, "pid")) n->kind = PK_NS_PID;
++        else if (!strcmp(name, "net")) n->kind = PK_NS_NET;
++        else return -LX_ENOENT;
++        set_reg(n, 0444);
++        own(n);
++        return 0;
+     case PK_TASKDIR: {
+         if (!parse_num(name, &num)) return -LX_ENOENT;
+         int32_t tids[512];
+@@ -383,7 +401,14 @@
+         if (!list) return -LX_ENOMEM;
+         int c = pf_be.proc_list(list, 1024);
+         int r = 0;
+-        if (i < (uint64_t)c) { snprintf(name, 256, "%d", list[i].pid); *dt = LX_DT_DIR; r = 1; }
++        for (int j = 0; j < c; ++j) {
++            if (t && t->proc && !ready_ns_visible(t->proc, &list[j].ns)) continue;
++            if (i-- != 0) continue;
++            snprintf(name, 256, "%d", list[j].pid);
++            *dt = LX_DT_DIR;
++            r = 1;
++            break;
++        }
+         free(list);
+         return r;
+     }
+@@ -396,6 +421,10 @@
+             if (k++ == i) return emit(e->name, dt_of(e->type), name, dt);
+         }
+         return 0;
++    }
++    case PK_NSDIR: {
++        const char *names[] = { "user", "pid", "net" };
++        return i < 3 ? emit(names[i], LX_DT_REG, name, dt) : 0;
+     }
+     case PK_TASKDIR: {
+         int32_t tids[512];
+--- a/lkd/src/procfs/pid.c
++++ b/lkd/src/procfs/pid.c
+@@ -214,6 +214,13 @@
+ 
+ /* ---- status ------------------------------------------------------------------------------------ */
+ 
++static void namespace_ids(struct pbuf *b, const char *label, int32_t id, const struct ready_namespaces *ns)
++{
++    pb_printf(b, "\n%s:\t%d", label, id);
++    for (unsigned i = 0; i < ns->pid_depth; ++i)
++        pb_printf(b, "\t%d", id < ns->init[i] ? 0 : id == ns->init[i] ? 1 : id);
++}
++
+ static void render_status(const struct lkd_procfs_wire *rq, const struct snap *s, struct pbuf *b)
+ {
+     lkd_task *tk = s->tk;
+@@ -229,7 +236,11 @@
+     pb_printf(b, "FDSize:\t%d\nGroups:\t", fdsize_of(tk));
+     for (uint32_t i = 0; i < s->cred.ngroups; i++) pb_printf(b, "%s%u", i ? " " : "", s->cred.groups[i]);
+     pb_putc(b, ' ');   /* Linux appends a space after the list (fs/proc/array.c) */
+-    pb_printf(b, "\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\nKthread:\t0\n", s->pid, tk->tid, s->pgid, s->sid);
++    namespace_ids(b, "NStgid", s->pid, &tk->proc->ns);
++    namespace_ids(b, "NSpid", tk->tid, &tk->proc->ns);
++    namespace_ids(b, "NSpgid", s->pgid, &tk->proc->ns);
++    namespace_ids(b, "NSsid", s->sid, &tk->proc->ns);
++    pb_puts(b, "\nKthread:\t0\n");
+     if (tk->mm) {
+         struct lkd_mm_stats st;
+         if (lkd_mm_stats(tk->mm, &st) == 0) {
+@@ -274,9 +285,9 @@
+               (unsigned long long)s->cred.cap_inh, (unsigned long long)s->cred.cap_perm,
+               (unsigned long long)s->cred.cap_eff, (unsigned long long)s->cred.cap_bset,
+               (unsigned long long)s->cred.cap_amb);
+-    /* No Seccomp lines: the modeled kernel has no CONFIG_SECCOMP (docs/requests/task-2.md point 9).
+-     * prctl(PR_GET_SPECULATION_CTRL) answers "not affected" in the task module. */
+     pb_printf(b, "NoNewPrivs:\t%d\n", s->no_new_privs ? 1 : 0);
++    unsigned filters = ready_seccomp_count(tk->proc);
++    pb_printf(b, "Seccomp:\t%d\nSeccomp_filters:\t%u\n", filters ? 2 : 0, filters);
+     pb_puts(b, "Speculation_Store_Bypass:\tnot vulnerable\nSpeculationIndirectBranch:\tnot affected\n");
+     pb_puts(b, "Cpus_allowed:\t");
+     int ncpu = lkd_procfs_ncpu();
+@@ -495,6 +506,16 @@
+     snap_get(tk, &s);
+     int rc = 0;
+     switch (rq->kind) {
++    case PK_UIDMAP: case PK_GIDMAP: {
++        const struct ready_namespaces *ns = &tk->proc->ns;
++        int gid = rq->kind == PK_GIDMAP;
++        unsigned id = gid ? s.cred.egid : s.cred.euid;
++        if (!ns->user_depth) pb_puts(b, "         0          0 4294967295\n");
++        else if (!(gid ? ns->gid_pending : ns->uid_pending)) pb_printf(b, "%10u %10u          1\n", id, id);
++        break;
++    }
++    case PK_SETGROUPS: pb_puts(b, tk->proc->ns.groups_denied ? "deny\n" : "allow\n"); break;
++    case PK_NS_USER: case PK_NS_PID: case PK_NS_NET: rc = -LX_EINVAL; break;
+     case PK_STATUS: render_status(rq, &s, b); break;
+     case PK_STAT: render_stat(rq, &s, b); break;
+     case PK_STATM: render_statm(&s, b); break;
+--- a/lkd/src/procfs/procfs_priv.h
++++ b/lkd/src/procfs/procfs_priv.h
+@@ -60,6 +60,7 @@
+     PK_ENVIRON, PK_AUXV, PK_STATUS, PK_PERSONALITY, PK_LIMITS, PK_COMM, PK_SYSCALL, PK_CMDLINE,
+     PK_STAT, PK_STATM, PK_MAPS, PK_MEM, PK_CWD, PK_ROOTLNK, PK_EXE, PK_MOUNTS, PK_MOUNTINFO, PK_SMAPS,
+     PK_WCHAN, PK_CGROUP,
++    PK_UIDMAP, PK_GIDMAP, PK_SETGROUPS, PK_NSDIR, PK_NS_USER, PK_NS_PID, PK_NS_NET,
+     PK_HOSTPID,             /* LKD's own lkd_host_pid, not a Linux file */
+     /* /sys dynamic */
+     PK_CPUN, PK_TOPODIR, PK_TOPO, PK_CACHEDIR, PK_CACHEIDX, PK_CACHEF, PK_FREQDIR, PK_FREQ,
+--- a/lkd/src/sig/deliver.c
++++ b/lkd/src/sig/deliver.c
+@@ -469,7 +469,7 @@
+     info.si_code = LX_SYS_USER_DISPATCH;
+     info.u.sys.call_addr = call_addr;
+     info.u.sys.syscall = nr;
+-    info.u.sys.arch = LX_AUDIT_ARCH_X86_64;
++    info.u.sys.arch = 0xc00000b7U; /* AUDIT_ARCH_AARCH64 */
+     sig_send_task_full(t, LX_SIGSYS, &info, 1, 1);
+ }
+ 
+--- a/lkd/src/sig/sem.c
++++ b/lkd/src/sig/sem.c
+@@ -185,7 +185,7 @@
+ static int32_t guest_pid(lkd_task *t) { return t && t->proc ? t->proc->pid : 0; }
+ static uint32_t euid(lkd_task *t) { return t && t->proc ? t->proc->cred.euid : 0; }
+ static uint32_t egid(lkd_task *t) { return t && t->proc ? t->proc->cred.egid : 0; }
+-static int capable(lkd_task *t, int cap) { return t && t->proc && ((t->proc->cred.cap_eff >> cap) & 1); }
++static int capable(lkd_task *t, int cap) { return t && t->proc && !t->proc->ns.user_depth && ((t->proc->cred.cap_eff >> cap) & 1); }
+ static int64_t now_s(void) { return lkd_guest_clock_ns(LX_CLOCK_REALTIME) / 1000000000ll; }
+ 
+ /* The host process is gone or a zombie. kill(pid, 0) still succeeds on a zombie, and the parent that would
+--- a/lkd/src/task/clone.c
++++ b/lkd/src/task/clone.c
+@@ -121,7 +121,8 @@
+     if ((f & LX_CLONE_SIGHAND) && !(f & LX_CLONE_VM)) return -LX_EINVAL;
+     if ((f & LX_CLONE_THREAD) && (f & (LX_CLONE_NEWUSER | LX_CLONE_NEWPID))) return -LX_EINVAL;
+     if ((f & LX_CLONE_PIDFD) && (f & LX_CLONE_DETACHED)) return -LX_EINVAL;
+-    if (f & NS_FLAGS) return -LX_EPERM; /* namespaces need CAP_SYS_ADMIN; user namespaces not provided */
++    if (f & NS_FLAGS & ~(LX_CLONE_NEWUSER | LX_CLONE_NEWPID | LX_CLONE_NEWNET)) return -LX_EPERM;
++    if ((f & NS_FLAGS) && (f & (LX_CLONE_VM | LX_CLONE_PARENT))) return -LX_EINVAL;
+     if (f & LX_CLONE_PIDFD) {
+         lkd_log_once("clone with CLONE_PIDFD: pidfds are not provided");
+         return -LX_EINVAL;
+@@ -247,6 +248,7 @@
+     uint64_t f = k->flags | (uint64_t)k->exit_signal;
+     struct lkd_proc *np = proc_new_from(t, pid, f);
+     if (!np) return -LX_ENOMEM;
++    ready_ns_enter(np, f);
+     fam_lock();
+     int re = proc_register_locked(np, NULL, pid, t->comm, t->tid);
+     struct fam_proc *r = fam_proc_find(pid);
+@@ -278,6 +280,11 @@
+         /* child: t is now the child (task fork_child hook). See ptrace.h: the tracer link copied from
+          * the parent is in t->ptrace when ptrace decides auto-attach. */
+         lkd_ptrace_task_init(t, t, f);
++        if (k->stack || (f & LX_CLONE_SETTLS)) {
++            lkd_regs regs;
++            if (start_regs(t, k, &regs) < 0 || lkd_engine()->set_regs(t, &regs) < 0)
++                return -LX_EFAULT;
++        }
+         if (f & LX_CLONE_CHILD_SETTID) lkd_user_write(k->ctid, &pid, sizeof pid); /* schedule_tail() */
+         return 0;
+     }
+@@ -315,6 +322,8 @@
+ {
+     int64_t e = validate(k);
+     if (e < 0) return e;
++    e = ready_ns_check(t, k->flags);
++    if (e < 0) return e;
+     if (k->flags & LX_CLONE_THREAD) k->exit_signal = 0;
+     if (k->flags & LX_CLONE_VM) return clone_in_process(t, k);
+     return clone_fork(t, k);
+@@ -324,9 +333,9 @@
+ 
+ LKD_SYSCALL(clone)
+ {
+-    /* x86-64: clone(flags, newsp, parent_tidptr, child_tidptr, tls) */
++    /* arm64: clone(flags, newsp, parent_tidptr, tls, child_tidptr) */
+     uint64_t raw = LKD_ARGU(0) & LEGACY_FLAGS;
+-    struct kclone k = { raw & ~CSIGNAL, (int)(raw & CSIGNAL), LKD_ARGU(1), LKD_ARGP(2), LKD_ARGP(3), LKD_ARGU(4), LKD_ARGP(2) };
++    struct kclone k = { raw & ~CSIGNAL, (int)(raw & CSIGNAL), LKD_ARGU(1), LKD_ARGP(2), LKD_ARGP(4), LKD_ARGU(3), LKD_ARGP(2) };
+     if ((k.flags & LX_CLONE_PIDFD) && (k.flags & LX_CLONE_PARENT_SETTID)) return -LX_EINVAL; /* same pointer */
+     if (k.exit_signal > LX_NSIG) return -LX_EINVAL;
+     return do_clone(t, &k);
+--- a/lkd/src/task/exec.c
++++ b/lkd/src/task/exec.c
+@@ -55,7 +55,7 @@
+         if (b[4] != 2 || b[5] != 1) return -LX_ENOEXEC;          /* ELFCLASS64, ELFDATA2LSB */
+         unsigned type = b[16] | (b[17] << 8), mach = b[18] | (b[19] << 8);
+         if (type != 2 && type != 3) return -LX_ENOEXEC;          /* ET_EXEC, ET_DYN */
+-        if (mach != 62) return -LX_ENOEXEC;                      /* EM_X86_64; no IA32 emulation */
++        if (mach != 183) return -LX_ENOEXEC;                     /* EM_AARCH64 */
+         return EXEC_KIND_ELF64;
+     }
+     return -LX_ENOEXEC;
+@@ -348,6 +348,7 @@
+     task_mm_release(t); /* exec_mm_release(): robust list and clear_child_tid of the old image */
+     t->restart.fn = NULL;
+     t->sud_on = 0; /* syscall user dispatch does not survive exec */
++    p->cred.cap_eff = p->cred.cap_perm = p->cred.cap_amb; /* no file capabilities */
+     t->sud_offset = t->sud_len = t->sud_selector = 0;
+     const lkd_exec_image *img = g_pending.img;
+     if (!img) return; /* commit called outside execve: nothing to rename */
+--- a/lkd/src/task/ids.c
++++ b/lkd/src/task/ids.c
+@@ -7,13 +7,13 @@
+ 
+ #define UID_INVALID 0xffffffffu
+ 
+-LKD_SYSCALL(getpid) { return t->proc->pid; }
+-LKD_SYSCALL(gettid) { return t->tid; }
++LKD_SYSCALL(getpid) { return ready_ns_id(t->proc, t->proc->pid); }
++LKD_SYSCALL(gettid) { return ready_ns_id(t->proc, t->tid); }
+ 
+ LKD_SYSCALL(getppid)
+ {
+     lkd_proc_refresh_ids(t->proc);
+-    return t->proc->ppid;
++    return ready_ns_id(t->proc, t->proc->ppid);
+ }
+ 
+ LKD_SYSCALL(getpgrp)
+@@ -27,7 +27,7 @@
+     if (pid < 0) return -LX_ESRCH; /* find_task_by_vpid of a negative id finds nothing */
+     if (pid == 0 || pid == t->proc->pid) {
+         lkd_proc_refresh_ids(t->proc);
+-        return want_sid ? t->proc->sid : t->proc->pgid;
++        return ready_ns_id(t->proc, want_sid ? t->proc->sid : t->proc->pgid);
+     }
+     int64_t r = -LX_ESRCH;
+     fam_lock();
+@@ -116,10 +116,10 @@
+ 
+ static void publish_creds(lkd_task *t) { lkd_registry_publish(t); }
+ 
+-LKD_SYSCALL(getuid) { return t->proc->cred.uid; }
+-LKD_SYSCALL(geteuid) { return t->proc->cred.euid; }
+-LKD_SYSCALL(getgid) { return t->proc->cred.gid; }
+-LKD_SYSCALL(getegid) { return t->proc->cred.egid; }
++LKD_SYSCALL(getuid) { return t->proc->ns.uid_pending ? 65534 : t->proc->cred.uid; }
++LKD_SYSCALL(geteuid) { return t->proc->ns.uid_pending ? 65534 : t->proc->cred.euid; }
++LKD_SYSCALL(getgid) { return t->proc->ns.gid_pending ? 65534 : t->proc->cred.gid; }
++LKD_SYSCALL(getegid) { return t->proc->ns.gid_pending ? 65534 : t->proc->cred.egid; }
+ 
+ static int64_t put3(uint64_t a, uint64_t b, uint64_t c, uint32_t x, uint32_t y, uint32_t z)
+ {
+@@ -130,12 +130,14 @@
+ LKD_SYSCALL(getresuid)
+ {
+     struct lkd_creds *c = &t->proc->cred;
++    if (t->proc->ns.uid_pending) return put3(LKD_ARGP(0), LKD_ARGP(1), LKD_ARGP(2), 65534, 65534, 65534);
+     return put3(LKD_ARGP(0), LKD_ARGP(1), LKD_ARGP(2), c->uid, c->euid, c->suid);
+ }
+ 
+ LKD_SYSCALL(getresgid)
+ {
+     struct lkd_creds *c = &t->proc->cred;
++    if (t->proc->ns.gid_pending) return put3(LKD_ARGP(0), LKD_ARGP(1), LKD_ARGP(2), 65534, 65534, 65534);
+     return put3(LKD_ARGP(0), LKD_ARGP(1), LKD_ARGP(2), c->gid, c->egid, c->sgid);
+ }
+ 
+@@ -272,12 +274,8 @@
+     if (!data || words < 0) return (!data && words == -LX_EINVAL) ? 0 : (words < 0 ? words : 0);
+     if (h.pid < 0) return -LX_EINVAL;
+     struct lkd_creds c = t->proc->cred;
+-    if (h.pid != 0 && h.pid != t->proc->pid && h.pid != t->tid) {
+-        lkd_proc_info pi;
+-        lkd_tid_info ti;
+-        if (lkd_proc_lookup(h.pid, &pi) < 0 && lkd_tid_lookup(h.pid, &ti) < 0) return -LX_ESRCH;
+-        /* every task of the family runs with the same (empty) capability sets */
+-    }
++    if (h.pid && h.pid != ready_ns_id(t->proc, t->proc->pid) && h.pid != ready_ns_id(t->proc, t->tid))
++        return -LX_ESRCH;
+     struct lx_cap_data d[2];
+     memset(d, 0, sizeof d);
+     for (int i = 0; i < 2; i++) {
+@@ -294,7 +292,7 @@
+     struct lx_cap_header h;
+     int words = cap_words(t, LKD_ARGP(0), &h);
+     if (words < 0) return words;
+-    if (h.pid != 0 && h.pid != t->tid) return -LX_EPERM; /* may only affect current now */
++    if (h.pid != 0 && h.pid != ready_ns_id(t->proc, t->tid)) return -LX_EPERM; /* may only affect current now */
+     struct lx_cap_data d[2];
+     memset(d, 0, sizeof d);
+     if (lkd_user_read(LKD_ARGP(1), d, (size_t)words * sizeof d[0])) return -LX_EFAULT;
+--- a/lkd/src/task/sys.c
++++ b/lkd/src/task/sys.c
+@@ -31,7 +31,7 @@
+     snprintf(u->nodename, sizeof u->nodename, "%s", fam_hostname());
+     snprintf(u->release, sizeof u->release, "%s", LKD_UNAME_RELEASE);
+     snprintf(u->version, sizeof u->version, "%s", LKD_UNAME_VERSION);
+-    snprintf(u->machine, sizeof u->machine, "x86_64");
++    snprintf(u->machine, sizeof u->machine, "aarch64");
+     snprintf(u->domainname, sizeof u->domainname, "%s", fam_domainname());
+     return 0;
+ }
+@@ -647,7 +647,7 @@
+ LKD_SYSCALL(set_tid_address)
+ {
+     t->clear_child_tid = LKD_ARGP(0);
+-    return t->tid;
++    return ready_ns_id(t->proc, t->tid);
+ }
+ 
+ LKD_SYSCALL(set_robust_list)
+@@ -866,8 +866,9 @@
+     case LX_PR_GET_NAME:
+         return lkd_user_write(a2, t->comm, LKD_COMM_LEN) ? -LX_EFAULT : 0;
+     case LX_PR_GET_SECCOMP:
++        return ready_seccomp_count(p) ? 2 : 0;
+     case LX_PR_SET_SECCOMP:
+-        return -LX_EINVAL; /* modeled kernel: CONFIG_SECCOMP off (no syscall filter can be enforced) */
++        return a2 == 2 ? ready_seccomp_install(t, 0, a3) : -LX_EINVAL;
+     case LX_PR_CAPBSET_READ:
+         if (a2 > CAP_LAST_CAP) return -LX_EINVAL;
+         return (p->cred.cap_bset >> a2) & 1;
+@@ -1053,8 +1054,10 @@
+         if (n > 1) return -LX_EINVAL;
+     }
+     if (f & NEW_NS) {
+-        /* Namespaces need CAP_SYS_ADMIN; user namespaces are not provided either (documented). */
+-        return -LX_EPERM;
++        if (f != LX_CLONE_NEWUSER || t->proc->nthreads != 1) return -LX_EPERM;
++        int e = ready_ns_check(t, f);
++        if (e < 0) return e;
++        f |= LX_CLONE_FS;
+     }
+     if (f & LX_CLONE_FILES) {
+         lkd_fdtable *old = t->fdt, *n = lkd_fdtable_clone(old, 0);
+@@ -1068,6 +1071,10 @@
+         t->fsctx = n;
+         lkd_fsctx_put(old);
+     }
++    if (f & LX_CLONE_NEWUSER) {
++        ready_ns_enter(t->proc, f);
++        lkd_registry_publish(t);
++    }
+     return 0;
+ }
+ 
+@@ -1081,6 +1088,7 @@
+ 
+ void task_sys_register(void)
+ {
++    ready_seccomp_register();
+     LKD_REGISTER(uname); LKD_REGISTER(sethostname); LKD_REGISTER(setdomainname);
+     LKD_REGISTER(getrlimit); LKD_REGISTER(setrlimit); LKD_REGISTER(prlimit64);
+     LKD_REGISTER(getrusage); LKD_REGISTER(times); LKD_REGISTER(sysinfo);
+--- a/lkd/src/task/tasks.c
++++ b/lkd/src/task/tasks.c
+@@ -127,6 +127,8 @@
+         p->sid = pp->sid;
+         pthread_mutex_lock(&pp->lock);
+         p->cred = pp->cred;
++        p->ns = pp->ns;
++        ready_seccomp_inherit(p, pp);
+         memcpy(p->rlimits, pp->rlimits, sizeof p->rlimits);
+         p->personality = pp->personality;
+         p->dumpable = pp->dumpable;
+@@ -166,6 +168,7 @@
+ void proc_free(struct lkd_proc *p)
+ {
+     if (!p) return;
++    ready_seccomp_release(p);
+     if (p->wait) itimers_proc_exit(p);
+     free(p->exe_path);
+     free(p->cmdline);
+@@ -309,6 +312,7 @@
+     struct fam_proc *r = p->wait ? p->wait->rec : NULL;
+     if (!r || r->info.pid != p->pid) return;
+     lkd_proc_info *i = &r->info;
++    i->ns = p->ns;
+     i->host_pid = p->host_pid;
+     if (!(atomic_load(&r->flags) & RF_ZOMBIE)) {
+         if (leader) i->state = task_state_char(leader);

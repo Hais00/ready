@@ -1,0 +1,206 @@
+{
+  "indexes": {
+    "trixie": {
+      "packagesSHA256": "be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412",
+      "releaseSHA256": "85db0e6a65df5e63f8fc362ea469eac0f123df5b639a7eefdd08435cac082e83"
+    },
+    "trixie-security": {
+      "packagesSHA256": "437e8cbd4e5a056a943f0ab398d239bae58fc53c2d1e2bffd83c9410a666cddf",
+      "releaseSHA256": "38034ad3c32ef4dc415a0feadf806181d481d41e9c2e34a36f6c7caf0862d8d9"
+    }
+  },
+  "packages": {
+    "libatomic1": {
+      "index": "trixie",
+      "sha256": "212b399aae2f7299203d261a57e49372e09565a9a5ea971905f94a3960366c05",
+      "size": 9308,
+      "source": "gcc-14",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libatomic1_14.2.0-19_amd64.deb",
+      "version": "14.2.0-19"
+    },
+    "libbrotli1": {
+      "index": "trixie",
+      "sha256": "db46824c60fee46aff3cc0be3e5f736bc606cae669b1fb17516a41e8073251a9",
+      "size": 303640,
+      "source": "brotli",
+      "url": "https://deb.debian.org/debian/pool/main/b/brotli/libbrotli1_1.1.0-2+deb13u1_amd64.deb",
+      "version": "1.1.0-2+deb13u1"
+    },
+    "libcom-err2": {
+      "index": "trixie",
+      "sha256": "bd43e020b8fed399db3eebf098111f10fba4c436fff99ccad72cc7e27c9764ec",
+      "size": 25036,
+      "source": "e2fsprogs (1.47.2-3)",
+      "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/libcom-err2_1.47.2-3+b12_amd64.deb",
+      "version": "1.47.2-3+b12"
+    },
+    "libcurl4t64": {
+      "index": "trixie",
+      "sha256": "4f89bd3e7a33bbd8f7422817a8a8e2233c9e194fda9c331e33bf98705f525bfc",
+      "size": 391640,
+      "source": "curl",
+      "url": "https://deb.debian.org/debian/pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u7_amd64.deb",
+      "version": "8.14.1-2+deb13u7"
+    },
+    "libdbus-1-3": {
+      "index": "trixie-security",
+      "sha256": "d31c57efd9f75dbc86732f016ef7fb244edd9d0908186aaeddc7b6fb9109ff99",
+      "size": 180808,
+      "source": "dbus",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/d/dbus/libdbus-1-3_1.16.6-0+deb13u1_amd64.deb",
+      "version": "1.16.6-0+deb13u1"
+    },
+    "libelf1t64": {
+      "index": "trixie",
+      "sha256": "94497b7e17b6f574a0605b380d454e20d3f01a9c63b70c2a2263f679d30053e1",
+      "size": 189408,
+      "source": "elfutils",
+      "url": "https://deb.debian.org/debian/pool/main/e/elfutils/libelf1t64_0.192-4_amd64.deb",
+      "version": "0.192-4"
+    },
+    "libgssapi-krb5-2": {
+      "index": "trixie-security",
+      "sha256": "92e4d11b61d702ae5bcb4293c9af69625ea1cd62aac0d87db9b0344217d749be",
+      "size": 139256,
+      "source": "krb5",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u2_amd64.deb",
+      "version": "1.21.3-5+deb13u2"
+    },
+    "libk5crypto3": {
+      "index": "trixie-security",
+      "sha256": "782e113c8186a413b422ff2bf989874f9a5496002fd6f0ca05bd136eaca4b8b3",
+      "size": 82028,
+      "source": "krb5",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libk5crypto3_1.21.3-5+deb13u2_amd64.deb",
+      "version": "1.21.3-5+deb13u2"
+    },
+    "libkeyutils1": {
+      "index": "trixie",
+      "sha256": "0b11ad17be0300b63ad4eeb4c6450fed24d34b7b740f23e5363dcb29ee6d5eba",
+      "size": 9456,
+      "source": "keyutils",
+      "url": "https://deb.debian.org/debian/pool/main/k/keyutils/libkeyutils1_1.6.3-6_amd64.deb",
+      "version": "1.6.3-6"
+    },
+    "libkrb5-3": {
+      "index": "trixie-security",
+      "sha256": "cf58784dc2160fbab7968edbfa8a789c7149b5c81ae2e8300286f98763c4d92d",
+      "size": 328056,
+      "source": "krb5",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5-3_1.21.3-5+deb13u2_amd64.deb",
+      "version": "1.21.3-5+deb13u2"
+    },
+    "libkrb5support0": {
+      "index": "trixie-security",
+      "sha256": "b4e2515f3d5ebda994498cee895d7ba3942ac9182570087acbd1638df2b8acf4",
+      "size": 33960,
+      "source": "krb5",
+      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5support0_1.21.3-5+deb13u2_amd64.deb",
+      "version": "1.21.3-5+deb13u2"
+    },
+    "libldap2": {
+      "index": "trixie",
+      "sha256": "60069e4a550ca890113fa89d3001417781b18e146ec5d637d31e368dec9909bd",
+      "size": 193576,
+      "source": "openldap",
+      "url": "https://deb.debian.org/debian/pool/main/o/openldap/libldap2_2.6.10+dfsg-1_amd64.deb",
+      "version": "2.6.10+dfsg-1"
+    },
+    "libnghttp2-14": {
+      "index": "trixie",
+      "sha256": "a5c10b427f9dc625754a9f323b07f2a76932a10161888e6e040c8f9448c13f05",
+      "size": 75412,
+      "source": "nghttp2",
+      "url": "https://deb.debian.org/debian/pool/main/n/nghttp2/libnghttp2-14_1.64.0-1.1+deb13u2_amd64.deb",
+      "version": "1.64.0-1.1+deb13u2"
+    },
+    "libnghttp3-9": {
+      "index": "trixie",
+      "sha256": "388e4c33b72829cbf0d098afdc8539fa5ba7458eddb077f5538fdb4d5538716b",
+      "size": 67656,
+      "source": "nghttp3",
+      "url": "https://deb.debian.org/debian/pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_amd64.deb",
+      "version": "1.8.0-1"
+    },
+    "libpsl5t64": {
+      "index": "trixie",
+      "sha256": "59d42bb1f9ebc0d1776fe616efb08a7a8568b05982e00f70b03c63863db768ab",
+      "size": 57188,
+      "source": "libpsl (0.21.2-1.1)",
+      "url": "https://deb.debian.org/debian/pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1+b1_amd64.deb",
+      "version": "0.21.2-1.1+b1"
+    },
+    "librtmp1": {
+      "index": "trixie",
+      "sha256": "93baa2004cbe6c8721b9e81beed078612540aef120970b4751305c51c6697368",
+      "size": 58840,
+      "source": "rtmpdump (2.4+20151223.gitfa8646d.1-2)",
+      "url": "https://deb.debian.org/debian/pool/main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-2+b5_amd64.deb",
+      "version": "2.4+20151223.gitfa8646d.1-2+b5"
+    },
+    "libsasl2-2": {
+      "index": "trixie",
+      "sha256": "66e49d7ae026811b49a0050f18b0325960a2625ffd1ff60d91b7844a815fa9d2",
+      "size": 57512,
+      "source": "cyrus-sasl2",
+      "url": "https://deb.debian.org/debian/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9_amd64.deb",
+      "version": "2.1.28+dfsg1-9"
+    },
+    "libssh2-1t64": {
+      "index": "trixie",
+      "sha256": "dbb1024c192d4d292b7cfa902b96076cfe81b56a5eed4fb28da36e8bf543e49a",
+      "size": 245240,
+      "source": "libssh2",
+      "url": "https://deb.debian.org/debian/pool/main/libs/libssh2/libssh2-1t64_1.11.1-1+deb13u2_amd64.deb",
+      "version": "1.11.1-1+deb13u2"
+    },
+    "libunwind8": {
+      "index": "trixie",
+      "sha256": "db21a86dd05c93413f0ef36282a9c64d32410d240f332273a53be1408bec1f62",
+      "size": 56252,
+      "source": "libunwind",
+      "url": "https://deb.debian.org/debian/pool/main/libu/libunwind/libunwind8_1.8.1-0.1_amd64.deb",
+      "version": "1.8.1-0.1"
+    },
+    "libx11-6": {
+      "index": "trixie",
+      "sha256": "b5a3fd3bf8c8fd0364bfb9bea00dcba7fc301229bd02dded084632d31f5b0fb3",
+      "size": 815292,
+      "source": "libx11",
+      "url": "https://deb.debian.org/debian/pool/main/libx/libx11/libx11-6_1.8.12-1_amd64.deb",
+      "version": "2:1.8.12-1"
+    },
+    "libx11-data": {
+      "index": "trixie",
+      "sha256": "c54f87069888f80ba4da586da6147d74c7598ccdd8b90906dbc4271fa414c738",
+      "size": 343072,
+      "source": "libx11",
+      "url": "https://deb.debian.org/debian/pool/main/libx/libx11/libx11-data_1.8.12-1_all.deb",
+      "version": "2:1.8.12-1"
+    },
+    "libxau6": {
+      "index": "trixie",
+      "sha256": "689a9f0e0ba3e2c65431f864871e303ee904de69dd28abfc462663fae030227f",
+      "size": 20392,
+      "source": "libxau",
+      "url": "https://deb.debian.org/debian/pool/main/libx/libxau/libxau6_1.0.11-1_amd64.deb",
+      "version": "1:1.0.11-1"
+    },
+    "libxcb1": {
+      "index": "trixie",
+      "sha256": "5c222a72d11b866447da31693254f738430726e3e065a384e82687b2fd2f978b",
+      "size": 144340,
+      "source": "libxcb (1.17.0-2)",
+      "url": "https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb1_1.17.0-2+b1_amd64.deb",
+      "version": "1.17.0-2+b1"
+    },
+    "libxdmcp6": {
+      "index": "trixie",
+      "sha256": "0740dc760916b2008b45417a42a8fd7dd5de370fb57d31373f15034cda8acf0b",
+      "size": 27756,
+      "source": "libxdmcp",
+      "url": "https://deb.debian.org/debian/pool/main/libx/libxdmcp/libxdmcp6_1.1.5-1_amd64.deb",
+      "version": "1:1.1.5-1"
+    }
+  }
+}

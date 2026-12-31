@@ -1,0 +1,99 @@
+{
+  "driver": {
+    "description": "NVIDIA Linux AArch64 driver 620.85.02: open and proprietary kernel module sources, Vulkan/CUDA/NVENC/NVDEC user-space driver, GSP firmware",
+    "url": "https://us.download.nvidia.com/XFree86/aarch64/620.85.02/NVIDIA-Linux-aarch64-620.85.02.run",
+    "file": "NVIDIA-Linux-aarch64-620.85.02.run",
+    "sha256": "877d18c040c4a02246ef0a58df343dc606a3593adb9fc342bc49e6fd36f8bdf2"
+  },
+  "open-gpu-kernel-modules": {
+    "description": "NVIDIA's open kernel module repository of the same release: the NVKMS API headers Ready uses to read monitor EDIDs",
+    "url": "https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/620.85.02.tar.gz",
+    "file": "open-gpu-kernel-modules-620.85.02.tar.gz",
+    "sha256": "afdbd06c129d83834caee49d9764ac8fe0afb2dd07e6030db776ef18befaad58",
+    "paths": [
+      "src/common",
+      "src/nvidia-modeset/interface",
+      "kernel-open/common/inc",
+      "kernel-open/nvidia-uvm",
+      "src/nvidia/arch/nvalloc/unix/include"
+    ]
+  },
+  "ngx": {
+    "description": "NVIDIA NGX core for Wine (DLSS), shipped in the x86-64 Linux driver of the same release",
+    "url": "https://us.download.nvidia.com/XFree86/Linux-x86_64/620.85.02/NVIDIA-Linux-x86_64-620.85.02.run",
+    "file": "NVIDIA-Linux-x86_64-620.85.02.run",
+    "files": {
+      "nvngx.dll": "52a68acc4e477eeff598b5ca01f26215dc5aa487c8f150b02c27ad099c11de0b",
+      "_nvngx.dll": "62409ad84fc58113a99641b77c674d1ce99a726be1d0bd1da1c77661fbe417ed"
+    }
+  },
+  "libraries": [
+    "libEGL_nvidia.so.0",
+    "libcuda.so.1",
+    "libnvcuextend.so.1",
+    "libnvcuvid.so.1",
+    "libnvidia-allocator.so.1",
+    "libnvidia-cfg.so.1",
+    "libnvidia-eglcore",
+    "libnvidia-encode.so.1",
+    "libnvidia-glsi",
+    "libnvidia-glvkspirv",
+    "libnvidia-gpucomp",
+    "libnvidia-ml.so.1",
+    "libnvidia-nvvm.so.4",
+    "libnvidia-opticalflow.so.1",
+    "libnvidia-present",
+    "libnvidia-ptxjitcompiler.so.1",
+    "libnvidia-rmapi-tegra",
+    "libnvidia-rtcore",
+    "libnvidia-tls"
+  ],
+  "share": [
+    "nvidia-application-profiles-620.85.02-rc",
+    "nvidia-application-profiles-620.85.02-key-documentation"
+  ],
+  "firmware": [
+    "gsp_ga10x.bin",
+    "gsp_tu10x.bin",
+    "ucodes_ga10x.bin",
+    "ucodes_tu10x.bin"
+  ],
+  "shipped": {
+    "LICENSE": "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad",
+    "lib/libEGL_nvidia.so.620.85.02": "b570bf15d7ef85899101986377f602f93de3c0c9e8d2aa66c64354c7f90a267d",
+    "lib/libcuda.so.620.85.02": "55fbed6956705ae5fa28b420401a67d06779f3a5843fc5e19fc39d4d2a53f85f",
+    "lib/libnvcuextend.so.620.85.02": "db667ee555da9ca9b10b58a3520e9c9dc932bcba0404ce3052b6606df3952093",
+    "lib/libnvcuvid.so.620.85.02": "c8d97fb6274da6fe67d700852d893a4d3f0f9392b632b7208251e30f51fa2cee",
+    "lib/libnvidia-allocator.so.620.85.02": "2fb7a62e74364db696eae3f794c9c8d928cdf62bf188cc05021ca80b539204a1",
+    "lib/libnvidia-cfg.so.620.85.02": "e093115c155048bfc9676e11434be03f6264f19f967cd8805fb07926246a023d",
+    "lib/libnvidia-eglcore.so.620.85.02": "879065fb7926c7847d2556613a008a14c2e7fcc47f69db2cd65bddb87e932389",
+    "lib/libnvidia-encode.so.620.85.02": "d491f641972ae7dbe016380eb6bf651e114a7a22a5206795900e6b82d89ca2f9",
+    "lib/libnvidia-glsi.so.620.85.02": "1ea27b9740237c20aa25fd3c54ff53d23ebafb166af973ffed734b228e8d1874",
+    "lib/libnvidia-glvkspirv.so.620.85.02": "e1c28440ed4383edeabf9218fdf74087ec12412b056fc47b7f4ea04048664282",
+    "lib/libnvidia-gpucomp.so.620.85.02": "a7d9c3b4079bf814588cc14f2e199e285ec1d28c7da951ac1aab59ffc0282948",
+    "lib/libnvidia-ml.so.620.85.02": "840bdcc92a740ac6173fb63c716d70bd0cfe6a9afaad7fab89b0a1981f02ffdf",
+    "lib/libnvidia-nvvm.so.620.85.02": "f6fad733a8c703880b190309214995e538cbaa6ffa644ce2efa996b8ff61dd5a",
+    "lib/libnvidia-opticalflow.so.620.85.02": "f214d225e653406836c57c8def10c1232ddfa8aad23c9f9cbfd74744881e7915",
+    "lib/libnvidia-present.so.620.85.02": "2e0235e8cffb05cba5ec3dcdf65bf0598a3c018b1dd2cc3835dd04e7c1c4b12a",
+    "lib/libnvidia-ptxjitcompiler.so.620.85.02": "2e54f53369ebf1ad0cb89f69c895910748f728fa49f381ec2bbd3f4bc9be6e6e",
+    "lib/libnvidia-rmapi-tegra.so.620.85.02": "9900e6fc12d27437cfae2c78002734d2bbf1285d2d8a7c5ea3c3bd006cdd461c",
+    "lib/libnvidia-rtcore.so.620.85.02": "ecc1cde9df6524a6f1d54eeb20c6434909b44d50cb938a111016701dad08eb17",
+    "lib/libnvidia-tls.so.620.85.02": "b61d409b3cc1fb6fd6e9653decbcf95a4ddf49a5140f40b5a143c9c00eaa47cd",
+    "firmware/nvidia/620.85.02/gsp_ga10x.bin": "2da65872affcb63ff5e72277e56aef1ccb879112c94c9dbade924690caf8e422",
+    "firmware/nvidia/620.85.02/gsp_tu10x.bin": "ee3b9fef8ecde17587c825d92cc12a9f920fa7f26a64df34ecd3f47cfa0c4f71",
+    "firmware/nvidia/620.85.02/ucodes_ga10x.bin": "2104976ffcb0104362fd0c2b7738bb1a5c5ad17e3903adcf05f1609906a92b64",
+    "firmware/nvidia/620.85.02/ucodes_tu10x.bin": "a6446051dabda54b14bb96da08cfe6988fa35bf6b0b0442679da932818df421a",
+    "share/nvidia/nvidia-application-profiles-620.85.02-rc": "dfa6fb9c5a14c4eb5ce920a486da571dce115e349077b4b80857301472736ba0",
+    "share/nvidia/nvidia-application-profiles-620.85.02-key-documentation": "14a1e8231755fb267c098a68ffb3223eb5c78e40ecd33cc36b114f13c18df9dc"
+  },
+  "patches": [
+    "patches/0001-nvidia-drm-fbdev-needs-emulation.patch",
+    "patches/0002-nvidia-uvm-client-scope.patch"
+  ],
+  "libdrm": {
+    "description": "libdrm 2.4.134 core (MIT), built as libdrm.so.2 by build-libdrm-linux.sh: NVIDIA's user-space driver loads it to find the nvidia-drm device (VK_EXT_physical_device_drm, dma-buf export)",
+    "url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz",
+    "sha256": "ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95",
+    "license": "MIT"
+  }
+}

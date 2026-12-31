@@ -1,0 +1,750 @@
+SPDX-License-Identifier: MIT
+FEX, Copyright (c) 2019 Ryan Houdek and FEX contributors
+Zagrios and the Voile-LKD contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810 (branch source/lkd, from Zagrios/voile-lkd)
+https://github.com/Zagrios/FEX.git at cc150725ed463d01cd406384272c7eee31807926 (its fex submodule)
+
+Ready resident 4 KiB variant. Apply from the staged source root.
+A descendant that calls execve starts again through its host, the first
+process loads in place. Original MIT notices are retained. The linked LKD
+runtime remains GPL-3.0.
+
+diff --git a/fexdarwin/src/CodeValidation.cpp b/fexdarwin/src/CodeValidation.cpp
+index bb9c73d..5cb2858 100644
+--- a/fexdarwin/src/CodeValidation.cpp
++++ b/fexdarwin/src/CodeValidation.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "CodeValidation.h"
++#include <FEXCore/Utils/TypeDefines.h>
+ 
+ #include <atomic>
+ #include <cstdlib>
+@@ -7,7 +8,7 @@
+ 
+ namespace CodeValidation {
+ namespace {
+-constexpr uint64_t HostPageSize = 16384;
++constexpr uint64_t HostPageSize = FEXCore::Utils::FEX_HOST_PAGE_SIZE;
+ // 128 faults in 100 ms: a page has to take more than 1,280 write faults per second, for 100 ms, to leave write tracking.
+ // Measured: the EAC module's page takes ~33,000 per second; Rocket League in a match takes about 4 per 10 s in all.
+ constexpr uint32_t ValidateAfter = 128;
+diff --git a/fexdarwin/src/CrashReport.cpp b/fexdarwin/src/CrashReport.cpp
+index 2cb4de6..4830e97 100644
+--- a/fexdarwin/src/CrashReport.cpp
++++ b/fexdarwin/src/CrashReport.cpp
+@@ -23,7 +23,7 @@ extern "C" {
+ #include <unistd.h>
+ #include <vector>
+ 
+-extern "C" const struct mach_header_64 _mh_execute_header;
++#include <mach-o/dyld.h>
+ extern "C" int fexdarwin_lkd_vma_describe_nowait(lkd_task* t, uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot,
+                                                  uint64_t* off, char* name, unsigned long name_len);
+ extern "C" void fexdarwin_lkd_task_comm(lkd_task* t, char* out, unsigned long len);
+@@ -72,7 +72,7 @@ struct MainImage {
+ 
+ MainImage LoadMainImage() {
+   MainImage M;
+-  const auto* H = &_mh_execute_header;
++  const auto* H = reinterpret_cast<const mach_header_64*>(_dyld_get_image_header(0));
+   if (H->magic != MH_MAGIC_64) return M;
+   const auto* P = reinterpret_cast<const uint8_t*>(H + 1);
+   const segment_command_64* Linkedit = nullptr;
+diff --git a/fexdarwin/src/DarwinSignalDelegator.cpp b/fexdarwin/src/DarwinSignalDelegator.cpp
+index f9732d0..839738a 100644
+--- a/fexdarwin/src/DarwinSignalDelegator.cpp
++++ b/fexdarwin/src/DarwinSignalDelegator.cpp
+@@ -256,6 +256,8 @@ bool DarwinSignalDelegator::RedirectFromJit(GuestThread* T, ucontext_t* Uc, uint
+   return true;
+ }
+ 
++void ReadyForwardSignal(int, siginfo_t*, void*);
++bool ReadyHandleNativeCtr(int, siginfo_t*, void*);
+ void DarwinSignalDelegator::Handler(int Sig, siginfo_t* Info, void* Uctx) {
+   // LKD's fault-safe user copies run on guest threads and on host-only threads: let LKD recover its own faults first
+   // (contract of lkd_fault_try_recover in lkd.h; our handler is installed after lkd_init).
+@@ -266,11 +268,14 @@ void DarwinSignalDelegator::Handler(int Sig, siginfo_t* Info, void* Uctx) {
+   auto* Uc = static_cast<ucontext_t*>(Uctx);
+   GuestThread* T = CurrentGuestThread;
+   if (!T) {
+-    Say("[fexdarwin] fatal: signal %d at pc=%#llx addr=%p on a thread that is not a guest thread\n", Sig,
+-        (unsigned long long)DarwinCtx::GetPc(Uc), Info->si_addr);
+-    CrashReport::Host(Uc, reinterpret_cast<uint64_t>(Info->si_addr), nullptr);
+-    _exit(128 + Sig);
++    ReadyForwardSignal(Sig, Info, Uctx);
++    return;
+   }
++  // A native driver callback runs on a guest thread. Pass only an
++  // AArch64 MRS CTR_EL0 trap to the previously installed host emulator.
++  if (Sig == SIGILL && Info && Info->si_code > 0 &&
++      (DarwinCtx::GetEsr(Uc) & ~0x3e0u) == 0x6232c001u &&
++      ReadyHandleNativeCtr(Sig, Info, Uctx)) return;
+   if (!Self->HandleFault(T, Sig, Info, Uc)) {
+     Self->Crash(T, Sig, Info, Uc, "unhandled fault");
+   }
+diff --git a/fexdarwin/src/GuardedLoadPatch.cpp b/fexdarwin/src/GuardedLoadPatch.cpp
+index 1fe4c11..553fb53 100644
+--- a/fexdarwin/src/GuardedLoadPatch.cpp
++++ b/fexdarwin/src/GuardedLoadPatch.cpp
+@@ -8,6 +8,7 @@
+ #include <FEXCore/Utils/GuestBase.h>
+ #include <FEXCore/Utils/JITWriteScope.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
++#include <FEXCore/Utils/TypeDefines.h>
+ 
+ #include <atomic>
+ #include <cstring>
+@@ -99,7 +100,7 @@ struct Description {
+ Description Lookup(uint64_t Addr) {
+   Description Desc {};
+   Desc.Guarded = fexdarwin_lkd_guard_aliases(Addr, Desc.Alias, &Desc.Gen, &Desc.GenNow) == 1;
+-  Desc.Page = reinterpret_cast<uint64_t>(FEXCore::G2H(Addr & ~0x3fffull));
++  Desc.Page = reinterpret_cast<uint64_t>(FEXCore::G2H(Addr & FEXCore::Utils::FEX_HOST_PAGE_MASK));
+   return Desc;
+ }
+ 
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index 4c09ea9..1f2296d 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -106,9 +106,11 @@ void ForEachThread(void (*Fn)(GuestThread*, void*), void* Arg) {
+   for (auto* T : G->Threads) Fn(T, Arg);
+ }
+ 
++void ReadyEnableKicks();
+ void RunGuestThread(GuestThread* T) {
+   namespace X = FEXCore::X86State;
+   G->Signals->RegisterThread(T);
++  ReadyEnableKicks();
+   auto& St = T->State->CurrentFrame->State;
+   St.rip = T->StartRip;
+   St.gregs[X::REG_RSP] = T->StartRsp;
+diff --git a/fexdarwin/src/HitchLog.cpp b/fexdarwin/src/HitchLog.cpp
+index ac141ea..9083715 100644
+--- a/fexdarwin/src/HitchLog.cpp
++++ b/fexdarwin/src/HitchLog.cpp
+@@ -3,6 +3,7 @@
+ #include "Host.h"
+ 
+ #include <FEXCore/Utils/SHMStats.h>
++#include <FEXCore/Utils/TypeDefines.h>
+ extern "C" {
+ #include <lkd/lkd.h>
+ #include <lkd/syscall_nr.h>
+@@ -383,8 +384,8 @@ void LogProfileNow(const char* Why) {
+ 
+ void NoteSmcPage(uint64_t GuestAddress) {
+   if (!Enabled()) return;
+-  const uint64_t Page = (GuestAddress & ~uint64_t {0x3fff}) | 1; // | 1: never 0, the empty key
+-  unsigned H = static_cast<unsigned>((Page >> 14) * 0x9E3779B97F4A7C15ull >> 54) % PageSlots;
++  const uint64_t Page = (GuestAddress & FEXCore::Utils::FEX_HOST_PAGE_MASK) | 1; // | 1: never 0, the empty key
++  unsigned H = static_cast<unsigned>((Page >> FEXCore::Utils::FEX_HOST_PAGE_SHIFT) * 0x9E3779B97F4A7C15ull >> 54) % PageSlots;
+   for (unsigned Probe = 0; Probe < 16; ++Probe, H = (H + 1) % PageSlots) {
+     uint64_t K = PageKey[H].load(std::memory_order_relaxed);
+     if (K == 0 && PageKey[H].compare_exchange_strong(K, Page)) K = Page;
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index a3b7aa6..4cbc741 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -56,7 +56,20 @@ _fexdarwin_kick_trampoline:
+   br x16
+ )");
+ 
++bool ReadyIsOwner();
++bool ReadyCancelRequested();
++extern "C" int ready_lkd_handoff(void);
++bool ReadyCanStartAgain();
++void ReadyStartAgain();
++pid_t ReadyOwnerPID();
++void ReadyForwardSignal(int, siginfo_t*, void*);
++int ReadyStartThread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
++extern "C" void ready_lkd_interrupt(lkd_task*);
+ namespace {
++std::atomic<int> ReadyStatus{-1};
++std::atomic<unsigned> ReadyWorkers{0};
++std::atomic<bool> ReadyStopping{false};
++pthread_t ReadyWatch{}, ReadyRetry{};
+ constexpr int KickSignal = SIGUSR2;
+ 
+ GuestThread* GT(lkd_task* t) {
+@@ -169,22 +182,34 @@ void ReapDeadThreads() {
+ }
+ 
+ [[noreturn]] void EndGuestThread(GuestThread* T) {
++  // Keep late LKD kicks on this thread blocked while it unregisters
++  // its signal stack and TLS. It exits without returning to host code.
++  sigset_t mask;
++  sigemptyset(&mask);
++  sigaddset(&mask, KickSignal);
++  pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+   pthread_t Host;
+   {
+     std::lock_guard<std::mutex> Lk(G->ThreadsLock);
+     std::erase(G->Threads, T);
+-    Host = T->PThread;
++    Host = pthread_self();
+     T->PThread = nullptr; // no more kicks: the host thread is going away
+   }
+   int Status = 0;
+   G->Signals->UnregisterThread(T);
+-  if (lkd_task_release(T->Task, &Status)) {
+-    ExitProcess(Status);
++  const bool end = lkd_task_release(T->Task, &Status);
++  lkd_set_current(nullptr);
++  if (end) {
++    if (!ReadyIsOwner()) ExitProcess(Status);
++    int unset = -1;
++    ReadyStatus.compare_exchange_strong(unset, Status);
+   }
+   // The main guest thread is joined by RunWithLkd itself; every other thread is reaped by a later thread creation.
+   if (!T->IsMain && Host) {
+     std::lock_guard<std::mutex> Lk(DeadLock);
+     DeadThreads.emplace_back(T, Host);
++    ReadyWorkers.fetch_sub(1);
++    ReadyWorkers.notify_all();
+   }
+   pthread_exit(nullptr);
+ }
+@@ -201,7 +226,8 @@ void DeliverPendingSignals(GuestThread* T) {
+   }
+ }
+ 
+-void KickHandler(int, siginfo_t*, void* Uctx) {
++void KickHandler(int sig, siginfo_t* info, void* Uctx) {
++  if (!CurrentGuestThread) return ReadyForwardSignal(sig, info, Uctx);
+   GuestThread* T = CurrentGuestThread;
+   if (!T || !T->Task || T->InLkd.load()) return;
+   if (!lkd_signal_pending(T->Task)) {
+@@ -370,15 +396,26 @@ static void MaybeDumpThreads() {
+   DumpThreads(Dir, ++Seq);
+ }
+ 
++static void StopGuestGroup() {
++  std::lock_guard<std::mutex> lk(G->ThreadsLock);
++  for (auto *thread : G->Threads) {
++    if (thread->Task && thread->PThread) {
++      ready_lkd_interrupt(thread->Task);
++      break;
++    }
++  }
++}
++
+ void* SupervisorWatchThread(void*) {
+   pthread_setname_np("fexdarwin-supervisor-watch");
+-  const char* E = getenv("FEXDARWIN_SUPERVISOR_PID");
+-  const pid_t Sup = E ? static_cast<pid_t>(strtol(E, nullptr, 10)) : 0;
++  const pid_t Sup = ReadyOwnerPID();
+   // A guest process normally has a few hundred regions (measured: dash about 400, Wine processes about 400, wineserver
+   // about 460). 200000 is far above that and far below what panicked the Mac (177 million entries in total).
+   constexpr uint64_t MaxRegions = 200000;
+-  for (unsigned Tick = 0;; ++Tick) {
++  for (unsigned Tick = 0; !ReadyStopping.load(); ++Tick) {
+     usleep(getenv("FEXDARWIN_REGION_LOG") ? 50 * 1000 : 500 * 1000);
++    if (ReadyStopping.load()) break;
++    if (ReadyCancelRequested()) StopGuestGroup();
+     MaybeDumpThreads();
+     static const bool LogRegions = getenv("FEXDARWIN_REGION_LOG") != nullptr;
+     if (LogRegions || (Tick & 3) == 0) {
+@@ -390,13 +427,15 @@ void* SupervisorWatchThread(void*) {
+         (void)R;
+       }
+       if (N > MaxRegions) {
+-        static const char Msg[] = "[fexdarwin] more than 200000 VM regions in this process: ending it to protect the kernel\n";
++        static const char Msg[] = "[fexdarwin] more than 200000 VM regions in this process: stopping the guest to protect the kernel\n";
+         ssize_t R = write(2, Msg, sizeof Msg - 1);
+         (void)R;
+-        _exit(134);
++        if (!ReadyIsOwner()) _exit(134);
++        // Keep the host alive. Only the Linux thread group may be stopped.
++        StopGuestGroup();
+       }
+     }
+-    if (Sup > 1 && kill(Sup, 0) != 0 && errno == ESRCH) {
++    if (!ReadyIsOwner() && Sup > 1 && kill(Sup, 0) != 0 && errno == ESRCH) {
+       static const char Msg[] = "[fexdarwin] supervisor process is gone: ending this guest process\n";
+       ssize_t R = write(2, Msg, sizeof Msg - 1);
+       (void)R;
+@@ -406,14 +445,12 @@ void* SupervisorWatchThread(void*) {
+   return nullptr;
+ }
+ void StartSupervisorWatch() {
+-  pthread_t W;
+-  if (pthread_create(&W, nullptr, SupervisorWatchThread, nullptr) == 0) pthread_detach(W);
++  if (pthread_create(&ReadyWatch, nullptr, SupervisorWatchThread, nullptr)) ReadyWatch = nullptr;
+ }
+ 
+ void* KickRetryThread(void*);
+ void StartKickRetryThread() {
+-  pthread_t Retry;
+-  if (pthread_create(&Retry, nullptr, KickRetryThread, nullptr) == 0) pthread_detach(Retry);
++  if (pthread_create(&ReadyRetry, nullptr, KickRetryThread, nullptr)) ReadyRetry = nullptr;
+ }
+ 
+ void* KickRetryThread(void*) {
+@@ -421,12 +458,13 @@ void* KickRetryThread(void*) {
+   uint32_t Seen = 0;
+   for (;;) {
+     const uint32_t E = KickEpoch.load();
++    if (ReadyStopping.load()) break;
+     if (E == Seen) {
+       os_sync_wait_on_address(&KickEpoch, E, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+       continue;
+     }
+     Seen = E;
+-    for (bool Any = true; Any;) {
++    for (bool Any = true; Any && !ReadyStopping.load();) {
+       usleep(1000);
+       Any = false;
+       std::lock_guard<std::mutex> Lk(G->ThreadsLock);
+@@ -470,9 +508,12 @@ int SpawnThread(lkd_task* Child, const lkd_regs* Start) {
+   pthread_attr_t Attr;
+   pthread_attr_init(&Attr);
+   pthread_attr_setstacksize(&Attr, 8 << 20);
+-  const int E = pthread_create(&C->PThread, &Attr, SpawnedThreadMain, C);
++  ReadyWorkers.fetch_add(1);
++  const int E = ReadyStartThread(&C->PThread, &Attr, SpawnedThreadMain, C);
+   pthread_attr_destroy(&Attr);
+   if (E != 0) {
++    ReadyWorkers.fetch_sub(1);
++    ReadyWorkers.notify_all();
+     // LKD drops the task on this error: forget it and free what was made for it.
+     lkd_task_set_engine_data(Child, nullptr);
+     DestroyGuestThread(C);
+@@ -486,7 +527,7 @@ void InvalidateCode(uint64_t Gva, uint64_t Len) {
+   // POKE). Without a guest thread, FEX's deferred-signal guard falls back to masking host signals.
+   GuestThread* T = CurrentGuestThread;
+   HitchLog::Scope Timed(HitchLog::Kind::Invalidate, Len);
+-  G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Len);
++  if (G->Signals) G->Signals->InvalidateGuestCodeRange(T ? T->State : nullptr, Gva, Len);
+ }
+ 
+ // ---- signal frames ----
+@@ -584,40 +625,34 @@ int FrameRestore(lkd_task* t, uint64_t* SavedMask, struct lx_stack_t* SavedStack
+ // Host re-exec (lkd/src/task/reexec.c): every guest program gets a fresh host process, as Linux gives it a fresh image.
+ // A process that is a host fork of the engine and never exec'd is refused by XPC (Metal's shader compiler) and by the
+ // Objective-C runtime's fork check. FEXDARWIN_REEXEC=0 loads the image in place instead.
+-static bool ReexecEnabled() {
+-  const char* V = getenv("FEXDARWIN_REEXEC");
+-  return !V || strcmp(V, "0") != 0;
+-}
++// Ready: only a descendant whose host can start again does this. The first process keeps the image of its host.
+ 
+ static void ReexecHost(lkd_task* t, const struct lkd_exec_image* Img) {
+-  char Exe[PATH_MAX];
+-  uint32_t Size = sizeof Exe;
+-  if (_NSGetExecutablePath(Exe, &Size) != 0) return;
++  if (int E = ready_lkd_handoff()) {
++    fprintf(stderr, "[fexdarwin] execve %s: no family for a host re-exec (%d), loading in place\n", Img->guest_path, E);
++    return;
++  }
+   int Fd = lkd_reexec_export(t, Img);
+   if (Fd < 0) {
+     fprintf(stderr, "[fexdarwin] execve %s: no handoff for a host re-exec (%d), loading in place\n", Img->guest_path, Fd);
+     return;
+   }
+-  std::vector<char*> Argv;
+-  Argv.push_back(Exe);
+-  for (auto& O : ::FexdarwinHostOptions) Argv.push_back(const_cast<char*>(O.c_str()));
+-  Argv.push_back(const_cast<char*>("--lkd-reexec"));
+-  Argv.push_back(nullptr);
+   fflush(nullptr);
+-  execv(Exe, Argv.data());
++  ReadyStartAgain();
+   // Still here: the image is loaded in place after all.
+   fprintf(stderr, "[fexdarwin] execve %s: host re-exec failed (%s), loading in place\n", Img->guest_path, strerror(errno));
+-  unsetenv("LKD_REEXEC_FD");
++  for (const char* Name : {"LKD_REEXEC_FD", "LKD_FAMILY_OWNER", "LKD_FAMSVC_DIR", "LKD_FAMSVC_FD", "LKD_FAMILY_FD"}) unsetenv(Name);
+   close(Fd);
+ }
+ 
+ int ExecImage(lkd_task* t, const struct lkd_exec_image* Img) {
+   HitchLog::LogProfileNow("exec");
+-  if (ReexecEnabled()) ReexecHost(t, Img);
++  if (ReadyCanStartAgain()) ReexecHost(t, Img);
+   auto* T = GT(t);
+   auto* Th = T->State;
+   // Nothing translated from the old image may run again.
+   G->Signals->InvalidateGuestCodeRange(Th, 0, 1ULL << 47);
++  G->CTX->ClearCodeCache(Th, false);
+   CodeValidation::Reset();
+   GuardedLoadPatch::Reset();
+ 
+@@ -759,30 +794,53 @@ extern "C" uint64_t fexdarwin_kick_safepoint(GuestThread* T) {
+   return G->Signals->LoopTopFillSRA();
+ }
+ 
+-bool LkdEnabled() {
+-  static const bool On = [] {
+-    const char* E = getenv("FEXDARWIN_LKD");
+-    return E && *E == '1';
+-  }();
+-  return On;
++bool LkdEnabled() { return true; }
++
++// A thread inherits the parent's mask. Hold kicks until RegisterThread
++// installs the guest TLS, even if the child starts before pthread_create returns.
++int ReadyStartThread(pthread_t* host, const pthread_attr_t* attr, void* (*run)(void*), void* context) {
++  sigset_t mask, saved;
++  sigemptyset(&mask);
++  sigaddset(&mask, KickSignal);
++  int error = pthread_sigmask(SIG_BLOCK, &mask, &saved);
++  if (error) return error;
++  error = pthread_create(host, attr, run, context);
++  pthread_sigmask(SIG_SETMASK, &saved, nullptr);
++  return error;
+ }
+ 
++void ReadyEnableKicks() {
++  sigset_t mask;
++  sigemptyset(&mask);
++  sigaddset(&mask, KickSignal);
++  pthread_sigmask(SIG_UNBLOCK, &mask, nullptr);
++}
++
++int ReadyFinishWorkers() {
++  for (unsigned n; (n = ReadyWorkers.load());) ReadyWorkers.wait(n);
++  ReapDeadThreads();
++  const int status = ReadyStatus.exchange(-1);
++  return status < 0 ? -EIO : status;
++}
++
++void ReadyStopHelpers() {
++  ReadyStopping.store(true);
++  KickEpoch.fetch_add(1);
++  os_sync_wake_by_address_any(&KickEpoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++  if (ReadyRetry) pthread_join(ReadyRetry, nullptr);
++  if (ReadyWatch) pthread_join(ReadyWatch, nullptr);
++  ReadyRetry = ReadyWatch = nullptr;
++}
+ int LkdSetup() {
+   struct sigaction Sa {};
+   Sa.sa_sigaction = KickHandler;
+   Sa.sa_flags = SA_SIGINFO | SA_ONSTACK; // no SA_RESTART: blocking calls must see EINTR
+   sigemptyset(&Sa.sa_mask);
+-  sigaction(KickSignal, &Sa, nullptr);
+-  // The first process of a family becomes the supervisor when no wrapper set one.
+-  if (!getenv("FEXDARWIN_SUPERVISOR_PID")) {
+-    char B[32];
+-    snprintf(B, sizeof B, "%d", static_cast<int>(getpid()));
+-    setenv("FEXDARWIN_SUPERVISOR_PID", B, 1);
+-  }
+-  StartSupervisorWatch(); // the first process watches itself only through the region guard (kill(self) succeeds)
++  if (sigaction(KickSignal, &Sa, nullptr)) return -errno;
++  ReadyStopping.store(false);
++  StartSupervisorWatch();
+   StartKickRetryThread();
+-  // A host pipe or socket the engine keeps must never kill the runtime; LKD sets F_SETNOSIGPIPE on guest ones.
+-  signal(SIGPIPE, SIG_IGN);
++  if (!ReadyWatch || !ReadyRetry) return -EAGAIN;
+   return lkd_init(&Ops);
+ }
+ 
+diff --git a/fexdarwin/src/LkdShim.c b/fexdarwin/src/LkdShim.c
+index 4a39b62..5ade717 100644
+--- a/fexdarwin/src/LkdShim.c
++++ b/fexdarwin/src/LkdShim.c
+@@ -2,6 +2,7 @@
+ // The only engine file that uses LKD internal headers (src/lkd/src/include). It answers memory-map questions of the
+ // engine from LKD's VMA table until LKD exports an equivalent public call (request src/lkd/docs/requests/engine-1.md).
+ #include <lkd/lkd.h>
++#include <unistd.h>
+ 
+ #include "mm.h"
+ #include "task.h"
+@@ -144,3 +145,64 @@ void fexdarwin_lkd_register_cpuid(void) {
+   lkd_procfs_set_cpuid(cpuid_trampoline);
+   lkd_procfs_set_cpu_max_khz(fexdarwin_cpu_max_khz);
+ }
++
++#include "sig.h"
++#include "../mm/mm_priv.h"
++
++int ready_lkd_reserve(uint64_t base, uint64_t size) {
++    return mm_window_reserve(base, size, 0);
++}
++int ready_lkd_idle(void) { return !mm_win.owner; }
++void ready_lkd_abort_load(lkd_task *task) {
++    int code;
++    lkd_task_do_exit(task, 126);
++    lkd_task_release(task, &code);
++}
++void ready_lkd_interrupt(lkd_task *task) {
++    lkd_sig_send_task(task, LX_SIGKILL, NULL, 0);
++}
++
++#include "famsvc.h"
++#include "../task/task_priv.h"
++uint64_t ready_lkd_owned_child(pid_t host) {
++    if (host <= 1 || host == getpid() || !ready_lkd_attached()) return 0;
++    uint64_t key = 0;
++    fam_lock();
++    for (int i = 0; i < FAM_MAX_PROCS; ++i) {
++        struct fam_proc *p = fam_proc_at(i);
++        if (p->info.host_pid == host && p->info.pid > 0 && ready_lkd_owns(p) &&
++            !(atomic_load(&p->flags) & RF_ZOMBIE)) {
++            key = ((uint64_t)(uint32_t)host << 32) | (uint32_t)p->info.pid;
++            break;
++        }
++    }
++    fam_unlock();
++    return key;
++}
++#include <signal.h>
++#include <stdio.h>
++/* Which processes of this owner the family still lists, when it cannot end. */
++void ready_lkd_report_live(const char *why) {
++    if (!ready_lkd_attached()) return;
++    fam_lock();
++    for (int i = 0; i < FAM_MAX_PROCS; ++i) {
++        struct fam_proc *p = fam_proc_at(i);
++        if (!p->info.pid || !ready_lkd_owns(p)) continue;
++        const int alive = p->info.host_pid > 1 && (kill(p->info.host_pid, 0) == 0 || errno == EPERM);
++        fprintf(stderr, "READY_LINUX_LIVE why=%s pid=%d ppid=%d host=%d host_alive=%d flags=%#x\n", why, (int)p->info.pid,
++                (int)p->info.ppid, (int)p->info.host_pid, alive, (unsigned)atomic_load(&p->flags));
++    }
++    fam_unlock();
++}
++int ready_lkd_end_process(void) {
++    if (!ready_lkd_attached()) return 0;
++    fam_lock();
++    int live = 0;
++    for (int i = 0; i < FAM_MAX_PROCS; ++i) {
++        struct fam_proc *p = fam_proc_at(i);
++        if (p->info.pid && ready_lkd_owns(p) && !(atomic_load(&p->flags) & RF_ZOMBIE)) ++live;
++    }
++    fam_unlock();
++    if (!live) lkd_famsvc_shutdown();
++    return live;
++}
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+index 651ec93..a09a161 100644
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -33,10 +33,11 @@
+ #include <fstream>
+ #include <vector>
+ 
++#include "ReadyLinuxResident.inc"
++int ReadyStartThread(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+ // The host options of this run (not the guest command line), which a host re-exec passes on (LkdGlue.cpp).
+ std::vector<std::string> FexdarwinHostOptions;
+ extern bool SmcAudit; // DarwinSyscallHandler.cpp
+-
+ namespace {
+ // Guest address space layout (identity mapping, see README and the report for why it sits this high).
+ // Without a guest base (FEXDARWIN_GUEST_BASE unset or 0) guest address == host address and the guest window sits high.
+@@ -200,6 +201,7 @@ struct ThreadStart {
+ };
+ void* GuestThreadEntry(void* Arg) {
+   auto* T = static_cast<GuestThread*>(Arg);
++  T->PThread = pthread_self();
+   if (T->Task) lkd_set_current(T->Task);
+   RunGuestThread(T);
+   return nullptr;
+@@ -209,75 +211,50 @@ void* GuestThreadEntry(void* Arg) {
+ extern "C" int fexdarwin_lkd_install_stdio(lkd_task* t);
+ extern "C" int fexdarwin_lkd_bind(const char* guest_path, const char* host_dir, int ro);
+ extern "C" void fexdarwin_lkd_root_ro(int ro);
++extern "C" int ready_lkd_private_storage(const char* root);
++extern "C" int ready_lkd_select_family(const char* folder, unsigned mode);
++extern "C" int ready_lkd_resume(void);
+ extern "C" void fexdarwin_lkd_register_cpuid(void);
+ 
+ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   lkd_config Cfg {};
+   Cfg.size = sizeof Cfg;
+-  const char* Root = getenv("FEXDARWIN_ROOT");
+-  Cfg.guest_root = Root && *Root ? Root : "/";
+-  // A nonzero window base selects LKD's offset mode (guest address g at host lkd_guest_base + g); 0 would be the identity
+-  // mode of the unit tests. 8 TiB is the base all witnesses were qualified with.
+-  // Guest window from 1 TiB to the top of the arm64 user address space (0x7ffffe000000): guest addresses 0 ..
+-  // 0x7efffe000000, close to the 2^47 of x86-64 Linux and Windows (the EAC bootstrapper maps fixed addresses at
+-  // 0x7001'0000'0000 and up; a 2^46 window made it fail). Reserved with maximum protection none, it is one kernel map
+-  // entry whatever its size (see src/lkd/src/mm/window.c).
+-  // Everything of the host itself lives below the window: macOS 27 keeps [0xfc0000000, 0x7000000000) for itself
+-  // (VM_MEMORY_GUARD), so the host has [0x7000000000, base). The first free address (0x7d80000000) left it 54 GiB, of
+-  // which libmalloc reserves 12 or 24 GiB, and each guest thread takes about 280 MiB (FEXCore's lookup cache, call-ret
+-  // stack, host stack): ELDEN RING's 110th thread found no room (MESURE 2026-10-10). From 1 TiB the host has 576 GiB,
+-  // enough for LKD's 512 threads per process. Host mappings placed by ASLR can reach into the range, so the base is also
+-  // past the end of the highest occupied region below the top, rounded up to 1 GiB.
+-  {
+-    constexpr uint64_t Top = 0x7fff'fe00'0000ULL;
+-    uint64_t Base = 0x100'0000'0000ULL;
+-    mach_vm_address_t A = Base;
+-    for (;;) {
+-      mach_vm_size_t Sz = 0;
+-      vm_region_basic_info_data_64_t Inf;
+-      mach_msg_type_number_t C = VM_REGION_BASIC_INFO_COUNT_64;
+-      mach_port_t O;
+-      if (mach_vm_region(mach_task_self(), &A, &Sz, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&Inf), &C, &O) != KERN_SUCCESS ||
+-          A >= Top) {
+-        break;
+-      }
+-      Base = std::max<uint64_t>(Base, (A + Sz + (1ULL << 30) - 1) & ~((1ULL << 30) - 1));
+-      A += Sz;
+-    }
+-    // FEXDARWIN_GUEST_BASE=<address> (diagnostics): the window from that address to the top instead.
+-    if (const char* GB = getenv("FEXDARWIN_GUEST_BASE"); GB && *GB) {
+-      const uint64_t Want = strtoull(GB, nullptr, 0);
+-      if (Want && Want < Top) Base = Want;
+-    }
+-    Cfg.guest_window_base = Base;
+-    Cfg.guest_window_bytes = Top - Base;
+-  }
+-  if (int E = lkd_init_config(&Cfg); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init_config failed %d\n", E); return 70; }
+-  if (int E = LkdSetup(); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init failed %d\n", E); return 70; }
+-  // FEXDARWIN_ROOT_RO=1 keeps the guest root read-only (a shared reference tree); FEXDARWIN_BIND adds host directories
+-  // at guest paths: "guest=host[:ro]" entries separated by ';'.
+-  if (const char* RO = getenv("FEXDARWIN_ROOT_RO"); RO && *RO == '1') fexdarwin_lkd_root_ro(1);
+-  if (const char* B = getenv("FEXDARWIN_BIND"); B && *B) {
+-    std::string All = B;
+-    size_t Pos = 0;
+-    while (Pos <= All.size()) {
+-      size_t End = All.find(';', Pos);
+-      if (End == std::string::npos) End = All.size();
+-      std::string Item = All.substr(Pos, End - Pos);
+-      Pos = End + 1;
+-      if (Item.empty()) continue;
+-      const size_t Eq = Item.find('=');
+-      if (Eq == std::string::npos) { fprintf(stderr, "[fexdarwin] bad FEXDARWIN_BIND entry %s\n", Item.c_str()); return 2; }
+-      std::string Guest = Item.substr(0, Eq), Hostp = Item.substr(Eq + 1);
+-      int Ro = 0;
+-      if (Hostp.size() > 3 && Hostp.compare(Hostp.size() - 3, 3, ":ro") == 0) { Ro = 1; Hostp.resize(Hostp.size() - 3); }
+-      if (int E = fexdarwin_lkd_bind(Guest.c_str(), Hostp.c_str(), Ro); E != 0) {
+-        fprintf(stderr, "[fexdarwin] bind %s -> %s failed %d\n", Guest.c_str(), Hostp.c_str(), E);
+-        return 2;
+-      }
+-      if (Opt.Trace) fprintf(stderr, "[fexdarwin] bind %s -> %s%s\n", Guest.c_str(), Hostp.c_str(), Ro ? " (ro)" : "");
+-    }
++  Cfg.guest_root = readyRoot.c_str();
++  if (!readyConfigured) {
++    Cfg.guest_window_base = readyBase;
++    Cfg.guest_window_bytes = readyWindow;
++    if (int E = lkd_init_config(&Cfg)) return E;
++    readyConfigured = true;
+   }
++  const auto* SessionPaths = readySession();
++  const auto Mode = readyFamilyMode();
++  const auto Membership = Mode == READY_LINUX_FAMILY_SERVE ? unsigned(READY_LINUX_FAMILY_JOIN) : Mode;
++  if (int E = A.Reexec ? ready_lkd_resume() : ready_lkd_select_family(Mode ? SessionPaths->family : nullptr, Membership)) return E;
++  if (int E = LkdSetup()) return E;
++  fexdarwin_lkd_root_ro(1);
++  // LKD keeps the previous mount strings alive for lock-free readers.
++  // Never replace an unchanged mount on a repeat launch or wineserver wait.
++  static std::string Wine, Home, Title;
++  const auto Bind = [](const char* Path, const char* Directory, int ReadOnly, std::string& Bound) {
++    if (Bound == Directory) return 0;
++    int Result = fexdarwin_lkd_bind(Path, Directory, ReadOnly);
++    if (!Result) Bound = Directory;
++    return Result;
++  };
++  if (int E = Bind("/opt/wine", readyWine.c_str(), 1, Wine)) return E;
++  if (int E = Bind("/home", readyLaunch->home, 0, Home)) return E;
++  if (int E = Bind("/game", readyLaunch->title, 1, Title)) return E;
++  static std::string Ipc, Graphics;
++  if (int E = ready_lkd_private_storage(SessionPaths ? SessionPaths->ipc : readyLaunch->home)) return E;
++  // Always replace both bindings. A later guest must not inherit a prior
++  // session socket, authorization file or graphics library directory.
++  if (int E = Bind("/run/obelisk", SessionPaths ? SessionPaths->ipc : readyWine.c_str(), 1, Ipc)) return E;
++  if (int E = Bind("/opt/ready-vulkan", SessionPaths ? SessionPaths->vulkan : readyWine.c_str(), 1, Graphics)) return E;
++  const auto* Store = SessionPaths && SessionPaths->size >= offsetof(ReadyLinuxSessionPaths, childVulkan) ? SessionPaths->steam : nullptr;
++  static std::string Client, Dotnet, Worker;
++  if (int E = Bind("/opt/ready-steam/client", Store ? Store->client : readyWine.c_str(), 1, Client)) return E;
++  if (int E = Bind("/opt/ready-steam/dotnet", Store ? Store->dotnet : readyWine.c_str(), 1, Dotnet)) return E;
++  if (int E = Bind("/opt/ready-steam/host", Store ? Store->worker : readyWine.c_str(), 1, Worker)) return E;
+ 
+   std::vector<std::string> Envp = A.Env;
+   std::vector<std::string> GuestArgv = A.GuestArgv;
+@@ -311,8 +288,18 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+     Spec.envp = EnvC.data();
+     Spec.cwd = A.Cwd.c_str();
+     Task = lkd_task_create_main(&Spec);
+-    if (!Task) { fprintf(stderr, "[fexdarwin] lkd_task_create_main failed: %s\n", strerror(errno)); return 70; }
++    if (!Task) return errno ? -errno : -ENOMEM;
+   }
++  struct Session {
++    lkd_task* task;
++    GuestThread* main = nullptr;
++    ~Session() {
++      if (task) ready_lkd_abort_load(task);
++      lkd_set_current(nullptr);
++      if (main) DestroyGuestThread(main);
++    }
++  } session{Task};
++
+   // FEXDARWIN_SMC_FULL_MATCH=<text>: full self-modifying code checks (--smc=full) for the guest programs whose
+   // arguments contain <text> only, the rest keeping their mode: a diagnostic for one program among many.
+   if (const char* Match = getenv("FEXDARWIN_SMC_FULL_MATCH"); Match && *Match && G->Opt.SmcMode != "full") {
+@@ -351,7 +338,7 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   // The guest window is reserved with the first address space (lkd_mm_create), so the base is known only now. FEXCore
+   // must be created after this point: the dispatcher embeds the base as a constant when InitCore generates it.
+   FEXCore::GuestBase = lkd_guest_base;
+-  LkdStackTop = Cfg.guest_window_bytes - (64ULL << 20);
++  LkdStackTop = readyWindow - (64ULL << 20);
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] LKD mode, guest root %s, guest base %#llx\n", Cfg.guest_root, (unsigned long long)lkd_guest_base);
+ 
+   G->CTX = FEXCore::Context::Context::CreateNewContext(G->Features);
+@@ -359,19 +346,19 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   G->Signals = std::make_unique<DarwinSignalDelegator>();
+   G->CTX->SetSignalDelegator(G->Signals.get());
+   G->CTX->SetSyscallHandler(G->Syscalls.get());
+-  if (auto* Thunks = FexdarwinLoadThunkPlugins()) G->CTX->SetThunkHandler(Thunks);
+-  if (!G->CTX->InitCore()) { fprintf(stderr, "[fexdarwin] FEXCore InitCore failed\n"); return 70; }
++  G->CTX->SetThunkHandler(&readyThunks);
++  if (!G->CTX->InitCore()) { fprintf(stderr, "[fexdarwin] FEXCore InitCore failed\n"); return -EIO; }
+   G->Signals->Install();
+   fexdarwin_lkd_register_cpuid();
+ 
+-  GuestThread* Main = CreateGuestThread(nullptr);
+-  if (!Main) { fprintf(stderr, "[fexdarwin] no host memory for the first guest thread\n"); return 70; }
++  GuestThread* Main = session.main = CreateGuestThread(nullptr);
++  if (!Main) { fprintf(stderr, "[fexdarwin] no host memory for the first guest thread\n"); return -EIO; }
+   Main->Task = Task;
+   Main->Tid = lkd_task_tid(Task);
+   lkd_task_set_engine_data(Task, Main);
+   lkd_set_current(Task);
+   if (!A.Reexec) {
+-    if (int E = fexdarwin_lkd_install_stdio(Task); E != 0) { fprintf(stderr, "[fexdarwin] guest stdio setup failed %d\n", E); return 70; }
++    if (int E = fexdarwin_lkd_install_stdio(Task); E != 0) { fprintf(stderr, "[fexdarwin] guest stdio setup failed %d\n", E); return -EIO; }
+   } else {
+     Main->PendingExecFinish = true;
+     Main->ExecFinishOldTid = ExecOldTid;
+@@ -386,22 +373,25 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   Req.Cwd = Cwd;
+   Req.HwCap = G->CTX->RunCPUIDFunction(1, 0).edx;
+   std::string Err;
+-  if (!LkdLoadProgram(Main, Req, &Err)) { fprintf(stderr, "[fexdarwin] %s\n", Err.c_str()); return 126; }
++  if (!LkdLoadProgram(Main, Req, &Err)) { fprintf(stderr, "[fexdarwin] %s\n", Err.c_str()); return -ENOEXEC; }
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] entry=%#llx rsp=%#llx\n", (unsigned long long)Main->StartRip, (unsigned long long)Main->StartRsp);
+ 
+   pthread_attr_t Attr;
+   pthread_attr_init(&Attr);
+   pthread_attr_setstacksize(&Attr, 256ULL << 20);
+   pthread_t Th;
+-  if (pthread_create(&Th, &Attr, GuestThreadEntry, Main) != 0) { fprintf(stderr, "[fexdarwin] pthread_create failed\n"); return 70; }
+-  Main->PThread = Th;
++  const int E = ReadyStartThread(&Th, &Attr, GuestThreadEntry, Main);
++  pthread_attr_destroy(&Attr);
++  if (E) return -E;
++  session.task = nullptr;
++  lkd_set_current(nullptr);
+   pthread_join(Th, nullptr);
+-  // The guest main thread ended with exit() while other threads live on: Linux keeps the process running. The process
+-  // ends when the last thread is released (ExitProcess from that thread).
+-  for (;;) pause();
++  return ReadyFinishWorkers();
+ }
+ } // namespace
+ 
++#include "ReadyLinuxRun.inc"
++#ifndef READY_LINUX_RESIDENT
+ int main(int argc, char** argv) {
+   Args A;
+   HostOptions Opt;
+@@ -570,3 +560,5 @@ int main(int argc, char** argv) {
+   fprintf(stderr, "[fexdarwin] guest thread returned without exit_group\n");
+   return 70;
+ }
++
++#endif

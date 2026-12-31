@@ -1,0 +1,320 @@
+{
+  "python": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.15.3%2B20261211-aarch64-apple-darwin-pgo%2Blto-full.tar.zst",
+    "sha256": "1f72a0f616a605b0fe01a8e21ff27b5973a7ba580f059940549c061e91488b0c"
+  },
+  "wheels": [
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "license": "MPL-2.0",
+      "url": "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl",
+      "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f",
+      "source": "https://files.pythonhosted.org/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz",
+      "sourceSHA256": "af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e"
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "license": "MIT",
+      "url": "https://files.pythonhosted.org/packages/7d/63/99fe455c382b9ae254baa0eac2b252d83d174d42ff39557083cc6d1a6e85/charset_normalizer-3.5.3-cp315-cp315-macosx_10_15_universal2.whl",
+      "sha256": "f7fb9a3275f1a1528e542a0f5a3d2c89fcaf68e797fc5c6530434cbd92a852c4",
+      "source": "https://files.pythonhosted.org/packages/c2/c3/cae6d3bdefd96a941ffc247c714ac4babc488a69012e11c058f6c17c6c47/charset_normalizer-3.5.3.tar.gz",
+      "sourceSHA256": "a250888753faa289e2997962fbb17c4960cbdb58575533ca6fceee68c224bdff"
+    },
+    {
+      "name": "filelock",
+      "version": "4.5.3",
+      "license": "MIT",
+      "url": "https://files.pythonhosted.org/packages/f5/f4/a6fdaf33401c9dd6de542823fa4855d0d8ec4379c4da841974cbe5264061/filelock-4.5.3-py3-none-any.whl",
+      "sha256": "06886998a31a109eba424856c325ba935bc3a3d4c78e902b64a0179780f33ea9",
+      "source": "https://files.pythonhosted.org/packages/95/a2/adc9a21c8f6de30a0851a76d169b1a46e0abf98decb4866fb23a8a742fd1/filelock-4.5.3.tar.gz",
+      "sourceSHA256": "d61a1ef06e7eb38e07eff592fc365bbb57e1811fc3f916cd571518a1f2743f60"
+    },
+    {
+      "name": "idna",
+      "version": "3.22",
+      "license": "BSD-3-Clause",
+      "url": "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl",
+      "sha256": "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4",
+      "source": "https://files.pythonhosted.org/packages/f4/93/83426e4c44739bb1a111a50d9bbb4a6153da9626b0a662a5abf646d95a02/idna-3.22.tar.gz",
+      "sourceSHA256": "136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed"
+    },
+    {
+      "name": "json5",
+      "version": "0.17.3",
+      "license": "Apache-2.0",
+      "url": "https://files.pythonhosted.org/packages/ae/39/e689b616c4279a821d5842a8a85c1874540f8d58e35028df93f2182120c2/json5-0.17.3-py3-none-any.whl",
+      "sha256": "2c8b22a893c35cd6a3c5ccbf1dd1c7d02c25dc1b5897fea658f9bf08c2e05f9a",
+      "source": "https://files.pythonhosted.org/packages/16/1f/58a4d7ee466f81bc3c7337036380fc6d49de3afb7855d74f8121b1e89b32/json5-0.17.3.tar.gz",
+      "sourceSHA256": "8d0278ad34ebaa9c3af76d9519274811830224a2d1cd5af156dbd067f461b8a4"
+    },
+    {
+      "name": "packaging",
+      "version": "26.4",
+      "license": "Apache-2.0 OR BSD-2-Clause",
+      "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+      "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
+      "source": "https://files.pythonhosted.org/packages/c3/75/ffb1dc0ed12352139fb4ca0e3fde4325a23e3d0f3f40efe89717bc4f557b/packaging-26.4.tar.gz",
+      "sourceSHA256": "c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a"
+    },
+    {
+      "name": "platformdirs",
+      "version": "4.14.10",
+      "license": "MIT",
+      "url": "https://files.pythonhosted.org/packages/30/d1/e53f93d1c9aa896c5ac3519fe96f159a04b7f2c141ffe44c5791014ea0ac/platformdirs-4.14.10-py3-none-any.whl",
+      "sha256": "07e98f10d92bf06a67da3ed7c0ddaf972b44d2325294e42e63bf7ac56eb98207",
+      "source": "https://files.pythonhosted.org/packages/d5/be/01f40680d6981259c43e296bcd52145da40fdeca1899878df8c744165430/platformdirs-4.14.10.tar.gz",
+      "sourceSHA256": "4c3da89ceb5c706064290a7c1e38bda618f8efeeecb10b738312a35ed6d9e2f0"
+    },
+    {
+      "name": "protobuf",
+      "version": "7.37.0",
+      "license": "BSD-3-Clause",
+      "url": "https://files.pythonhosted.org/packages/53/e5/f82eb3a0ea14f7894eaa586320f3b62765365c2b49de1669836f2bc1f697/protobuf-7.37.0-cp310-abi3-macosx_10_9_universal2.whl",
+      "sha256": "707d3e47a92fa0756dba406fef964afd19b43983dbeb95fda408c9915b78cd18",
+      "source": "https://files.pythonhosted.org/packages/27/0a/5c3fb7b817c1ff3be1813a36ffc22cfdd92777109d6e630b7eead6a26eb8/protobuf-7.37.0.tar.gz",
+      "sourceSHA256": "0d80590cc4d9a7b0ef96537fe9e4dcb5abc9219eea11c8f1db59156940a8ea68"
+    },
+    {
+      "name": "pycryptodome",
+      "version": "4.7.0",
+      "license": "BSD-2-Clause AND Unlicense AND MIT",
+      "url": "https://files.pythonhosted.org/packages/8e/a8/bfb334e070f112364a364e8505fa01982d993d7bfb3873e339e925c575b6/pycryptodome-4.7.0-cp39-abi3-macosx_10_9_universal2.whl",
+      "sha256": "370919b3a7494d3a2d22950f94d6f67c87366b6e83a19782bf2d5a8f28de65f9",
+      "source": "https://files.pythonhosted.org/packages/70/b4/824650b6e99ea44e9f5c10f72e39f50f7d5c146cc0cc6378865d132e9666/pycryptodome-4.7.0.tar.gz",
+      "sourceSHA256": "64bca4827d2cd3aa068645da98195797283b0ff5a1a4171576539bb537ccda55"
+    },
+    {
+      "name": "pycryptodomex",
+      "version": "3.24.2",
+      "license": "BSD, Public Domain",
+      "url": "https://files.pythonhosted.org/packages/90/8d/9124b5789b2cd01ed3e8c99088940b02a24bb1fa2411743a3fbb1511e3c9/pycryptodomex-3.24.2-cp37-abi3-macosx_10_9_universal2.whl",
+      "sha256": "18a41772bae7b876d84c768bdec6afb95c3d16da50200956ddcc5fccd2d84549",
+      "source": "https://files.pythonhosted.org/packages/f3/c2/f5855412372e47d635599a97c00cfcf9fc40accac9436a11bf9ded19f859/pycryptodomex-3.24.2.tar.gz",
+      "sourceSHA256": "e4dbc29e2575365d15e272f769329106277649aea081e2119cf43d66950f8f8f"
+    },
+    {
+      "name": "requests",
+      "version": "2.34.2",
+      "license": "Apache-2.0",
+      "url": "https://files.pythonhosted.org/packages/a0/f4/c67b0b3f1b9245e8d266f0f112c500d50e5b4e83cb6f3b71b6528104182a/requests-2.34.2-py3-none-any.whl",
+      "sha256": "2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0",
+      "source": "https://files.pythonhosted.org/packages/ac/c3/e2a2b89f2d3e2179abd6d00ebd70bff6273f37fb3e0cc209f48b39d00cbf/requests-2.34.2.tar.gz",
+      "sourceSHA256": "f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed"
+    },
+    {
+      "name": "requests-futures",
+      "version": "1.1.0",
+      "license": "Apache-2.0",
+      "url": "https://files.pythonhosted.org/packages/1c/55/a590f55d1273ce1a8a4d62aec8e1e92a484aa6374ffe87df2db334efd10b/requests_futures-1.1.0-py3-none-any.whl",
+      "sha256": "c9bd8a88d27630a5b418a809f1a89d451d4bc4bdca87c07a50735ab6f66f423a",
+      "source": "https://files.pythonhosted.org/packages/30/9f/efe743156e717c8abc499526fd8b4c613847214cf0a8ec8741189f5a84f2/requests_futures-1.1.0.tar.gz",
+      "sourceSHA256": "f839cf536e6638a6e0ca1cfd54ac761bf3bb2b5a7ecf9349557e53acc5244d36"
+    },
+    {
+      "name": "setuptools",
+      "version": "84.2.1",
+      "license": "MIT",
+      "url": "https://files.pythonhosted.org/packages/ef/55/6dc6d6bb953bdfc52519a0059592c52b6e3b8ad51cf8256dffceb55b0610/setuptools-84.2.1-py3-none-any.whl",
+      "sha256": "ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2",
+      "source": "https://files.pythonhosted.org/packages/70/b3/c19426f783614d625699a4b247faf628ea9ab1db228674491767b417f9e1/setuptools-84.2.1.tar.gz",
+      "sourceSHA256": "3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc"
+    },
+    {
+      "name": "urllib3",
+      "version": "2.8.0",
+      "license": "MIT",
+      "url": "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl",
+      "sha256": "0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3",
+      "source": "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz",
+      "sourceSHA256": "63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63"
+    },
+    {
+      "name": "wheel",
+      "version": "0.48.0",
+      "license": "MIT",
+      "url": "https://files.pythonhosted.org/packages/2e/29/69cfbb602cd91690c55d38ba9fe53e6a7e76a6fa647bf38f19c138d25449/wheel-0.48.0-py3-none-any.whl",
+      "sha256": "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab",
+      "source": "https://files.pythonhosted.org/packages/d0/20/50ed6bdf27dec98b568a8ae25dc599f35baa3d9709f9e83fd1edb56b9a90/wheel-0.48.0.tar.gz",
+      "sourceSHA256": "94800765601e9171bf5d58d066e640662842bcedcbab982b2c90787a2c987322"
+    },
+    {
+      "name": "zstandard",
+      "version": "0.26.0",
+      "license": "BSD-3-Clause",
+      "url": "https://files.pythonhosted.org/packages/2e/99/7006318b2722e79264e1b16d7364d1b7277e4bb1c217ca14f52fdaa4061b/zstandard-0.26.0-cp315-cp315-macosx_11_0_arm64.whl",
+      "sha256": "8aa531705ac0bb8936762cec617d1e5b1783760c3f7474a6ebcd76c3e39a0136",
+      "source": "https://files.pythonhosted.org/packages/a9/ba/74dc874b4da1f85dd007ab39aa8e3d740638c7f23b771241b91dc55fbff9/zstandard-0.26.0.tar.gz",
+      "sourceSHA256": "f8512a3ab00919f3a0352a02478b342bf33f6e71909a07e68a30a87b16c96471"
+    }
+  ],
+  "nuget": {
+    "microsoft.windows.cswin32/0.3.335": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.cswin32/0.3.335/microsoft.windows.cswin32.0.3.335.nupkg",
+      "sha256": "a237c1124e4ff84fec7f28836c0471292ba9f8176b92a054fd8586e76a1732b3"
+    },
+    "microsoft.windows.sdk.win32docs/0.1.42-alpha": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.win32docs/0.1.42-alpha/microsoft.windows.sdk.win32docs.0.1.42-alpha.nupkg",
+      "sha256": "e83bf398dceb1957d698d24daa8a23f986beedb0109727a0ee99b229a525230b"
+    },
+    "microsoft.windows.sdk.win32metadata/71.0.14-preview": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.win32metadata/71.0.14-preview/microsoft.windows.sdk.win32metadata.71.0.14-preview.nupkg",
+      "sha256": "d698e1d0e28d3b1fbdc36842092eb680d22ab147f4f61c6eb1eea59efbe60fa2"
+    },
+    "microsoft.windows.wdk.win32metadata/0.13.25-experimental": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.win32metadata/0.13.25-experimental/microsoft.windows.wdk.win32metadata.0.13.25-experimental.nupkg",
+      "sha256": "79079a449d8f621052bcaf13039e411d1c1b77aec4a89cf04d96518d0a619617"
+    },
+    "protobuf-net.core/3.4.30": {
+      "url": "https://api.nuget.org/v3-flatcontainer/protobuf-net.core/3.4.30/protobuf-net.core.3.4.30.nupkg",
+      "sha256": "fc3ffa4b7add6f005d8ac828e1fe0f1cd765ccfdbd6caa28c3fb0f88483d25f9"
+    },
+    "protobuf-net/3.4.30": {
+      "url": "https://api.nuget.org/v3-flatcontainer/protobuf-net/3.4.30/protobuf-net.3.4.30.nupkg",
+      "sha256": "8710c5cf139baa36abe5110d49b90bb0d157db14dedcb37cb6bedf496cf2d7e7"
+    },
+    "system.io.hashing/10.0.12": {
+      "url": "https://api.nuget.org/v3-flatcontainer/system.io.hashing/10.0.12/system.io.hashing.10.0.12.nupkg",
+      "sha256": "d918de044168a48e148a73e84c6db6f8fea570963848dc4c03631aad97958dd1"
+    },
+    "zstdsharp.port/0.8.8": {
+      "url": "https://api.nuget.org/v3-flatcontainer/zstdsharp.port/0.8.8/zstdsharp.port.0.8.8.nupkg",
+      "sha256": "f6797192deebf4535f0601c2273e750da0c02062e30a3e4a3c4011b9ac22403a"
+    },
+    "microsoft.netcore.platforms/5.0.0": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.netcore.platforms/5.0.0/microsoft.netcore.platforms.5.0.0.nupkg",
+      "sha256": "2c8720d52b437102cf380069e0945722cf37eddef3d226bafbefb7485de39757"
+    },
+    "microsoft.win32.registry/5.0.0": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.win32.registry/5.0.0/microsoft.win32.registry.5.0.0.nupkg",
+      "sha256": "f64ca53c67ca65ce7cc85a8d29aefbb2da2672836731e1115e8cd62730dc5080"
+    },
+    "microsoft.windows.cswin32/0.3.183": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.cswin32/0.3.183/microsoft.windows.cswin32.0.3.183.nupkg",
+      "sha256": "6e7d2b1d8a152d14ea899aa4929eaedcf30ab60d0d37103617efb57bffb7261c"
+    },
+    "microsoft.windows.sdk.win32metadata/61.0.15-preview": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.win32metadata/61.0.15-preview/microsoft.windows.sdk.win32metadata.61.0.15-preview.nupkg",
+      "sha256": "381eb44e122ff1eec030669147327c75699ee478cdf90d07a140eab8fd9e8d38"
+    },
+    "microsoft.windows.wdk.win32metadata/0.12.8-experimental": {
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.win32metadata/0.12.8-experimental/microsoft.windows.wdk.win32metadata.0.12.8-experimental.nupkg",
+      "sha256": "61a37a265827a48a282d8bb735d1551f0a2a1706584de78fb5e91709f4e22d3a"
+    },
+    "protobuf-net.core/3.2.52": {
+      "url": "https://api.nuget.org/v3-flatcontainer/protobuf-net.core/3.2.52/protobuf-net.core.3.2.52.nupkg",
+      "sha256": "ffd263dbab6e48a79825bf6e7707b0e62e4456f6a878dbbfbc108a4b45614904"
+    },
+    "protobuf-net/3.2.52": {
+      "url": "https://api.nuget.org/v3-flatcontainer/protobuf-net/3.2.52/protobuf-net.3.2.52.nupkg",
+      "sha256": "a615deae806de4a6c762402992431ad264425640d8f9db4e3975cd63e8b9d049"
+    },
+    "qrcoder/1.6.0": {
+      "url": "https://api.nuget.org/v3-flatcontainer/qrcoder/1.6.0/qrcoder.1.6.0.nupkg",
+      "sha256": "d84bffe9decf1fa2b8755610407959f998209029c3b6b95a1b282ceb9983a36f"
+    },
+    "steamkit2/3.2.0": {
+      "url": "https://api.nuget.org/v3-flatcontainer/steamkit2/3.2.0/steamkit2.3.2.0.nupkg",
+      "sha256": "841ff7e9f3fd91ffb5988c7e85310b50c1def1992648ac4e2b8d59cce6816b71"
+    },
+    "system.io.hashing/9.0.4": {
+      "url": "https://api.nuget.org/v3-flatcontainer/system.io.hashing/9.0.4/system.io.hashing.9.0.4.nupkg",
+      "sha256": "adb710cc49dc07756e51921cb04d6dab7d2cb9fe6bbd11381e413ed2547fb245"
+    },
+    "system.security.accesscontrol/5.0.0": {
+      "url": "https://api.nuget.org/v3-flatcontainer/system.security.accesscontrol/5.0.0/system.security.accesscontrol.5.0.0.nupkg",
+      "sha256": "b9e486f989fcd9ebf1c86067138f4de03fa780e0c35e0a2b9e506d4373a6c39e"
+    },
+    "system.security.principal.windows/5.0.0": {
+      "url": "https://api.nuget.org/v3-flatcontainer/system.security.principal.windows/5.0.0/system.security.principal.windows.5.0.0.nupkg",
+      "sha256": "081390c25f6f78592b28ada853c24514488a221fe9f9a24efaaf5373643ff3d6"
+    },
+    "zstdsharp.port/0.8.5": {
+      "url": "https://api.nuget.org/v3-flatcontainer/zstdsharp.port/0.8.5/zstdsharp.port.0.8.5.nupkg",
+      "sha256": "f94405794eb899dd0b9527fd9cc5e27fa8479df6042a6f9647261dd15a3642f2"
+    }
+  },
+  "upstream": {
+    "protobuf-net/protobuf-net-f4db4afc": {
+      "url": "https://codeload.github.com/protobuf-net/protobuf-net/tar.gz/f4db4afce39c3da09aac2c539df53452319c5983",
+      "sha256": "098157d283556fe0474ffbade773af3d6bb1bf42addd8057d09e83e425c1f64b",
+      "notices": [
+        "protobuf-net-f4db4afce39c3da09aac2c539df53452319c5983/Licence.txt"
+      ]
+    },
+    "protobuf-net/protobuf-net-f24c4c97": {
+      "url": "https://codeload.github.com/protobuf-net/protobuf-net/tar.gz/f24c4c97bb146d763425a04b6b8dd7fd89219ef3",
+      "sha256": "58e6e9d90db87dc4553e1620628ac7e533cd53b441adcd90b9dc47617d7abfaa",
+      "notices": [
+        "protobuf-net-f24c4c97bb146d763425a04b6b8dd7fd89219ef3/Licence.txt"
+      ]
+    },
+    "codebude/QRCoder-bd980577": {
+      "url": "https://codeload.github.com/codebude/QRCoder/tar.gz/bd980577640c47f8bb881cf24c8443415a579d36",
+      "sha256": "39b79f391b9d84fa512c53ab83434f63aced71898d476a1e01e09e72882a5418",
+      "notices": [
+        "QRCoder-bd980577640c47f8bb881cf24c8443415a579d36/LICENSE.txt"
+      ]
+    },
+    "SteamRE/SteamKit-c31ce16a": {
+      "url": "https://codeload.github.com/SteamRE/SteamKit/tar.gz/c31ce16a766c35a0a3a94a6802f13e9bbd2a1281",
+      "sha256": "f26c3b08625e585f878a7bc9688461e444145e7df30ca409ee83e027d6a8c121",
+      "notices": [
+        "SteamKit-c31ce16a766c35a0a3a94a6802f13e9bbd2a1281/LICENSE"
+      ]
+    },
+    "oleg-st/ZstdSharp-033a60cc": {
+      "url": "https://codeload.github.com/oleg-st/ZstdSharp/tar.gz/033a60cc132a437ff64467fd0a531b45638ce2f2",
+      "sha256": "e89da7c04dfe871369b2ee847150827f03c5582e201d094c5bd4ffaedb1ee8db",
+      "notices": [
+        "ZstdSharp-033a60cc132a437ff64467fd0a531b45638ce2f2/LICENSE"
+      ]
+    },
+    "oleg-st/ZstdSharp-2cd0c019": {
+      "url": "https://codeload.github.com/oleg-st/ZstdSharp/tar.gz/2cd0c019693bc786a5fe5c3be94e107b24e7267e",
+      "sha256": "76ea07d544391a8c19ba037f9d775add5e9439cb591275b03f7988a626ec9dc0",
+      "notices": [
+        "ZstdSharp-2cd0c019693bc786a5fe5c3be94e107b24e7267e/LICENSE"
+      ]
+    },
+    "cpython": {
+      "url": "https://www.python.org/ftp/python/3.15.3/Python-3.15.3.tar.xz",
+      "sha256": "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8",
+      "notices": [
+        "Python-3.15.3/LICENSE"
+      ]
+    },
+    "python-build-standalone": {
+      "url": "https://codeload.github.com/astral-sh/python-build-standalone/tar.gz/20261211",
+      "sha256": "edefda057867264524659d0d57e0e2870a865836d03eebfb5e8dbadb960bf242",
+      "notices": [
+        "python-build-standalone-20261211/LICENSE",
+        "python-build-standalone-20261211/LICENSE.bdb.txt",
+        "python-build-standalone-20261211/LICENSE.bzip2.txt",
+        "python-build-standalone-20261211/LICENSE.cpython.txt",
+        "python-build-standalone-20261211/LICENSE.expat.txt",
+        "python-build-standalone-20261211/LICENSE.fontconfig.txt",
+        "python-build-standalone-20261211/LICENSE.freetype.txt",
+        "python-build-standalone-20261211/LICENSE.libX11.txt",
+        "python-build-standalone-20261211/LICENSE.libXau.txt",
+        "python-build-standalone-20261211/LICENSE.libXft.txt",
+        "python-build-standalone-20261211/LICENSE.libXrender.txt",
+        "python-build-standalone-20261211/LICENSE.libedit.txt",
+        "python-build-standalone-20261211/LICENSE.libffi.txt",
+        "python-build-standalone-20261211/LICENSE.liblzma.txt",
+        "python-build-standalone-20261211/LICENSE.libuuid.txt",
+        "python-build-standalone-20261211/LICENSE.libxcb.txt",
+        "python-build-standalone-20261211/LICENSE.mpdecimal.txt",
+        "python-build-standalone-20261211/LICENSE.ncurses.txt",
+        "python-build-standalone-20261211/LICENSE.openssl-3.txt",
+        "python-build-standalone-20261211/LICENSE.sqlite.txt",
+        "python-build-standalone-20261211/LICENSE.tcl.txt",
+        "python-build-standalone-20261211/LICENSE.tix.txt",
+        "python-build-standalone-20261211/LICENSE.zlib-ng.txt",
+        "python-build-standalone-20261211/LICENSE.zlib.txt",
+        "python-build-standalone-20261211/LICENSE.zstd.txt"
+      ]
+    }
+  }
+}

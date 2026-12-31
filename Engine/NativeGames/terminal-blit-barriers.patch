@@ -1,0 +1,250 @@
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -396,6 +396,16 @@
+         }
+         self.memory |= reaches.iter().any(|reach| reach.written);
+         Some(moved)
++    }
++
++    pub(crate) fn buffer_only(&self) -> bool {
++        !self.ops.is_empty()
++            && self.away.is_empty()
++            && self.back.is_empty()
++            && self
++                .ops
++                .iter()
++                .all(|op| matches!(op, Op::Fill(_) | Op::Buffers(..) | Op::Between))
+     }
+ 
+     /// Adds the fill of `fill`'s range: with the last command where it is a fill of the bytes just
+@@ -420,6 +430,17 @@
+ 
+ /// Records `run`: the barrier ahead of it, its commands, and the barrier behind.
+ pub(crate) fn record_run(core: &Core, building: &mut Building, run: BlitRun) {
++    record_run_inner(core, building, run, true);
++}
++
++/// Records the blits but leaves their closing dependency to the existing segment end. The
++/// caller must record no GPU work between the blits and that all-commands memory barrier.
++pub(crate) fn record_terminal_buffer_run(core: &Core, building: &mut Building, run: BlitRun) {
++    debug_assert!(run.buffer_only());
++    record_run_inner(core, building, run, false);
++}
++
++fn record_run_inner(core: &Core, building: &mut Building, run: BlitRun, closes: bool) {
+     let command = run.command;
+     let device = &core.device;
+     // SAFETY: `command` is the current segment's, outside any render pass, since a run is recorded
+@@ -447,14 +468,21 @@
+                 }
+             }
+         }
+-        // Images written alone are colors: no level beside one written is named (`written`).
+-        close(
+-            core,
+-            building,
+-            command,
+-            &run.back,
+-            (!run.memory).then_some(1),
+-        );
++        if closes {
++            // Images written alone are colors: no level beside one written is named (`written`).
++            close(
++                core,
++                building,
++                command,
++                &run.back,
++                (!run.memory).then_some(1),
++            );
++        } else {
++            // The final barrier must reach buffer writes (and all prior transfer reads), even
++            // if the runtime could otherwise describe the segment using image barriers alone.
++            building.wrote_memory();
++            building.count(Metric::TerminalBlitBarriersFolded);
++        }
+     }
+     let moved = home_moves(&run.away) + home_moves(&run.back);
+     building.count_by(Metric::HomeMoves, moved);
+@@ -4272,6 +4300,27 @@
+             end,
+             written,
+         }
++    }
++
++    #[test]
++    fn a_terminal_run_qualifies_only_without_images_or_image_barriers() {
++        let mut run = BlitRun::new(vk::CommandBuffer::null());
++        assert!(!run.buffer_only());
++        let from = vk::Buffer::from_raw(1);
++        let to = vk::Buffer::from_raw(2);
++        run.ops
++            .push(Op::Buffers(from, to, vk::BufferCopy::default()));
++        run.ops.push(Op::Between);
++        assert!(run.buffer_only());
++        run.back.push(vk::ImageMemoryBarrier2::default());
++        assert!(!run.buffer_only());
++        run.back.clear();
++        run.ops.push(Op::IntoBuffer {
++            from: (vk::Image::from_raw(3), vk::ImageLayout::GENERAL),
++            to,
++            region: vk::BufferImageCopy::default(),
++        });
++        assert!(!run.buffer_only());
+     }
+ 
+     /// A run's ranges admit what a note of every byte read and written would, and nothing else.
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2915,12 +2915,27 @@
+                 all.as_slice()
+             }
+         };
++        let core = Arc::clone(self.device.core());
++        // A terminal buffer-only run needs the same visibility that the segment end already
++        // supplies. Leave its own end in place wherever another command or layout move can
++        // intervene. The segment end retains its existing host/indirect destination scopes.
++        if core.fold_terminal_blit_barriers
++            && moves.is_empty()
++            && self.blit_run.as_ref().is_some_and(|run| run.buffer_only())
++            && self.open_pass.is_none()
++            && self.loops.is_empty()
++            && self.gpu.late.is_none()
++            && !self.overs_ahead()
++            && self.last().signals.is_empty()
++        {
++            let run = self.blit_run.take().expect("a terminal buffer run");
++            crate::blit::record_terminal_buffer_run(&core, self, *run);
++        }
+         self.settle_pass();
+         debug_assert!(
+             !self.loops.unread(),
+             "an image left in the feedback layout as its command buffer ends"
+         );
+-        let core = Arc::clone(self.device.core());
+         match self.last().command {
+             Some(command) => {
+                 self.end_ahead()?;
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -2288,6 +2288,9 @@
+     /// of a command's two is not recorded behind the second of the command before it, nor where it
+     /// opens its command buffer, unless it moves an image: N in a row record N + 1.
+     blit_barriers: u64 = BlitBarriers,
++    /// Separate terminal blit barriers omitted because the segment's end orders the writes.
++    /// A count of barriers saved, not included in [`Self::barriers`].
++    terminal_blit_barriers_folded: u64 = TerminalBlitBarriersFolded,
+     /// Of [`barriers`](Self::barriers), those a dispatch records before it: at a hazard with an
+     /// earlier dispatch of its encoder, or paying one an earlier command owed (an encoder that
+     /// wrote, a memory barrier call, a write through an address outside a dispatch's resources, a
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -316,6 +316,7 @@
+     /// joins it ([`stand_by`]).
+     standbys: Mutex<Vec<Runner>>,
+     pub(crate) counters: Counters,
++    pub(crate) fold_terminal_blit_barriers: bool,
+     /// What the device's timestamps count.
+     pub(crate) ticks: Ticks,
+     /// The clock calibration extension's commands, which read the GPU's clock with the host's,
+@@ -563,6 +564,9 @@
+     /// lie ([`Descriptors`]). [`Gauges::descriptor_buffer`](crate::Gauges::descriptor_buffer)
+     /// says what the device took.
+     pub descriptors: Descriptors,
++    /// Reuse a segment's closing memory barrier for a terminal buffer-only blit run, where
++    /// nothing needs a barrier between the blits and the segment's end. Disabled by default.
++    pub fold_terminal_blit_barriers: bool,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -1223,6 +1227,7 @@
+             standbys: Mutex::new(Vec::new()),
+             render_area_granularity,
+             counters,
++            fold_terminal_blit_barriers: options.fold_terminal_blit_barriers,
+             ticks,
+             calibrated,
+             loop_enable,
+diff --git a/crates/metal2vulkan-runtime/src/tests/blit.rs b/crates/metal2vulkan-runtime/src/tests/blit.rs
+--- a/crates/metal2vulkan-runtime/src/tests/blit.rs
++++ b/crates/metal2vulkan-runtime/src/tests/blit.rs
+@@ -3737,6 +3737,76 @@
+                 assert_eq!(together, alone, "{name}: {what}");
+             }
+         });
++    }
++
++    /// Reuse the segment's closing memory barrier for a terminal buffer blit. A signal or an
++    /// explicit encoder barrier keeps the separate dependency. Shared bytes are visible either way.
++    #[test]
++    fn every_device_folds_only_the_terminal_buffer_run_into_the_segment_end() {
++        use crate::tests::command::on_device::each_device_with;
++        for fold in [false, true] {
++            each_device_with(
++                || crate::DeviceOptions {
++                    fold_terminal_blit_barriers: fold,
++                    ..Default::default()
++                },
++                |name, _, device| {
++                    let block = device
++                        .take_block(MemoryClass::Shared, 4096)
++                        .expect("a block");
++                    let [source, destination] = [0, 1].map(|n| {
++                        device
++                            .new_buffer(block.id, 256 * n, 256, Some(n))
++                            .expect("buffer")
++                    });
++                    let source_bytes = pattern(256, 8);
++                    write(&source, &source_bytes);
++                    let queue = device.new_command_queue(4).expect("a queue");
++                    let counters = device.counters();
++                    for (explicit, signalled) in [(false, false), (true, false), (false, true)] {
++                        let mut want = pattern(256, 17);
++                        write(&destination, &want);
++                        want[32..160].copy_from_slice(&source_bytes[64..192]);
++                        want[..16].fill(0x5e);
++                        settled(&device);
++                        let before = counters.metrics();
++                        let cb = queue.command_buffer().expect("command buffer");
++                        let mut blit = cb.blit_command_encoder().expect("blit encoder");
++                        blit.copy_from_buffer_to_buffer(&source, 64, &destination, 32, 128)
++                            .expect("a copy");
++                        blit.fill_buffer(&destination, 0..16, 0x5e).expect("a fill");
++                        if explicit {
++                            blit.barrier_after_queue_stages();
++                        }
++                        blit.end_encoding();
++                        if signalled {
++                            let event = device.new_event().expect("an event");
++                            cb.encode_signal_event(&event, 1).expect("a signal");
++                        }
++                        ran(name, &cb);
++                        let after = counters.metrics();
++                        let saved = u64::from(fold && !explicit && !signalled);
++                        assert_eq!(
++                            (
++                                after.barriers - before.barriers,
++                                after.blit_barriers - before.blit_barriers,
++                                after.segment_end_barriers - before.segment_end_barriers,
++                                after.terminal_blit_barriers_folded
++                                    - before.terminal_blit_barriers_folded
++                            ),
++                            (2 - saved, 1 - saved, 1, saved),
++                            "{name}: {fold}, explicit {explicit}, signalled {signalled}"
++                        );
++                        assert_eq!(
++                            bytes_of(&destination),
++                            want,
++                            "{name}: destination and guard bytes"
++                        );
++                        assert_eq!(bytes_of(&source), source_bytes, "{name}: source bytes");
++                    }
++                },
++            );
++        }
+     }
+ 
+     /// A range refused among ranges apart leaves no run that takes commands unasked: a fill over

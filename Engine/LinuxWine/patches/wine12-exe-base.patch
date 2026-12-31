@@ -1,0 +1,53 @@
+ntdll: Map an exe the server placed out of reach at its own base, in place.
+
+Wine 12's server picks a random base near the top of a 47-bit address
+space for every exe. The Linux engine's address space ends below it, so
+the exe was mapped elsewhere and virtual_map_main_module() returned
+STATUS_IMAGE_NOT_AT_BASE. The loader took that as a failure and ran the
+exe again through start.exe, in a new process. Easy Anti-Cheat's Linux
+module, put by the publisher's launcher into the first process, never
+saw the game: Rocket League logged bAntiCheatEnabled=(False) although
+the launcher ended with 301.
+
+The exe now goes to its own preferred base when the server's address is
+out of reach, and is relocated for where it is, as a dll is.
+
+Adapted from MetalSharp-Wine eb9bf5ad4a3d, 451eb6599a54 and ef3b7f3d7bed
+by Avery Felts (LGPL-2.1-or-later). No anti-cheat file is changed.
+---
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3263,6 +3263,21 @@
+                            alloc_type, vprot, limit_low, limit_high, 0 );
+         if (!status) return status;
+     }
++    /* The image is relocated for the address the server chose only when it is mapped there: elsewhere it is mapped
++     * as is, and the loader relocates it for where it is. The address can be out of reach: an emulated address
++     * space (the Linux engine's) ends below the top of a 47-bit one, where the server places exes. Its own
++     * preferred base comes next, as on Windows without ASLR. */
++    if (image_info->map_addr)
++    {
++        image_info->map_addr = 0;
++        base = image_info->base;
++        if (base && (ULONG_PTR)base == base)
++        {
++            status = map_view( view_ret, wine_server_get_ptr( base ), size,
++                               alloc_type, vprot, limit_low, limit_high, 0 );
++            if (!status) return status;
++        }
++    }
+ 
+     /* then some appropriate address range */
+ 
+@@ -3696,6 +3711,10 @@
+     {
+         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
+                                     pe_mapping, machine, FALSE, 0 );
++        /* Away from the server's address the exe is relocated for where it is, as a dll is. Left as a failure, the
++         * loader ran it through start.exe, in a new process, which a module loaded into this one before Wine
++         * started (Easy Anti-Cheat's Linux module) never saw. */
++        if (status == STATUS_IMAGE_NOT_AT_BASE) status = virtual_relocate_module( main_module );
+         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
+     }
+     free_pe_mapping_info( pe_mapping );

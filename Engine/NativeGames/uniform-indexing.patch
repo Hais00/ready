@@ -1,0 +1,657 @@
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -474,6 +474,8 @@
+     /// A fragment function's quad uniformity, once something asked for it
+     /// ([`SelectCx::quad_uniformity`]).
+     quads: &'a OnceCell<Uniformity>,
++    /// Draw-wide uniformity for graphics descriptor indexing. The quad proof cannot be used.
++    draw: &'a OnceCell<Uniformity>,
+ }
+ 
+ impl<'a> SelectCx<'a> {
+@@ -545,6 +547,46 @@
+         Ok(among.is_uniform_value(self.entry, v))
+     }
+ 
++    /// Retain a proof of dynamic uniformity for a sampled heap image or sampler. Without the
++    /// corresponding dynamic-indexing feature the existing decorated access must remain.
++    pub(crate) fn note_uniform_sampled_index(
++        &mut self,
++        value: Value,
++        id: ValueId,
++        m: &mut Meter,
++    ) -> Result<(), Error> {
++        use crate::device::VkFeature::ShaderSampledImageArrayDynamicIndexing;
++        if self.inputs.open_cl_mode
++            || !self
++                .profile
++                .fields()
++                .enabled
++                .features
++                .contains(&ShaderSampledImageArrayDynamicIndexing)
++            || self.families.sampler.uniform_indices.contains(&id)
++        {
++            return Ok(());
++        }
++        let proof = match self.stage {
++            Stage::Kernel => self.uniformity(m)?,
++            Stage::Vertex | Stage::Fragment => {
++                let known = self.draw;
++                if known.get().is_none() {
++                    let draw = Uniformity::among_draw(self.entry, self.body, m)?;
++                    known.get_or_init(|| draw)
++                } else {
++                    known.get().expect("draw proof")
++                }
++            }
++            _ => return Ok(()),
++        };
++        if proof.is_uniform_value(self.entry, value) {
++            m.charge(crate::budget::tree_bytes(1, std::mem::size_of::<ValueId>()))?;
++            self.families.sampler.uniform_indices.insert(id);
++        }
++        Ok(())
++    }
++
+     /// Record `note` for an access that keeps its near-equivalent where `when` holds: a note is
+     /// static, so it holds for the function wherever some specialization or bound state may need
+     /// it.
+@@ -1185,7 +1227,7 @@
+         }
+     };
+     let root_bytes = root_sets.charged();
+-    let (uniformity, quads) = (OnceCell::new(), OnceCell::new());
++    let (uniformity, quads, draw) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
+     // The user varyings a vertex function writes the same at every vertex of a primitive, which
+     // a fragment function of its pipeline reads flat where it interpolates them.
+     let mut families = FamilyPlans::default();
+@@ -1229,9 +1271,10 @@
+         used: crate::lower::users::params_used(body),
+         uniformity: &uniformity,
+         quads: &quads,
++        draw: &draw,
+     };
+     let result = select_entry(cx, body, widest_pin, m);
+-    for known in [&uniformity, &quads] {
++    for known in [&uniformity, &quads, &draw] {
+         m.release(known.get().map_or(0, Uniformity::ledger_bytes));
+     }
+     m.release(observed_bytes);
+diff --git a/crates/metal2vulkan/src/lower/simd/uniform.rs b/crates/metal2vulkan/src/lower/simd/uniform.rs
+--- a/crates/metal2vulkan/src/lower/simd/uniform.rs
++++ b/crates/metal2vulkan/src/lower/simd/uniform.rs
+@@ -142,12 +142,14 @@
+ }
+ 
+ /// The invocations a [`Uniformity`] relates: those of one workgroup, a vertex function's that
+-/// write the vertices of one primitive, or a fragment function's of one quad.
++/// write the vertices of one primitive, a fragment function's of one quad, or all those of
++/// a draw. The draw proof treats every stage builtin and input as potentially divergent.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Among {
+     Workgroup,
+     Primitive,
+     Quad,
++    Draw,
+ }
+ 
+ /// The most lanes of a vector the analysis tracks lane by lane (the module docs, "Lanes"); a
+@@ -169,6 +171,9 @@
+ 
+ /// Whether the dispatch builtin `b` may differ between the invocations `among` relates.
+ fn per_invocation(b: &Builtin, among: Among) -> bool {
++    if among == Among::Draw {
++        return true;
++    }
+     // The vertices of one primitive share their instance, patch and amplification.
+     if among == Among::Primitive {
+         return !matches!(
+@@ -587,6 +592,12 @@
+         Uniformity::analyze(e, body, Among::Quad, None, &[], m)
+     }
+ 
++    /// Draw-wide proof for graphics descriptor indexing. Unlike the primitive and quad
++    /// proofs, nothing is concluded from equal stage inputs or from ordinary device loads.
++    pub(crate) fn among_draw(e: &Entry, body: &Body, m: &mut Meter) -> Result<Self, Error> {
++        Self::analyze(e, body, Among::Draw, None, &[], m)
++    }
++
+     /// [`Uniformity::of`], taking the barrier contract (see the module documentation; `loops` is
+     /// the loop forest of `e`'s CFG).
+     pub fn under_barriers(
+diff --git a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
+--- a/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
++++ b/crates/metal2vulkan/src/lower/simd/uniform/tests.rs
+@@ -193,6 +193,33 @@
+     assert!(!u.is_uniform(b[1]));
+ }
+ 
++#[test]
++fn a_draw_does_not_inherit_quad_inputs_or_device_memory() {
++    let (mut e, (host, device, selected)) = kernel(|fb, t| {
++        let host = load(fb, t.i32, fb.arg(CONSTANT));
++        let device = load(fb, t.i32, fb.arg(DEVICE));
++        let selected = fb.bin(crate::air::ir::BinOp::Add, host, fb.arg(TID));
++        fb.ret(None);
++        (host, device, selected)
++    });
++    e.ep.params[TID as usize].role = ParamRole::FragmentInput(crate::air::abi::Varying {
++        key: crate::air::abi::UserKey(Box::from(&b"v"[..])),
++        interpolation: Interpolation::Flat,
++    });
++    let body = e
++        .module
++        .func(e.func)
++        .and_then(|f| f.body.as_ref())
++        .expect("body");
++    let draw = Uniformity::among_draw(&e, body, &mut meter()).expect("draw proof");
++    let quad = Uniformity::among_quad(&e, body, &mut meter()).expect("quad proof");
++    assert!(draw.is_uniform_value(&e, host));
++    assert!(!draw.is_uniform_value(&e, device));
++    assert!(!draw.is_uniform_value(&e, selected));
++    assert!(quad.is_uniform_value(&e, device));
++    assert!(quad.is_uniform_value(&e, selected));
++}
++
+ /// Among a fragment's quad, a flat input and `[[primitive_id]]` are uniform, an interpolated input
+ /// and `[[position]]` are not, and what device memory holds at a uniform address is uniform where
+ /// the function writes no buffer.
+diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -995,6 +995,8 @@
+     pub heap: BTreeSet<HeapKey>,
+     /// Every use of an argument buffer's sampler.
+     pub heap_samplers: BTreeSet<HeapSamplerKey>,
++    /// Semantic heap indices proven uniform across the descriptor invocation group.
++    pub(crate) uniform_indices: BTreeSet<ValueId>,
+     /// Every use of an argument buffer's sampler on a texture slot.
+     pub slot_samplers: BTreeSet<SlotSamplerKey>,
+     /// The constexpr sampler arrays heap samplings choose among, by [`HeapArrayKey::array`].
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -353,6 +353,9 @@
+         return AbsentArgument::select(cx, at, inst);
+     }
+     let argument = heap_target(cx, smp, HandleClass::Sampler)?;
++    if let Some(handle) = argument {
++        cx.note_uniform_sampled_index(smp, handle, m)?;
++    }
+     let bound = match argument {
+         Some(_) => HandleTarget::Null,
+         None => static_target(cx, smp, HandleClass::Sampler, m)?,
+@@ -725,8 +728,15 @@
+     let smp = ops
+         .get(TexRole::Sampler)
+         .ok_or_else(|| cx.invariant("a sampling call without a sampler"))?;
++    let tex = ops
++        .get(TexRole::Texture)
++        .ok_or_else(|| cx.invariant("a sampling call without a texture"))?;
++    cx.note_uniform_sampled_index(tex, handle, m)?;
+     let s = match heap_target(cx, smp, HandleClass::Sampler)? {
+-        Some(h) => SamplerArg::Heap(h),
++        Some(h) => {
++            cx.note_uniform_sampled_index(smp, h, m)?;
++            SamplerArg::Heap(h)
++        }
+         None => {
+             match static_target(cx, smp, HandleClass::Sampler, m)? {
+                 // A heap texture sampled through the absent sampler: the absent read.
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1419,7 +1419,11 @@
+ ) -> BResult<SValue> {
+     let index = heap_sampler_field(cx, fb, handle, SamplerField::Element)?;
+     let base = fb.module().global_value(samplers)?;
+-    let p = fb.access_chain_non_uniform(base, index)?;
++    let p = if cx.plan.families.sampler.uniform_indices.contains(&handle) {
++        fb.access_chain(base, &[index])?
++    } else {
++        fb.access_chain_non_uniform(base, index)?
++    };
+     fb.load(p, MemAccess::default())
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/texture/emit.rs b/crates/metal2vulkan/src/lower/texture/emit.rs
+--- a/crates/metal2vulkan/src/lower/texture/emit.rs
++++ b/crates/metal2vulkan/src/lower/texture/emit.rs
+@@ -635,38 +635,32 @@
+     }
+ }
+ 
+-/// Element `handle` of heap group `group`'s array: its declaration, the image loaded through a
+-/// `NonUniform` access chain, and the handle
+-/// where it carries the out-of-bounds-alpha flag, in the group's own class.
+-pub(crate) fn heap_element(
+-    cx: &mut EmitCx<'_>,
+-    fb: &mut FunctionBuilder<'_>,
+-    group: u32,
+-    handle: ValueId,
+-) -> BResult<HeapElement> {
+-    let declared = heap_declared(cx, group)?;
+-    heap_element_of(cx, fb, declared, handle)
+-}
+-
+-/// [`heap_element`] of a texel access of a sampler's: where `padded`, the null element for a
+-/// handle that names a padded plane ([`padded_mark`]), whose unsigned image a `float` access may
+-/// not reach and whose value the site replaces with the plane's own.
++/// A sampled heap image. For `padded`, read the null element for a padded plane: the
++/// float access cannot reach that plane's unsigned image, which the caller handles separately.
+ pub(crate) fn sampled_heap_element(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     (group, handle): (u32, ValueId),
+     padded: bool,
+ ) -> BResult<HeapElement> {
+-    if !padded {
+-        return heap_element(cx, fb, group, handle);
+-    }
++    use crate::pipeline::sym::{ImageAccess, ImageDim};
+     let declared = heap_declared(cx, group)?;
++    let class = declared.0;
++    // Hoisted quad queries can substitute a lane's handle; never use the original proof then.
++    let uniform = cx.lane_handle.is_none()
++        && class.access == ImageAccess::Sampled
++        && class.dim != ImageDim::Buffer
++        && cx.plan.families.sampler.uniform_indices.contains(&handle);
+     let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
+     let element = heap_element_index(cx, fb, h)?;
+-    let plane = padded_mark(fb, h)?;
+-    let null = u32s(fb, 1, 0)?;
+-    let element = fb.select(plane, null, element)?;
+-    heap_element_at(cx, fb, declared, (element, h))
++    let element = if padded {
++        let plane = padded_mark(fb, h)?;
++        let null = u32s(fb, 1, 0)?;
++        fb.select(plane, null, element)?
++    } else {
++        element
++    };
++    heap_element_at(cx, fb, declared, (element, h), uniform)
+ }
+ 
+ /// Whether heap handle `h` (a `u32`) carries [`super::PADDED_MARK`]: its texture is a padded plane
+@@ -739,7 +733,7 @@
+         }
+         None => (element, None),
+     };
+-    let e = heap_element_at(cx, fb, declared, (element, h))?;
++    let e = heap_element_at(cx, fb, declared, (element, h), false)?;
+     Ok(Loaded {
+         decl: e.decl,
+         img: e.img,
+@@ -762,7 +756,7 @@
+     };
+     let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
+     let element = heap_element_index(cx, fb, h)?;
+-    Ok((decl, heap_pointer_of(cx, fb, class, element)?))
++    Ok((decl, heap_pointer_of(cx, fb, class, element, false)?))
+ }
+ 
+ /// The pointer to element `element` of the array of heap class `class`.
+@@ -771,12 +765,17 @@
+     fb: &mut FunctionBuilder<'_>,
+     class: crate::pipeline::sym::ImageHandleClass,
+     element: SValue,
++    uniform: bool,
+ ) -> BResult<SValue> {
+     let Some(g) = cx.decl.families.texture.heap.get(&class).copied() else {
+         return Err(cx.fail(format!("heap class {class:?} is not declared")));
+     };
+     let base = fb.module().global_value(g)?;
+-    fb.access_chain_non_uniform(base, element)
++    if uniform {
++        fb.access_chain(base, &[element])
++    } else {
++        fb.access_chain_non_uniform(base, element)
++    }
+ }
+ 
+ /// The element of heap handle `handle` in the array of heap class `class`, declared `decl`.
+@@ -788,7 +787,7 @@
+ ) -> BResult<HeapElement> {
+     let h = crate::lower::access::handle::heap_value(cx, fb, handle)?;
+     let element = heap_element_index(cx, fb, h)?;
+-    heap_element_at(cx, fb, declared, (element, h))
++    heap_element_at(cx, fb, declared, (element, h), false)
+ }
+ 
+ /// Element `element` of the array of heap class `class`, declared `decl`, for handle `h`.
+@@ -797,8 +796,9 @@
+     fb: &mut FunctionBuilder<'_>,
+     (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
+     (element, h): (SValue, SValue),
++    uniform: bool,
+ ) -> BResult<HeapElement> {
+-    let p = heap_pointer_of(cx, fb, class, element)?;
++    let p = heap_pointer_of(cx, fb, class, element, uniform)?;
+     let flagged = match cx.plan.families.access.heap_alpha {
+         true => Some(HeapFlags(h)),
+         false => None,
+diff --git a/crates/metal2vulkan/src/tests/engine_identity.rs b/crates/metal2vulkan/src/tests/engine_identity.rs
+--- a/crates/metal2vulkan/src/tests/engine_identity.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity.rs
+@@ -4486,4 +4486,74 @@
+         compiled > 0 && swizzled > 0 && declared > 0,
+         "compiled {compiled}, swizzled {swizzled}, declared {declared}: a case of each"
+     );
++}
++
++/// The two handles otherwise read constant memory. A fragment-position select makes the image
++/// index varying even if the sampler remains draw-uniform.
++fn uniform_descriptor_fragment(varying: bool) -> String {
++    use crate::pipeline::testing::HEADER;
++    let handle = if varying { "%chosen" } else { "%t" };
++    format!(
++        r#"{HEADER}
++%Resources = type {{ ptr addrspace(2), ptr addrspace(1), ptr addrspace(1) }}
++define <4 x float> @f(<4 x float> %pos, ptr addrspace(2) %r) {{
++  %ps = getelementptr inbounds %Resources, ptr addrspace(2) %r, i64 0, i32 0
++  %pt = getelementptr inbounds %Resources, ptr addrspace(2) %r, i64 0, i32 1
++  %pu = getelementptr inbounds %Resources, ptr addrspace(2) %r, i64 0, i32 2
++  %s = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
++  %t = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
++  %u = load ptr addrspace(1), ptr addrspace(2) %pu, align 8
++  %x = extractelement <4 x float> %pos, i64 0
++  %cond = fcmp ogt float %x, 0.000000e+00
++  %chosen = select i1 %cond, ptr addrspace(1) %t, ptr addrspace(1) %u
++  %uv = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
++  %sample = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) {handle}, ptr addrspace(2) %s, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
++  %value = extractvalue {{ <4 x float>, i8 }} %sample, 0
++  ret <4 x float> %value
++}}
++declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++!air.fragment = !{{!0}}
++!0 = !{{ptr @f, !1, !3}}
++!1 = !{{!2}}
++!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}}
++!3 = !{{!4, !5}}
++!4 = !{{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}}
++!5 = !{{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !10, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Resources", !"air.arg_name", !"r"}}
++!10 = !{{i32 0, i32 8, i32 0, !"sampler", !"s", !"air.indirect_argument", !11, i32 8, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !12, i32 16, i32 8, i32 0, !"texture2d<float, sample>", !"u", !"air.indirect_argument", !13}}
++!11 = !{{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}}
++!12 = !{{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
++!13 = !{{i32 2, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"u"}}
++"#
++    )
+ }
++
++#[test]
++fn only_draw_uniform_heap_samples_omit_nonuniform_when_dynamic_indexing_is_enabled() {
++    use crate::device::VkFeature::ShaderSampledImageArrayDynamicIndexing as DynamicIndexing;
++    use crate::pipeline::testing::spirv_insts;
++    let all = llvm_assemble_text(&uniform_descriptor_fragment(false));
++    let varying = llvm_assemble_text(&uniform_descriptor_fragment(true));
++    let mut p = profile("lavapipe").expect("profile");
++    let mut without = p.clone();
++    p.edit(|fields| fields.enabled.features.insert(DynamicIndexing));
++    without.edit(|fields| fields.enabled.features.remove(&DynamicIndexing));
++    let decorations = |bc, p| {
++        let (artifact, plan, _) = compile_kept(bc, "f", p).expect("sampled descriptors");
++        link_and_validate(&artifact, p).expect("linked descriptors");
++        let count = spirv_insts(&artifact.module.words)
++            .iter()
++            .filter(|inst| {
++                inst[0] & 0xffff == crate::spv::Op::Decorate as u32 && inst.get(2) == Some(&5300)
++            })
++            .count();
++        (plan.families.sampler.uniform_indices.len(), count)
++    };
++    let uniform = decorations(&all, &p);
++    let mixed = decorations(&varying, &p);
++    let conservative = decorations(&all, &without);
++    assert_eq!(uniform.0, 2);
++    assert_eq!(mixed.0, 1);
++    assert_eq!(conservative.0, 0);
++    assert!(uniform.1 < mixed.1);
++    assert!(uniform.1 < conservative.1);
++}
+diff --git a/crates/metal2vulkan/src/spirv/sink/mod.rs b/crates/metal2vulkan/src/spirv/sink/mod.rs
+--- a/crates/metal2vulkan/src/spirv/sink/mod.rs
++++ b/crates/metal2vulkan/src/spirv/sink/mod.rs
+@@ -1,4 +1,4 @@
+-//! Loads of the parameter block, and what is computed from them, moved down to their first use.
++//! Loads of the parameter block and push constants moved down to their first use.
+ //!
+ //! The entry hooks load every field of the parameter block (`lower::access::table`) in the
+ //! function's first block, where each dominates every use. A kernel of hundreds of buffer
+@@ -10,7 +10,8 @@
+ //!
+ //! [`sink_block_loads`] moves, out of the function's first block:
+ //!
+-//! - each load of the parameter block, which nothing writes while the module runs;
++//! - each load of the parameter block and each plain load of a push constant, neither of
++//!   which is written while the module runs;
+ //! - each instruction that computes its result from its operands alone ([`Inst::is_computation`])
+ //!   and takes a moved value;
+ //! - the address of a moved load: each computation or access chain that moved instructions alone
+@@ -29,7 +30,9 @@
+ use crate::budget::Meter;
+ use crate::error::Error;
+ use crate::spirv::ids::{BlockId, FuncId, Value};
+-use crate::spirv::ir::{Inst, InstNode, Merge, Terminator, TypedModule, ValueOrigin};
++use crate::spirv::ir::{
++    Inst, InstNode, MemAccess, Merge, StorageClass, Terminator, Type, TypedModule, ValueOrigin,
++};
+ 
+ /// A place in the function: a block of its spine by its number, and an instruction of the block by
+ /// its index, `END` for the block's end. Ordered as the function runs them.
+@@ -38,8 +41,8 @@
+ /// The end of a block, past its last instruction.
+ const END: u32 = u32::MAX;
+ 
+-/// Move `lines`, the loads of the parameter block in their function's first block, and what is
+-/// computed from them down to their first use (the module docs). Returns the loads moved.
++/// Move parameter-block loads `lines`, ordinary entry push-constant loads, and computations of
++/// those values down to their first use (the module docs). Returns the loads moved.
+ pub fn sink_block_loads(
+     m: &mut TypedModule,
+     lines: &[Value],
+@@ -53,12 +56,21 @@
+         }
+         _ => None,
+     };
+-    let Some(first) = lines.iter().find_map(stands) else {
+-        return Ok(0);
+-    };
++    let block_load = lines.iter().find_map(stands);
++    let first = block_load.or_else(|| {
++        m.functions
++            .get(m.entry.func.index())?
++            .blocks
++            .first()
++            .copied()
++    });
++    let Some(first) = first else { return Ok(0) };
+     let Some(block) = m.blocks.get(first.index()) else {
+         return Ok(0);
+     };
++    if block_load.is_none() && !block.insts.iter().any(|node| push_load(m, node)) {
++        return Ok(0);
++    }
+     let (func, count) = (block.func, block.insts.len());
+     let bytes = (m.values.len())
+         .saturating_mul(size_of::<Option<Place>>() + 2)
+@@ -95,7 +107,7 @@
+     moving.sort_by_key(|&(to, _)| to);
+     let loads = moving
+         .iter()
+-        .filter(|(_, n)| n.result.is_some_and(|v| lines.contains(&v)));
++        .filter(|(_, node)| push_load(m, node) || node.result.is_some_and(|v| lines.contains(&v)));
+     let loads = u32::try_from(loads.count()).unwrap_or(u32::MAX);
+     let mut moving = moving.into_iter().peekable();
+     for (number, &b) in (0u32..).zip(&spine) {
+@@ -130,6 +142,24 @@
+     Ok(loads)
+ }
+ 
++/// A push constant can be read later. The storage class, rather than a decoration or
++/// pointer-address pattern, proves its storage immutable for the shader invocation.
++fn push_load(m: &TypedModule, node: &InstNode) -> bool {
++    let Inst::Load { ptr, access } = node.inst else {
++        return false;
++    };
++    access == MemAccess::default()
++        && (m.values.get(ptr.index())).is_some_and(|def| {
++            matches!(
++                m.types.get(def.ty),
++                Ok(Type::Pointer {
++                    class: StorageClass::PushConstant,
++                    ..
++                })
++            )
++        })
++}
++
+ /// The function's spine from `first`: each block every path passes once, in order. The next of one
+ /// that heads a construct is the construct's merge, of one that enters a loop the loop's merge, and
+ /// of one that branches to a block no other does, that block.
+@@ -256,10 +286,13 @@
+             *mark = true;
+         }
+     };
+-    // The loads of the parameter block, and what is computed of them.
++    // Immutable inputs and what is computed from them.
+     let mut given = vec![false; m.values.len()];
+     lines.iter().for_each(|&line| set(&mut given, line));
+     for node in &block.insts {
++        if push_load(m, node) {
++            node.result.into_iter().for_each(|v| set(&mut given, v));
++        }
+         let mut takes = false;
+         node.inst.for_each_value(|v| takes |= marked(&given, v));
+         if takes && node.inst.is_computation() {
+diff --git a/crates/metal2vulkan/src/spirv/sink/tests.rs b/crates/metal2vulkan/src/spirv/sink/tests.rs
+--- a/crates/metal2vulkan/src/spirv/sink/tests.rs
++++ b/crates/metal2vulkan/src/spirv/sink/tests.rs
+@@ -197,6 +197,116 @@
+         let want = [100, has, 108, 112 * trips, 116 * 100];
+         assert_eq!(stored(&before, branch, trips), want);
+         assert_eq!(stored(&after, branch, trips), want);
++    }
++}
++
++/// A late push load and its arithmetic need not be live across an earlier conditional.
++#[test]
++fn a_push_constant_load_sinks_with_its_arithmetic_without_a_parameter_block() {
++    use crate::pipeline::sym::PushField;
++    let mut b = ModuleBuilder::new();
++    let input = declare_at(&mut b, buffer_slot(0)).expect("input").global;
++    let out = declare_at(&mut b, buffer_slot(1)).expect("output").global;
++    let u32_ = b
++        .ty(Type::Int {
++            width: 32,
++            signed: false,
++        })
++        .expect("u32");
++    b.push_member(PushField::ZeroAddress, u32_, 0)
++        .expect("first push word");
++    b.push_member(PushField::ArgumentTableAddress, u32_, 4)
++        .expect("second push word");
++    let push = b.push_global().expect("push constants");
++    let void = b.ty(Type::Void).expect("void");
++    let mut f = b.function(void).expect("function");
++    let base = f.module().global_value(push).expect("push base");
++    let zero = f.u32_value(0).expect("zero");
++    let one = f.u32_value(1).expect("one");
++    let a = f.access_chain(base, &[zero]).expect("first push pointer");
++    let late = f.access_chain(base, &[one]).expect("second push pointer");
++    let a = f.load(a, MemAccess::default()).expect("first push load");
++    let late = f
++        .load(late, MemAccess::default())
++        .expect("second push load");
++    let three = f.u32_value(3).expect("three");
++    let bumped = f
++        .binary(BinOp::IAdd, late, three)
++        .expect("add the late input");
++    store(&mut f, out, 0, a).expect("first output");
++    let condition = load(&mut f, input, 0).expect("condition input");
++    let taken = f
++        .binary(BinOp::INotEqual, condition, zero)
++        .expect("condition");
++    f.if_(
++        &mut (),
++        taken,
++        Box::new(move |f, _| {
++            store(f, out, 1, a)?;
++            Ok(ArmEnd::FallThrough(Vec::new()))
++        }),
++        None,
++    )
++    .expect("a branch");
++    store(&mut f, out, 2, bumped).expect("last output");
++    f.ret(None).expect("return");
++    let main = f.finish().expect("finish");
++    b.entry(
++        ExecModel::GLCompute,
++        main,
++        vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
++    )
++    .expect("entry");
++    let before = b.finalize().expect("module");
++    let mut after = before.clone();
++    let entry = after.functions[main.index()].blocks[0];
++    let merge = spine(&after, entry)[1];
++    assert_eq!(loads(&before, &[a, late]), [(entry, 2)]);
++    sink_block_loads(&mut after, &[], &mut Meter::new(&Budget::default())).expect("sink");
++    assert_eq!(loads(&after, &[a, late]), [(entry, 1), (merge, 1)]);
++    assert_eq!(
++        after.values[bumped.index()].origin,
++        ValueOrigin::Inst(merge)
++    );
++    assert_eq!(
++        after.values[condition.index()].origin,
++        ValueOrigin::Inst(entry)
++    );
++    after.rederive().expect("edited module");
++    assert_valid(after.clone(), &profile("amd-780m-radv").expect("profile"));
++    for (branch, middle) in [(0u32, 0), (1, 7)] {
++        let resources = Resources {
++            push: [7u32, 13].into_iter().flat_map(u32::to_le_bytes).collect(),
++            buffers: vec![
++                Buffer {
++                    slot: Some(buffer_slot(0)),
++                    address: None,
++                    bytes: branch.to_le_bytes().to_vec(),
++                },
++                Buffer {
++                    slot: Some(buffer_slot(1)),
++                    address: None,
++                    bytes: vec![0; 12],
++                },
++            ],
++            ..Resources::default()
++        };
++        let expected: Vec<_> = [7u32, middle, 16]
++            .into_iter()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        assert_eq!(
++            run(&before, &Config::default(), resources.clone())
++                .expect("before")
++                .buffers[1],
++            expected
++        );
++        assert_eq!(
++            run(&after, &Config::default(), resources)
++                .expect("after")
++                .buffers[1],
++            expected
++        );
+     }
+ }
+ 
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2728;
++pub const SEMANTICS_VERSION: u32 = 2729;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another

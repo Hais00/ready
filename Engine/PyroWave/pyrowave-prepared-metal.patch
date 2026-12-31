@@ -1,0 +1,129 @@
+diff --git a/metal/pyrowave_decoder.mm b/metal/pyrowave_decoder.mm
+index e5b2711..51047a6 100644
+--- a/metal/pyrowave_decoder.mm
++++ b/metal/pyrowave_decoder.mm
+@@ -324,9 +324,10 @@ bool pyrowave_decoder_decode_is_ready_with_sideband(pyrowave_decoder decoder, bo
+ 	                                       active_block_mask, word_count);
+ }
+ 
+-pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+-                                                   pyrowave_mtl_command_buffer command_buffer,
+-                                                   const pyrowave_gpu_buffers *buffers)
++static pyrowave_result decode_gpu_buffer(pyrowave_decoder decoder,
++                                         pyrowave_mtl_command_buffer command_buffer,
++                                         const pyrowave_gpu_buffers *buffers,
++                                         UploadSlot *prepared)
+ {
+ 	if (!decoder || !command_buffer || !buffers)
+ 		return PYROWAVE_ERROR_INVALID_ARGUMENT;
+@@ -349,21 +350,25 @@ pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+ 			return PYROWAVE_ERROR_INVALID_ARGUMENT;
+ 	}
+ 
+-	const auto &offsets = decoder->parser.dequant_offsets();
+-	const auto &payload = decoder->parser.payload();
++	UploadSlot *slot = prepared;
++	if (!slot)
++	{
++		const auto &offsets = decoder->parser.dequant_offsets();
++		const auto &payload = decoder->parser.payload();
+ 
+-	const size_t offsets_size = offsets.size() * sizeof(uint32_t);
+-	// The dequant shader can read slightly past the end of the payload, so pad.
+-	const size_t payload_size = payload.size() * sizeof(uint32_t) + 16;
++		const size_t offsets_size = offsets.size() * sizeof(uint32_t);
++		// The dequant shader can read slightly past the end of the payload, so pad.
++		const size_t payload_size = payload.size() * sizeof(uint32_t) + 16;
+ 
+-	auto *slot = acquire_upload_slot(decoder, offsets_size, payload_size);
+-	if (!slot)
+-		return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
++		slot = acquire_upload_slot(decoder, offsets_size, payload_size);
++		if (!slot)
++			return PYROWAVE_ERROR_OUT_OF_DEVICE_MEMORY;
+ 
+-	if (offsets_size)
+-		memcpy(slot->offsets.contents, offsets.data(), offsets_size);
+-	if (!payload.empty())
+-		memcpy(slot->payload.contents, payload.data(), payload.size() * sizeof(uint32_t));
++		if (offsets_size)
++			memcpy(slot->offsets.contents, offsets.data(), offsets_size);
++		if (!payload.empty())
++			memcpy(slot->payload.contents, payload.data(), payload.size() * sizeof(uint32_t));
++	}
+ 
+ 	auto *cmd = (__bridge id<MTLCommandBuffer>)(command_buffer);
+ 
+@@ -399,10 +404,43 @@ pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+ 	if (batch)
+ 		batch->submit(cmd);
+ 
+-	// Retained until this slot comes round again, so its buffers cannot be rewritten
+-	// while the GPU is still reading them.
+-	slot->consumer = cmd;
+-
+-	decoder->parser.mark_frame_decoded();
++	if (!prepared)
++	{
++		// Hold the parser's slot until the command buffer has completed.
++		slot->consumer = cmd;
++		decoder->parser.mark_frame_decoded();
++	}
+ 	return PYROWAVE_SUCCESS;
+ }
++
++pyrowave_result pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
++                                                   pyrowave_mtl_command_buffer command_buffer,
++                                                   const pyrowave_gpu_buffers *buffers)
++{
++	return decode_gpu_buffer(decoder, command_buffer, buffers, nullptr);
++}
++
++pyrowave_result pyrowave_decoder_decode_gpu_buffer_prepared(
++		pyrowave_decoder decoder, pyrowave_mtl_command_buffer command_buffer,
++		const pyrowave_gpu_buffers *buffers, void *offsets, void *payload, size_t payload_bytes)
++{
++	if (!decoder || !command_buffer || !buffers || !offsets || !payload || offsets == payload ||
++	    payload_bytes % sizeof(uint32_t) || payload_bytes > SIZE_MAX - 16)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	// Ready validates the individual offsets and blocks before calling us.
++	// Metal retains the resources encoded here. Their owner synchronizes any
++	// future writes against completion of this command buffer.
++	auto *cmd = (__bridge id<MTLCommandBuffer>)command_buffer;
++	UploadSlot prepared{};
++	prepared.offsets = (__bridge id<MTLBuffer>)offsets;
++	prepared.payload = (__bridge id<MTLBuffer>)payload;
++	const size_t offset_bytes = size_t(decoder->layout.block_count_32x32) * sizeof(uint32_t);
++	auto *device = decoder->device->mtl;
++	if (!cmd.retainedReferences || cmd.device != device ||
++	    prepared.offsets.device != device || prepared.payload.device != device ||
++	    prepared.offsets.length < offset_bytes || prepared.payload.length < payload_bytes + 16)
++		return PYROWAVE_ERROR_INVALID_ARGUMENT;
++
++	return decode_gpu_buffer(decoder, command_buffer, buffers, &prepared);
++}
+diff --git a/metal/pyrowave_metal.h b/metal/pyrowave_metal.h
+index 332ac3a..4b5e096 100644
+--- a/metal/pyrowave_metal.h
++++ b/metal/pyrowave_metal.h
+@@ -325,6 +325,19 @@ pyrowave_decoder_decode_gpu_buffer(pyrowave_decoder decoder,
+                                    pyrowave_mtl_command_buffer command_buffer,
+                                    const pyrowave_gpu_buffers *buffers);
+ 
++// Ready extension for an already validated frame. Both arguments are
++// id<MTLBuffer> on this decoder's device. offsets holds one uint32_t per
++// block, in payload words, or UINT32_MAX for a missing block. payload starts
++// with block data, has no sequence header, and needs 16 additional zero bytes
++// beyond payload_bytes for the final dequant reads. The caller validates all
++// block contents and offsets and leaves both buffers unchanged until this
++// retaining command buffer finishes. Packet parser state is unaffected.
++#define PYROWAVE_READY_PREPARED 1
++PYROWAVE_PUBLIC_API pyrowave_result
++pyrowave_decoder_decode_gpu_buffer_prepared(
++		pyrowave_decoder decoder, pyrowave_mtl_command_buffer command_buffer,
++		const pyrowave_gpu_buffers *buffers, void *offsets, void *payload, size_t payload_bytes);
++
+ #ifdef __cplusplus
+ }
+ #endif

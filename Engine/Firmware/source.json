@@ -1,0 +1,12 @@
+{
+  "linux-firmware": {
+    "description": "AMD GPU firmware (amdgpu/) loaded by the in-process amdgpu driver; redistributable binaries, see LICENSES/LICENSE.amdgpu",
+    "git": "https://gitlab.com/kernel-firmware/linux-firmware.git",
+    "commit": "f567178d07c4873df35be4c7ae6bf2f3d289e860",
+    "paths": [
+      "amdgpu",
+      "LICENSES/LICENSE.amdgpu",
+      "WHENCE"
+    ]
+  }
+}

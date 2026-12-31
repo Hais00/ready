@@ -1,0 +1,97 @@
+Subject: Speed up software write-watch queries on Darwin ARM64
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://gitlab.winehq.org/wine/wine.git
+Revision: 42c95e676ec8d00245af5839d39ba330dc6576d0
+
+Apply after 0012-defer-suspend-during-thread-init.patch. Preserve all upstream author and license notices.
+Scan protection bytes in groups and limit software resets to the
+span of pages actually returned. Keep the original write fault handler.
+This change does not add a CRT entry point or modify user buffers.
+
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6680,6 +6680,65 @@
+ }
+ 
+ 
++#if defined(__APPLE__) && defined(__aarch64__) && defined(_WIN64)
++/* The software watch is one byte per Windows page. Look at 16 protection
++ * bytes at a time when all pages are still armed, even on a 16K host.
++ * The caller holds virtual_mutex from here through the protection change.
++ * Never use user memory to decide what range to re-arm. */
++static ULONG_PTR collect_write_watches( char *base, SIZE_T size, void **addresses,
++                                        ULONG_PTR capacity, char **first, char **last )
++{
++    const UINT64 mask = 0x0101010101010101ULL * VPROT_WRITEWATCH;
++    ULONG_PTR pos = 0;
++    SIZE_T idx = (SIZE_T)base >> page_shift, end = idx + (size >> page_shift);
++
++    while (idx < end && pos < capacity)
++    {
++        SIZE_T dir = idx >> pages_vprot_shift;
++        SIZE_T left = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
++        SIZE_T limit = min( idx + left, end );
++        const BYTE *table;
++
++        if (dir >= pages_vprot_size) break;
++        if (!(table = pages_vprot[dir]))
++        {
++            idx = limit;
++            continue;
++        }
++        while (idx < limit && pos < capacity)
++        {
++            SIZE_T stop = min( idx + 16, limit );
++            const BYTE *p = table + (idx & pages_vprot_mask);
++
++            if (stop - idx == 16)
++            {
++                UINT64 words[2];
++
++                memcpy( words, p, sizeof(words) );
++                if ((words[0] & words[1] & mask) == mask || !(words[0] | words[1]))
++                {
++                    idx = stop;
++                    continue;
++                }
++            }
++            for (; idx < stop && pos < capacity; idx++, p++)
++            {
++                if (*p && !(*p & VPROT_WRITEWATCH))
++                {
++                    char *addr = (char *)(idx << page_shift);
++
++                    if (!pos) *first = addr;
++                    *last = addr + page_size;
++                    addresses[pos++] = addr;
++                }
++            }
++        }
++    }
++    return pos;
++}
++#endif
++
++
+ /***********************************************************************
+  *             NtGetWriteWatch   (NTDLL.@)
+  *             ZwGetWriteWatch   (NTDLL.@)
+@@ -6712,6 +6771,18 @@
+ 
+         if (use_kernel_writewatch)
+             kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
++#if defined(__APPLE__) && defined(__aarch64__) && defined(_WIN64)
++        else if (!(flags & WRITE_WATCH_FLAG_RESET) || !enable_write_exceptions)
++        {
++            *count = collect_write_watches( base, size, addresses, *count, &addr, &end );
++            if (*count)
++            {
++                base = addr;
++                size = end - addr;
++            }
++            else flags &= ~WRITE_WATCH_FLAG_RESET;
++        }
++#endif
+         else
+         {
+             while (pos < *count && addr < end)

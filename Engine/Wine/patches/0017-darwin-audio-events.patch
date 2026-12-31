@@ -1,0 +1,279 @@
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -50,6 +50,9 @@
+ #include <AudioToolbox/AudioConverter.h>
+ #include <AudioUnit/AudioUnit.h>
+ #include <os/lock.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <mach/semaphore.h>
+ 
+ #undef LoadResource
+ #undef CompareString
+@@ -95,6 +98,13 @@
+     const struct ready_audio_clock_v1 *audio_clock;
+     void *audio_context;
+     os_unfair_lock lock;
++    /* The callback never acquires the delivery lock or calls into Wine. */
++    os_unfair_lock delivery;
++    semaphore_t pull;
++    uint64_t pending; /* 0 idle, 1 notify now, otherwise an absolute wake time */
++    uint64_t half_period, preceding;
++    unsigned int irregular;
++    BOOL use_timer;
+     AudioComponentInstance unit;
+     AudioComponentInstance mixer_unit;
+     AudioConverterRef converter;
+@@ -496,6 +506,67 @@
+     if (stream->audio_clock) stream->audio_clock->destroy(stream->audio_context);
+ }
+ 
++/* Shared WASAPI output normally uses one hardware quantum per event.
++ * Preserve Wine's periodic wakeups for explicit short or long periods. */
++static BOOL follow_output(const struct coreaudio_stream *stream, REFERENCE_TIME requested)
++{
++    REFERENCE_TIME delta;
++    if (stream->flow != eRender || stream->share != AUDCLNT_SHAREMODE_SHARED ||
++        !(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) ||
++        (stream->flags & (AUDCLNT_STREAMFLAGS_RATEADJUST | AUDCLNT_STREAMFLAGS_LOOPBACK)) ||
++        !stream->fmt->nSamplesPerSec || !stream->period_frames || requested <= 0 ||
++        stream->output_period < 40000 || stream->output_period > 400000) return FALSE;
++    delta = requested - stream->output_period;
++    if (delta < 0) delta = -delta;
++    return delta <= 10000000 / stream->fmt->nSamplesPerSec;
++}
++
++/* Allow a producer to prepare its next block closer to playout. The
++ * nominal half period is at least 2 ms and never exceeds 20 ms. */
++static void setup_pull_events(struct coreaudio_stream *stream, REFERENCE_TIME requested)
++{
++    const char *enabled = getenv("READY_CA_PULL_EVENTS");
++    mach_timebase_info_data_t base;
++    semaphore_t sem;
++
++    if ((enabled && !strcmp(enabled, "0")) || !follow_output(stream, requested) ||
++        mach_timebase_info(&base) != KERN_SUCCESS || !base.numer || !base.denom ||
++        semaphore_create(mach_task_self(), &sem, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) return;
++    stream->pull = sem;
++    stream->half_period = (uint64_t)stream->output_period * 50 * base.denom / base.numer;
++}
++
++static uint64_t refill_time(struct coreaudio_stream *stream, uint64_t current, UINT32 frames)
++{
++    const uint64_t last = stream->preceding, half = stream->half_period;
++    stream->preceding = current;
++    /* Fractional conversion can vary the pull by one client frame.
++     * A changed quantum or persistent cadence change invalidates this
++     * arrangement. One isolated late callback just needs an early refill. */
++    if (last && (current <= last || current - last < half * 3 / 2 || current - last > half * 5 / 2))
++        ++stream->irregular;
++    else stream->irregular = 0;
++    if (frames < stream->period_frames - 1 || frames > stream->period_frames + 1 || stream->irregular >= 3)
++        __atomic_store_n(&stream->use_timer, TRUE, __ATOMIC_RELEASE);
++    else if (!stream->irregular && stream->held_frames && stream->held_frames >= stream->period_frames - 1)
++        return current + half;
++    return 1;
++}
++
++/* At most one wake can be pending while the Wine thread signals the
++ * application's auto-reset event. Never move an earlier wake later. */
++static void notify_at(struct coreaudio_stream *stream, uint64_t deadline)
++{
++    uint64_t empty = 0;
++    if (__atomic_compare_exchange_n(&stream->pending, &empty, deadline, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
++    {
++        if (semaphore_signal(stream->pull) != KERN_SUCCESS)
++            __atomic_store_n(&stream->pending, 0, __ATOMIC_RELEASE);
++    }
++    else if (deadline == 1 && empty > 1)
++        __atomic_compare_exchange_n(&stream->pending, &empty, 1, FALSE, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
++}
++
+ /* CA is pulling data from us */
+ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+@@ -503,6 +574,9 @@
+ {
+     struct coreaudio_stream *stream = user;
+     UINT32 to_copy_bytes, to_copy_frames, chunk_bytes, chunk_frames, lcl_offs_bytes;
++    const uint64_t pulled_at = stream->pull && nframes && !__atomic_load_n(&stream->use_timer, __ATOMIC_ACQUIRE)
++            ? mach_absolute_time() : 0;
++    uint64_t deadline = 0;
+ 
+     os_unfair_lock_lock(&stream->lock);
+ 
+@@ -545,7 +619,9 @@
+         stream->audio_clock->render(stream->audio_context, ticks, stream->held_frames + to_copy_frames,
+                                     nframes, data);
+     }
++    if (stream->playing && pulled_at) deadline = refill_time(stream, pulled_at, nframes);
+     os_unfair_lock_unlock(&stream->lock);
++    if (deadline) notify_at(stream, deadline);
+ 
+     return noErr;
+ }
+@@ -1400,6 +1476,7 @@
+     }else{
+         AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
+         ready_render_init(stream);
++        setup_pull_events(stream, params->period);
+         input.inputProc = ca_render_cb;
+         sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
+                                   kAudioUnitScope_Input, 0, &input, sizeof(input));
+@@ -1445,6 +1522,7 @@
+         if(stream->converter) AudioConverterDispose(stream->converter);
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+         if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++        if (stream->pull) semaphore_destroy(mach_task_self(), stream->pull);
+         ready_render_destroy(stream);
+         free(stream->fmt);
+         free(stream);
+@@ -1463,7 +1541,8 @@
+     SIZE_T size;
+ 
+     if(stream->timer_thread){
+-        stream->please_quit = TRUE;
++        __atomic_store_n(&stream->please_quit, TRUE, __ATOMIC_RELEASE);
++        if (stream->pull) notify_at(stream, 1);
+         NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
+         NtClose(stream->timer_thread);
+     }
+@@ -1474,6 +1553,7 @@
+     }
+ 
+     if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++    if (stream->pull) semaphore_destroy(mach_task_self(), stream->pull);
+     ready_render_destroy(stream);
+     if(stream->converter) AudioConverterDispose(stream->converter);
+     free(stream->resamp_buffer);
+@@ -1802,18 +1882,73 @@
+     return STATUS_SUCCESS;
+ }
+ 
++static BOOL deliver_output_event(struct coreaudio_stream *stream)
++{
++    BOOL active;
++
++    os_unfair_lock_lock(&stream->delivery);
++    active = stream->playing && !__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE);
++    if (active) NtSetEvent(stream->event, NULL);
++    os_unfair_lock_unlock(&stream->delivery);
++    return active;
++}
++
++/* The existing Wine system thread is the only one calling NtSetEvent.
++ * Stop and restart serialize with that delivery, never the HAL callback.
++ * If pulls stop, wait two periods before falling back to timer events.
++ * A new pull immediately restores the device cadence. */
++static void output_event_loop(struct coreaudio_stream *stream)
++{
++    const unsigned int period_ns = stream->output_period * 100;
++    unsigned int wait_ns = 2 * period_ns;
++    kern_return_t ret;
++
++    while (!__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE))
++    {
++        ret = semaphore_timedwait(stream->pull, (mach_timespec_t){0, wait_ns});
++        if (ret == KERN_ABORTED) continue;
++        if (ret == KERN_SUCCESS)
++        {
++            const uint64_t deadline = __atomic_load_n(&stream->pending, __ATOMIC_ACQUIRE);
++            /* No lock held here. The deadline is relative to the HAL pull,
++             * never relative to a late delivery of this notification. */
++            if (deadline > 1 && !__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE))
++            {
++                if (mach_absolute_time() < deadline) mach_wait_until(deadline);
++            }
++            __atomic_store_n(&stream->pending, 0, __ATOMIC_RELEASE);
++        }
++        else if (ret != KERN_OPERATION_TIMED_OUT)
++            __atomic_store_n(&stream->use_timer, TRUE, __ATOMIC_RELEASE);
++        if (__atomic_load_n(&stream->use_timer, __ATOMIC_ACQUIRE)) return;
++        if (deliver_output_event(stream))
++        {
++            wait_ns = ret == KERN_SUCCESS ? 2 * period_ns : period_ns;
++        }
++        else wait_ns = 250000000;
++    }
++}
++
+ static void unix_timer_loop(void *args)
+ {
+     struct coreaudio_stream *stream = args;
+     LARGE_INTEGER delay, next, last;
+     int adjust;
+ 
++    if (stream->pull)
++    {
++        output_event_loop(stream);
++        if (__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE)) return;
++        /* The device no longer pulls one period. Use the original timer
++         * for this stream until it is reopened. */
++    }
+     delay.QuadPart = -stream->period;
+     NtQueryPerformanceCounter(&last, NULL);
+     next.QuadPart = last.QuadPart + stream->period;
+ 
+-    while(!stream->please_quit){
+-        NtSetEvent(stream->event, NULL);
++    while(!__atomic_load_n(&stream->please_quit, __ATOMIC_ACQUIRE)){
++        if (stream->pull) deliver_output_event(stream);
++        else NtSetEvent(stream->event, NULL);
+         NtDelayExecution(FALSE, &delay);
+         NtQueryPerformanceCounter(&last, NULL);
+ 
+@@ -1834,6 +1969,7 @@
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
+ 
++    if (stream->pull) os_unfair_lock_lock(&stream->delivery);
+     os_unfair_lock_lock(&stream->lock);
+ 
+     if((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !stream->event)
+@@ -1846,7 +1982,23 @@
+     }
+ 
+     os_unfair_lock_unlock(&stream->lock);
+-    if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
++    if (stream->pull)
++    {
++        if (params->result == S_OK)
++        {
++            if (!stream->timer_thread && create_unix_thread(&stream->timer_thread, name, unix_timer_loop, stream))
++            {
++                os_unfair_lock_lock(&stream->lock);
++                stream->playing = FALSE;
++                os_unfair_lock_unlock(&stream->lock);
++                params->result = E_OUTOFMEMORY;
++            }
++            else if (!__atomic_load_n(&stream->use_timer, __ATOMIC_ACQUIRE))
++                notify_at(stream, 1); /* initial event, including restart */
++        }
++        os_unfair_lock_unlock(&stream->delivery);
++    }
++    else if (!stream->timer_thread) create_unix_thread( &stream->timer_thread, name, unix_timer_loop, stream );
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -1856,17 +2008,21 @@
+     struct stop_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+ 
++    if (stream->pull) os_unfair_lock_lock(&stream->delivery);
+     os_unfair_lock_lock(&stream->lock);
+ 
+     if(!stream->playing)
+         params->result = S_FALSE;
+     else{
+         stream->playing = FALSE;
++        stream->preceding = 0;
++        stream->irregular = 0;
+         if (stream->audio_clock) stream->audio_clock->pause(stream->audio_context);
+         params->result = S_OK;
+     }
+ 
+     os_unfair_lock_unlock(&stream->lock);
++    if (stream->pull) os_unfair_lock_unlock(&stream->delivery);
+ 
+     return STATUS_SUCCESS;
+ }

@@ -1,0 +1,231 @@
+SPDX-License-Identifier: MIT
+FEX, Copyright (c) 2019 Ryan Houdek
+https://github.com/FEX-Emu/FEX.git at 25dc8d3a8d27dd0fc3786365c4c7db8b8f33b281
+
+Ready integration for the ARM64EC shared translation buffers on macOS.
+Keep the original allocation and protection path when the host declines.
+
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -1,4 +1,7 @@
+ // SPDX-License-Identifier: MIT
++#ifdef ARCHITECTURE_arm64ec
++#include <FEXCore/Utils/ReadyCodeBuffer.h>
++#endif
+ #include "Utils/crc32.h"
+ #include "FEXCore/Utils/LogManager.h"
+ #include "FEXCore/Utils/MathUtils.h"
+@@ -617,6 +620,10 @@
+
+ bool CodeCache::ApplyCodeRelocations(uint64_t GuestEntry, std::span<std::byte> Code,
+                                      std::span<const FEXCore::CPU::Relocation> EntryRelocations, bool ForStorage) {
++#ifdef ARCHITECTURE_arm64ec
++  // Serialization and validation can relocate a live shared code buffer.
++  ReadyCodeBuffer::WriteScope ReadyWrite{Code.data(), Code.size_bytes()};
++#endif
+   CPU::Arm64Emitter Emitter(&CTX, Code.data(), Code.size_bytes());
+   for (size_t j = 0; j < EntryRelocations.size(); ++j) {
+     const FEXCore::CPU::Relocation& Reloc = EntryRelocations[j];
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -11,6 +11,9 @@
+ $end_info$
+ */
+
++#ifdef ARCHITECTURE_arm64ec
++#include <FEXCore/Utils/ReadyCodeBuffer.h>
++#endif
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+@@ -520,7 +523,12 @@
+     BranchEmit.b(BranchOffset);
+   }
+
+-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++  {
++#ifdef ARCHITECTURE_arm64ec
++    ReadyCodeBuffer::WriteScope ReadyWrite{reinterpret_cast<const void*>(CallerAddress), 4};
++#endif
++    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++  }
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+ }
+
+@@ -531,7 +539,12 @@
+   // Restore branch +2 instructions to jump to the linker block
+   BranchEmit.b(0x2);
+
+-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
++  {
++#ifdef ARCHITECTURE_arm64ec
++    ReadyCodeBuffer::WriteScope ReadyWrite{reinterpret_cast<const void*>(JumpThunkStartAddress), 4};
++#endif
++    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
++  }
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+
+   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
+@@ -598,11 +611,21 @@
+         GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
+     }
+
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++    {
++#ifdef ARCHITECTURE_arm64ec
++      ReadyCodeBuffer::WriteScope ReadyWrite{reinterpret_cast<const void*>(CallerAddress), 4};
++#endif
++      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++    }
+     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+   } else {
+     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
++    {
++#ifdef ARCHITECTURE_arm64ec
++      ReadyCodeBuffer::WriteScope ReadyWrite{&Record->HostCode, sizeof(Record->HostCode)};
++#endif
++      std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
++    }
+ #ifdef ARCHITECTURE_arm64
+     // Make memory write visible to other threads reading the same location
+     asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+@@ -611,7 +634,12 @@
+     uint32_t LdrInst = 0;
+     ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
+     LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
++    {
++#ifdef ARCHITECTURE_arm64ec
++      ReadyCodeBuffer::WriteScope ReadyWrite{reinterpret_cast<const void*>(JumpThunkStartAddress), 4};
++#endif
++      std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
++    }
+     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+
+     Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+@@ -1136,7 +1164,12 @@
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+
+     // Copy over CodeBuffer contents
+-    memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
++    {
++#ifdef ARCHITECTURE_arm64ec
++      ReadyCodeBuffer::WriteScope ReadyWrite{AllocatedInfo.BufferAllocationOffset, CodeData.Size};
++#endif
++      memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
++    }
+   }
+
+   TempCodeBufferAllocator.DelayedDisownBuffer();
+@@ -1181,7 +1214,12 @@
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+-  memcpy(Dest, HostBytes.data(), HostBytes.size());
++  {
++#ifdef ARCHITECTURE_arm64ec
++    ReadyCodeBuffer::WriteScope ReadyWrite{Dest, HostBytes.size()};
++#endif
++    memcpy(Dest, HostBytes.data(), HostBytes.size());
++  }
+   ClearICache(Dest, HostBytes.size());
+
+   CPUBackend::CompiledCode Result;
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -1,4 +1,7 @@
+ // SPDX-License-Identifier: MIT
++#ifdef ARCHITECTURE_arm64ec
++#include <FEXCore/Utils/ReadyCodeBuffer.h>
++#endif
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
+
+@@ -18,14 +21,20 @@
+
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+-  Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+-  LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
++#ifdef ARCHITECTURE_arm64ec
++  Ptr = static_cast<uint8_t*>(ReadyCodeBuffer::Allocate(Size));
++  if (!Ptr)
++#endif
++  {
++    Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++    LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+
+-  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
+-  uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+-  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
+-                                          FEXCore::Allocator::ProtectOptions::None)) {
+-    LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
++    // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
++    uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
++    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
++                                            FEXCore::Allocator::ProtectOptions::None)) {
++      LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
++    }
+   }
+
+   if (ShouldBeNamed) {
+@@ -42,6 +51,9 @@
+ }
+
+ CodeBuffer::~CodeBuffer() {
++#ifdef ARCHITECTURE_arm64ec
++  ReadyCodeBuffer::Forget(Ptr);
++#endif
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
+
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -1,5 +1,8 @@
+ // SPDX-License-Identifier: MIT
+
++#ifdef ARCHITECTURE_arm64ec
++#include <FEXCore/Utils/ReadyCodeBuffer.h>
++#endif
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Context/Context.h"
+ #include <FEXCore/Utils/SpinWaitLock.h>
+@@ -2103,6 +2106,10 @@
+   // Lock code mutex during any SIGBUS handling that potentially changes code.
+   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
+   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
++#ifdef ARCHITECTURE_arm64ec
++  // Both the inline lock and the instruction it protects belong to the code buffer.
++  ReadyCodeBuffer::WriteScope ReadyWrite{InlineTail, sizeof(*InlineTail)};
++#endif
+   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
+
+   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
+diff --git a/Source/Windows/Common/FEXUnixLib.cpp b/Source/Windows/Common/FEXUnixLib.cpp
+--- a/Source/Windows/Common/FEXUnixLib.cpp
++++ b/Source/Windows/Common/FEXUnixLib.cpp
+@@ -10,6 +10,9 @@
+ #include <libloaderapi.h>
+ #include "FEXUnixLib.h"
+ #include "Priv.h"
++#ifdef ARCHITECTURE_arm64ec
++#include "ReadyFexJitBridge.inc"
++#endif
+
+ #define PR_SET_VMA 0x53564d41
+ #define PR_SET_VMA_ANON_NAME 0
+@@ -87,6 +90,9 @@
+   UnixCallDispatcher = *reinterpret_cast<decltype(__wine_unix_call_dispatcher)*>(Sym);
+ #endif
+
++#ifdef ARCHITECTURE_arm64ec
++  ReadyCodeBuffer::Initialize();
++#endif
+   // Give a log saying that the unix lib was loaded.
+   LogMan::Msg::IFmt("FEX: Loaded FEXUnixLib");
+   return true;

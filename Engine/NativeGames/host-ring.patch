@@ -1,0 +1,33 @@
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -2102,6 +2102,6 @@
+     /// Host-visible and host-cached, the first that is host-coherent too where one is: Shared
+     /// storage.
+     pub shared: u32,
+-    /// Device-local, host-visible and host-coherent: the parameter ring and the zero source.
++    /// Coherent parameter ring and zero source. Prefer device-local when mapped VRAM is available.
+     pub ring: u32,
+ }
+@@ -2476,6 +2476,8 @@
+     (capabilities
+         .driver_bugs
+         .contains(&DriverBug::AliasCompression)
++        && capabilities.memory.memory_types[types.ring as usize]
++            .property_flags.contains(PRIVATE_MEMORY)
+         && heap(types.ring) == heap(types.private))
+     .then_some(types.ring)
+ }
+@@ -2496,7 +2498,12 @@
+     match (
+         first(PRIVATE_MEMORY),
+         first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT).or(first(SHARED_MEMORY)),
+-        first(RING_MEMORY),
++        // Ready: an external GPU can expose no CPU mapping of device-local
++        // memory. Use the same coherent host storage as a ring spill at startup.
++        // Leave the device-local heap, descriptors and texture placement alone.
++        first(RING_MEMORY).or_else(|| {
++            first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT)
++        }),
+     ) {
+         (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
+             private,

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "ready-elf-aot"
+version = "0.1.0"
+license = "GPL-3.0-only"
+edition = "2021"
+rust-version = "1.98"
+publish = false
+description = "Turns a Linux AArch64 shared object into a signed Mach-O dylib that needs no code generation at run time"
+
+[lib]
+name = "ready_elf_aot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ready-elf-aot"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+debug = false
+strip = false
+
+# Not a member of the renderer's workspace.
+[workspace]

@@ -1,0 +1,6 @@
+{
+  "url": "https://github.com/WebKit/WebKit.git",
+  "revision": "64a69a1abcbd6b3640ceb9e1444bbcf12e462cec",
+  "licenses": ["Source/WebCore/LICENSE-APPLE", "Source/WebCore/LICENSE-LGPL-2.1", "Source/JavaScriptCore/COPYING.LIB", "Source/WebKitLegacy/LICENSE"],
+  "patch": "ready-macos.patch"
+}

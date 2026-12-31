@@ -1,0 +1,10 @@
+# Preserve verbatim upstream notices and unified-diff context lines.
+DXMTIntegration/UPSTREAM_* -whitespace
+Scripts/*.patch -whitespace
+Engine/LinuxWine/patches/*.patch -whitespace
+Engine/PyroWave/*.patch -whitespace
+Engine/Windows/patches/*.patch -whitespace
+Engine/Wine/patches/*.patch -whitespace
+LICENSES/LGPL-2.1.txt -whitespace
+Engine/WebKit/*.patch -whitespace
+Engine/NativeGames/*.patch -whitespace

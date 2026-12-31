@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// NV12 of BT.709 to the NV12 of BT.601 that gives the same colours.
+//
+// Use for limited-range BT.709 input and a receiver that expects BT.601.
+//
+// glslangValidator -V -Os -g0 --vn videoMatrixShader VideoMatrix.comp -o VideoMatrix.h
+#version 450
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) readonly buffer From { uint from[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer To { uint to[]; };
+// Of the picture, in words: pitches and the start of the chroma. In pixels: its size.
+layout(push_constant) uniform Layout { uint pitch, chromaPitch, chroma, width, height; };
+
+const vec2 toLuma = vec2(0.09931166, 0.19169955);
+const mat2 toChroma = mat2(0.98985381, -0.07245296, -0.11065251, 0.98339782);
+
+vec4 bytes(uint word) { return vec4(word & 255u, word >> 8 & 255u, word >> 16 & 255u, word >> 24); }
+uint word(vec4 value)
+{
+    const uvec4 b = uvec4(clamp(value, 0.0, 255.0) + 0.5);
+    return b.x | b.y << 8 | b.z << 16 | b.w << 24;
+}
+
+// The three chroma samples around four pixels of a row, the last ones
+// repeated at the edge.
+void samples(uvec2 at, uint columns, out vec2 a, out vec2 b, out vec2 c)
+{
+    const uint row = chroma + at.y * chromaPitch;
+    const vec4 here = bytes(from[row + at.x]) - 128.0;
+    a = here.xy;
+    b = 2u * at.x + 1u < columns ? here.zw : a;
+    c = 2u * at.x + 2u < columns ? bytes(from[row + at.x + 1u]).xy - 128.0 : b;
+}
+
+// One word of chroma and the pixels under it, four by two.
+void main()
+{
+    const uvec2 at = gl_GlobalInvocationID.xy, size = uvec2(width + 1u, height + 1u) / 2u;
+    if (at.x >= (size.x + 1u) / 2u || at.y >= size.y) return;
+    vec2 a, b, c, d, e, f;
+    samples(at, size.x, a, b, c);
+    samples(uvec2(at.x, min(at.y + 1u, size.y - 1u)), size.x, d, e, f);
+    to[chroma + at.y * chromaPitch + at.x] = word(vec4(toChroma * a, toChroma * b) + 128.0);
+    // Where the sampler will look for them: even pixels have a sample of
+    // their own, odd ones lie between two.
+    const vec4 up = vec4(dot(toLuma, a), dot(toLuma, a + b) * 0.5, dot(toLuma, b), dot(toLuma, b + c) * 0.5);
+    const vec4 down = vec4(dot(toLuma, d), dot(toLuma, d + e) * 0.5, dot(toLuma, e), dot(toLuma, e + f) * 0.5);
+    const uint first = 2u * at.y * pitch + at.x;
+    to[first] = word(bytes(from[first]) + up);
+    if (2u * at.y + 1u < height) to[first + pitch] = word(bytes(from[first + pitch]) + (up + down) * 0.5);
+}

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>ReadyTitle@NAME@</string>
+  <key>CFBundleIdentifier</key><string>org.ready.dev.title.@NAME@</string>
+  <key>CFBundleName</key><string>Ready Title @NAME@</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>15.5</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>

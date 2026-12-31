@@ -1,0 +1,24 @@
+{
+  "fex": {
+    "description": "FEX x86-64/x86 translator as Wine's ARM64EC (libarm64ecfex.dll) and WoW64 (libwow64fex.dll) emulator",
+    "git": "https://github.com/FEX-Emu/FEX.git",
+    "commit": "25dc8d3a8d27dd0fc3786365c4c7db8b8f33b281",
+    "submodules": [
+      "External/Vulkan-Headers",
+      "External/drm-headers",
+      "External/fmt",
+      "External/range-v3",
+      "External/rpmalloc",
+      "External/unordered_dense",
+      "External/vixl",
+      "External/xxhash",
+      "Source/Common/cpp-optparse"
+    ],
+    "patches": [
+      "patches/0001-ready-macos-hardware-tso.patch",
+      "patches/0002-ready-host-cpu-name.patch",
+      "patches/0003-ready-native-jit.patch",
+      "patches/0004-ready-lazy-float-modes.patch"
+    ]
+  }
+}

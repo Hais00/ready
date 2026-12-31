@@ -1,0 +1,71 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine virtual memory functions, Copyright 1997, 2002, 2020 Alexandre Julliard
+https://gitlab.winehq.org/wine/wine.git at 42c95e676ec8d00245af5839d39ba330dc6576d0
+
+Register Ready's Apple JIT mappings in the owning Wine instance and its
+ARM64EC map. Leave guest allocations and their protections unchanged.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7189,3 +7189,60 @@
+ }
+
+ #endif  /* _WIN64 */
++
++#if defined(__APPLE__) && defined(__aarch64__) && defined(_WIN64)
++/* Register a native ARM64EC translation buffer, including FEX's final guard
++ * page, in the owning Wine instance. Guest-visible protection stays RX. */
++__attribute__((visibility("default"))) void *ready_wine_jit_allocate_v1( size_t size )
++{
++    const unsigned int vprot = VPROT_COMMITTED | VPROT_READ | VPROT_EXEC;
++    const size_t page = 4096;
++    mach_vm_address_t addr = 0;
++    struct file_view *view;
++    unsigned int area;
++    sigset_t sigset;
++    void *base, *mapped;
++    size_t code;
++
++    if (!arm64ec_view || host_page_size != page || page_size != page ||
++        size < 16u * 1024 * 1024 || size > 128u * 1024 * 1024 || (size & (size - 1))) return NULL;
++    code = size - page;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++
++    /* MAP_JIT cannot be split. Obtain an aligned reservation and retain
++     * only its inaccessible last page before mapping the code. */
++    if (mach_vm_map( mach_task_self(), &addr, size, granularity_mask, VM_FLAGS_ANYWHERE,
++                     MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_NONE,
++                     VM_INHERIT_DEFAULT ) != KERN_SUCCESS) goto failed;
++    base = (void *)addr;
++    if ((addr & granularity_mask) || addr < limit_4g ||
++        is_beyond_limit( base, size, user_space_limit ) || is_beyond_limit( base, size, host_addr_space_limit ) ||
++        find_view_range( base, size )) goto fail_reservation;
++
++    area = find_mem_area( base );
++    if (mem_area_state( area ) != AREA_FREE || (char *)mem_area_end( area ) < (char *)base + size)
++        goto fail_reservation;
++    if (mach_vm_deallocate( mach_task_self(), addr, code ) != KERN_SUCCESS) goto fail_reservation;
++
++    /* Use a hint, never MAP_FIXED. Another native thread may have claimed
++     * the hole. In that case release only what this call still owns. */
++    mapped = mmap( base, code, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0 );
++    if (mapped != base || create_view( &view, base, size, vprot ))
++    {
++        if (mapped != MAP_FAILED) munmap( mapped, code );
++        mach_vm_deallocate( mach_task_self(), addr + code, page );
++        goto failed;
++    }
++    set_page_vprot( (void *)(addr + code), page, VPROT_COMMITTED );
++    commit_arm64ec_map( view );
++    set_arm64ec_range( base, code );
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return base;
++
++fail_reservation:
++    mach_vm_deallocate( mach_task_self(), addr, size );
++failed:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return NULL;
++}
++#endif

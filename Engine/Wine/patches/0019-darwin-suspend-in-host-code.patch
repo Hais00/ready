@@ -1,0 +1,35 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, https://gitlab.winehq.org/wine/wine.git
+Based on revision 42c95e676ec8d00245af5839d39ba330dc6576d0.
+Signal handling routines for ARM64, Copyright 2010-2013 Andre Hentschel
+
+ARM64EC code can call macOS without a syscall frame, as D3DMetal calls Metal.
+A thread suspended there has a pc outside of the ARM64EC code, which the
+handler took for x64 code: it went on in the emulator, which ran macOS code
+as x64. Let such a thread go on where it was, unless it was sent elsewhere.
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1589,11 +1589,19 @@ static void usr1_handler( int signal, siginfo_t *sigin
+     }
+     else
+     {
++        ULONG_PTR pc = PC_sig(sigcontext);
++
+         save_context( &context, sigcontext );
+         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+         wait_suspend( &context );
+-        restore_context( data, &context, sigcontext );
+-        return;
++        /* ARM64EC code can call into macOS without a syscall frame (D3DMetal calling Metal). Its pc is
++         * outside of the ARM64EC code too, but it is not x64 code for the emulator: go on from there,
++         * unless the thread was sent elsewhere. */
++        if (context.Pc != pc || !is_emulated_code( pc ))
++        {
++            restore_context( data, &context, sigcontext );
++            return;
++        }
+     }
+     leave_handler( data, sigcontext );
+ }

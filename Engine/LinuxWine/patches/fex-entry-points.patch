@@ -1,0 +1,26 @@
+Ready: drop every mapped entry point of a translated unit when its guest code goes away
+SPDX-License-Identifier: MIT
+Apply from the staged source root, after fex-resident.patch.
+
+diff --git a/fex/FEXCore/Source/Interface/Core/Core.cpp b/fex/FEXCore/Source/Interface/Core/Core.cpp
+--- a/fex/FEXCore/Source/Interface/Core/Core.cpp
++++ b/fex/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1229,8 +1229,17 @@
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++    // Darwin port: the entry points that AddBlockMappings puts in the lookup cache below, not BlockInfo->EntryPoints. Every
++    // block of a unit is an entry point here (Decoder::DecodeLoop), and that set only has the unit's own
++    // entry and its return addresses: an invalidation left the other blocks (loop heads, branch targets) mapped for good,
++    // and a DLL loaded where another one had been ran the old one's code from there.
++    fextl::vector<uint64_t> EntryPoints;
++    EntryPoints.reserve(CompiledCode.EntryPoints.size());
++    for (const auto& [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
++      EntryPoints.emplace_back(GuestAddr);
++    }
+     for (auto CodePage : BlockInfo->CodePages) {
+-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
++      if (Thread->LookupCache->AddBlockExecutableRange(Thread, EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+     }

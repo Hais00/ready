@@ -1,0 +1,1437 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 0dec48a..0124587 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -26,6 +26,16 @@
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
+ 
++/* Ready hosted session (ready_hosted.m) */
++extern bool ready_wine_hosted_managed(void);
++extern bool ready_wine_hosted_input_enabled(void);
++extern int ready_wine_hosted_input_get_cursor(CGPoint *);
++extern int ready_wine_hosted_input_set_cursor(CGPoint);
++extern void ready_wine_hosted_input_cursor_visible(int);
++extern void ready_wine_hosted_input_cursor_shape(NSCursor *);
++extern int ready_wine_hosted_input_clip(CGRect);
++extern int ready_wine_hosted_input_is_clipping(void);
++
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+@@ -224,6 +234,7 @@ - (void) dealloc
+ 
+     - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+     {
++        if (ready_wine_hosted_managed()) return;
+         if ([NSApp activationPolicy] != NSApplicationActivationPolicyRegular)
+         {
+             NSMenu* mainMenu;
+@@ -906,6 +917,7 @@ - (BOOL) areDisplaysCaptured
+ 
+     - (void) updateCursor:(BOOL)force
+     {
++        if (ready_wine_hosted_input_enabled()) return;
+         if (force || lastTargetWindow)
+         {
+             if (clientWantsCursorHidden && !cursorHidden)
+@@ -943,6 +955,7 @@ - (void) updateCursor:(BOOL)force
+ 
+     - (void) hideCursor
+     {
++        if (ready_wine_hosted_input_enabled()) { clientWantsCursorHidden = TRUE; ready_wine_hosted_input_cursor_visible(0); return; }
+         if (!clientWantsCursorHidden)
+         {
+             clientWantsCursorHidden = TRUE;
+@@ -952,6 +965,7 @@ - (void) hideCursor
+ 
+     - (void) unhideCursor
+     {
++        if (ready_wine_hosted_input_enabled()) { clientWantsCursorHidden = FALSE; ready_wine_hosted_input_cursor_visible(1); return; }
+         if (clientWantsCursorHidden)
+         {
+             clientWantsCursorHidden = FALSE;
+@@ -961,6 +975,7 @@ - (void) unhideCursor
+ 
+     - (void) setCursor:(NSCursor*)newCursor
+     {
++        if (ready_wine_hosted_input_enabled()) ready_wine_hosted_input_cursor_shape(newCursor);
+         if (newCursor != cursor)
+         {
+             [cursor release];
+@@ -1126,6 +1141,7 @@ - (void) handleCommandTab
+ 
+     - (BOOL) setCursorPosition:(CGPoint)pos
+     {
++        if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_set_cursor(cgpoint_win_from_mac(pos));
+         BOOL ret;
+ 
+         if ([windowsBeingDragged count])
+@@ -1177,6 +1193,7 @@ - (void) updateWindowsForCursorClipping
+ 
+     - (BOOL) startClippingCursor:(CGRect)rect
+     {
++        if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_clip(cgrect_win_from_mac(rect));
+         if (!clipCursorHandler) {
+             if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
+                 clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
+@@ -1199,6 +1216,7 @@ - (BOOL) startClippingCursor:(CGRect)rect
+ 
+     - (BOOL) stopClippingCursor
+     {
++        if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_clip(CGRectInfinite);
+         if (!self.clippingCursor)
+             return TRUE;
+ 
+@@ -1214,6 +1232,7 @@ - (BOOL) stopClippingCursor
+ 
+     - (BOOL) clippingCursor
+     {
++        if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_is_clipping();
+         return clipCursorHandler.clippingCursor;
+     }
+ 
+@@ -1975,6 +1994,7 @@ - (void) otherWineAppWillActivate:(NSNotification *)note
+ 
+     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore
+     {
++        if (ready_wine_hosted_managed()) return;
+         NSProcessInfo *processInfo;
+         NSString *configDir, *prefix;
+         NSDictionary *userInfo;
+@@ -2492,6 +2512,7 @@ void macdrv_set_cursor(CFStringRef name, CFArrayRef frames)
+  */
+ int macdrv_get_cursor_position(CGPoint *pos)
+ {
++    if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_get_cursor(pos);
+     OnMainThread(^{
+         NSPoint location = [NSEvent mouseLocation];
+         location = [[WineApplicationController sharedController] flippedMouseLocation:location];
+@@ -2509,6 +2530,7 @@ int macdrv_get_cursor_position(CGPoint *pos)
+  */
+ int macdrv_set_cursor_position(CGPoint pos)
+ {
++    if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_set_cursor(pos);
+     __block int ret;
+ 
+     OnMainThread(^{
+@@ -2527,6 +2549,7 @@ int macdrv_set_cursor_position(CGPoint pos)
+  */
+ int macdrv_clip_cursor(CGRect r)
+ {
++    if (ready_wine_hosted_input_enabled()) return ready_wine_hosted_input_clip(r);
+     __block int ret;
+ 
+     OnMainThread(^{
+diff --git a/dlls/winemac.drv/cocoa_main.m b/dlls/winemac.drv/cocoa_main.m
+index 08c2565..46ee549 100644
+--- a/dlls/winemac.drv/cocoa_main.m
++++ b/dlls/winemac.drv/cocoa_main.m
+@@ -27,6 +27,8 @@
+ 
+ #import "cocoa_app.h"
+ 
++extern bool ready_wine_hosted_managed(void);
++
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+ 
+@@ -56,6 +58,10 @@ static void run_cocoa_app(dispatch_semaphore_t sema, unsigned long long tickcoun
+             created_app = TRUE;
+         }
+ 
++        /* Ready hosted session: no Dock icon, never the active application. */
++        if (ready_wine_hosted_managed())
++            [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
++
+         if ([NSApp respondsToSelector:@selector(setWineController:)])
+         {
+             WineApplicationController* controller = [WineApplicationController sharedController];
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index ba9b8f1..8c83ae1 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -66,6 +66,8 @@ - (void) setContextId:(CAContextID)contextId;
+ 
+ @end
+ 
++#include "ready_hosted.m"
++
+ 
+ static NSUInteger style_mask_for_features(const struct macdrv_window_features* wf)
+ {
+@@ -878,6 +880,24 @@ - (BOOL) isOpaque
+ 
+ @implementation WineWindow
+ 
++    /* Ready hosted session: windows are ordered logically, never on the desktop. */
++    - (void) orderWindow:(NSWindowOrderingMode)mode relativeTo:(NSInteger)number
++    {
++        if (rwh_managed) { rwh_visibility(self, hwnd, mode != NSWindowOut); return; }
++        [super orderWindow:mode relativeTo:number];
++    }
++    - (BOOL) isVisible { return rwh_managed ? [rwh_visible containsObject:rwh_key(hwnd)] : [super isVisible]; }
++    - (BOOL) isKeyWindow { return rwh_managed ? rwh_enabled && self == rwh_target && rwh_focused : [super isKeyWindow]; }
++    - (void) makeKeyWindow
++    {
++        if (rwh_managed)
++        {
++            if (rwh_can_focus(self)) { rwh_focused = YES; [[WineApplicationController sharedController] windowGotFocus:self]; }
++            return;
++        }
++        [super makeKeyWindow];
++    }
++
+     static WineWindow* causing_becomeKeyWindow;
+ 
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+@@ -943,6 +963,7 @@ + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)w
+         [contentView addTrackingArea:trackingArea];
+ 
+         [window setContentView:contentView];
++        rwh_register(window, hwnd);
+         [window setInitialFirstResponder:contentView];
+ 
+         [nc addObserver:window
+@@ -1596,6 +1617,12 @@ - (void) getSiblingWindowsForWindow:(WineWindow*)other ancestor:(WineWindow**)an
+        its frame intersects any screen. */
+     - (void) orderBelow:(WineWindow*)prev orAbove:(WineWindow*)next activate:(BOOL)activate
+     {
++        if (rwh_managed)
++        {
++            rwh_visibility(self, hwnd, YES);
++            if (activate && rwh_can_focus(self)) [[WineApplicationController sharedController] windowGotFocus:self];
++            return;
++        }
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         if (![self isMiniaturized])
+         {
+@@ -1765,6 +1792,7 @@ - (void) doOrderOut
+ 
+     - (void) updateFullscreen
+     {
++        if (rwh_managed) return;
+         NSRect contentRect = [self contentRectForFrameRect:self.wine_fractionalFrame];
+         BOOL nowFullscreen = !([self styleMask] & NSWindowStyleMaskFullScreen) && screen_covered_by_rect(contentRect, [NSScreen screens]);
+ 
+@@ -1962,6 +1990,11 @@ - (void) setShape:(CGPathRef)newShape
+ 
+     - (void) makeFocused:(BOOL)activate
+     {
++        if (rwh_managed)
++        {
++            if (rwh_can_focus(self)) { rwh_focused = YES; [[WineApplicationController sharedController] windowGotFocus:self]; }
++            return;
++        }
+         if (activate)
+         {
+             WineApplicationController *controller = [WineApplicationController sharedController];
+@@ -3163,6 +3196,7 @@ void macdrv_destroy_cocoa_window(WineWindow *window)
+ {
+     OnMainThread(^{
+         window.closing = TRUE;
++        rwh_unregister(window);
+         [window doOrderOut];
+         [window close];
+     });
+@@ -3830,6 +3864,45 @@ - (void) dealloc
+ }
+ }
+ 
++/* Ready hosted session: a Vulkan surface of a top-level window renders into
++ * the hosted layer shown inside Ready (ready_hosted.m). */
++@interface ReadyHostedSwapChain : NSObject <WineMetalSwapChain>
++{
++    CAMetalLayer* hosted_layer;
++}
++@end
++
++@implementation ReadyHostedSwapChain
++
++- (instancetype) initWithLayer:(CAMetalLayer*)layer
++{
++    if ((self = [super init])) hosted_layer = [layer retain];
++    return self;
++}
++
++- (CAMetalLayer*) layer
++{
++    return hosted_layer;
++}
++
++- (void) dealloc
++{
++    CAMetalLayer *layer = hosted_layer;
++    OnMainThreadAsync(^{ [layer release]; });
++    [super dealloc];
++}
++
++@end
++
++id<WineMetalSwapChain> macdrv_create_hosted_swapchain(void* toplevel, CGRect bounds)
++{
++@autoreleasepool
++{
++    CAMetalLayer *layer = rwh_enabled ? rwh_surface_layer(toplevel, bounds) : nil;
++    return layer ? [[ReadyHostedSwapChain alloc] initWithLayer:layer] : nil;
++}
++}
++
+ id<WineMetalSwapChain> macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds)
+ {
+ @autoreleasepool
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 01a1799..4578869 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -480,6 +480,12 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+ extern void macdrv_view_release_metal_view(WineMetalView *view);
+ extern WineMetalSwapChain_id macdrv_create_view_swapchain(WineContentView *view);
+ extern WineMetalSwapChain_id macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds);
++extern WineMetalSwapChain_id macdrv_create_hosted_swapchain(void* toplevel, CGRect bounds);
++extern void ready_wine_hosted_configure(unsigned int pid, const unsigned short *image, unsigned int image_chars);
++extern bool ready_wine_hosted_enabled(void);
++extern bool ready_wine_hosted_managed(void);
++extern void ready_wine_hosted_keep_awake(void);
++extern void ready_wine_hosted_input_update_rect(uint64_t hwnd, CGRect rect);
+ extern CAMetalLayer *macdrv_swapchain_get_layer(WineMetalSwapChain_id swapchain);
+ extern void macdrv_destroy_swapchain(WineMetalSwapChain_id swapchain);
+ extern void macdrv_window_create_ca_layer_host_view(WineWindow *window, unsigned int context_id);
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 95dd6cc..6365107 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -414,12 +414,29 @@ static void load_strings(struct localized_string *str)
+ /***********************************************************************
+  *              macdrv_init
+  */
++/* Ready hosted session: which process this is (ready_hosted.m). */
++static void ready_hosted_identify(void)
++{
++    const char *requested = getenv("READY_WINE_HOSTED");
++    ULONG size = sizeof(UNICODE_STRING) + 32768 * sizeof(WCHAR), length = 0;
++    UNICODE_STRING *image;
++
++    if (!requested || strcmp(requested, "1")) return;
++    if (!(image = malloc(size))) return;
++    if (NtQueryInformationProcess(NtCurrentProcess(), ProcessImageFileNameWin32, image, size, &length) || !image->Buffer)
++        image->Length = 0;
++    ready_wine_hosted_configure(HandleToUlong(NtCurrentTeb()->ClientId.UniqueProcess), image->Buffer,
++                                image->Length / sizeof(WCHAR));
++    free(image);
++}
++
+ static NTSTATUS macdrv_init(void *arg)
+ {
+     struct init_params *params = arg;
+     SessionAttributeBits attributes;
+     OSStatus status;
+ 
++    ready_hosted_identify();
+     app_icon_callback = params->app_icon_callback;
+     app_quit_request_callback = params->app_quit_request_callback;
+ 
+@@ -431,6 +448,8 @@ static NTSTATUS macdrv_init(void *arg)
+ 
+     init_win_context();
+     setup_options();
++    if (ready_wine_hosted_managed()) capture_displays_for_fullscreen = false;
++    ready_wine_hosted_keep_awake();
+     load_strings(params->strings);
+ 
+     if (!macdrv_start_cocoa_app(NtGetTickCount()))
+diff --git a/dlls/winemac.drv/mouse.c b/dlls/winemac.drv/mouse.c
+index e35de0f..117b10b 100644
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -818,6 +818,23 @@ done:
+ BOOL macdrv_SetCursorPos(INT x, INT y)
+ {
+     BOOL ret = macdrv_set_cursor_position(CGPointMake(x, y));
++    if (ret == 2)
++    {
++        /* Ready hosted session: the warp was not applied as asked (the game is
++         * not focused in Ready). NtUserSetCursorPos already moved wineserver's
++         * cursor; put it back at the virtual cursor position. */
++        CGPoint pos;
++        if (!macdrv_get_cursor_position(&pos)) return FALSE;
++        SERVER_START_REQ(set_cursor)
++        {
++            req->flags = SET_CURSOR_POS;
++            req->x = floor(pos.x);
++            req->y = floor(pos.y);
++            ret = !wine_server_call(req);
++        }
++        SERVER_END_REQ;
++        return ret;
++    }
+     if (ret)
+         TRACE("warped to %d,%d\n", x, y);
+     else
+diff --git a/dlls/winemac.drv/ready_hosted.m b/dlls/winemac.drv/ready_hosted.m
+new file mode 100644
+index 0000000..3d8b8de
+--- /dev/null
++++ b/dlls/winemac.drv/ready_hosted.m
+@@ -0,0 +1,339 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * Ready hosted presentation for Ready's in-process engine (Wine 12).
++ * Included by cocoa_window.m. Nothing here is active unless Ready started the
++ * session with READY_WINE_HOSTED=1 and its hosted-game service and nonce
++ * (READY_HOSTED_GAME_SERVICE, READY_HOSTED_GAME_NONCE,
++ * READY_HOSTED_GAME_TRANSPORT=remote-layer); a standalone engine run is
++ * unchanged.
++ *
++ * Every process of a hosted session ("managed"): no Dock icon (the application
++ * is NSApplicationActivationPolicyProhibited), no foreground activation, and
++ * WineWindow ordering is logical only, so no Wine window reaches the desktop.
++ *
++ * The process whose image is READY_WINE_HOSTED_PE ("enabled"): every top-level
++ * Vulkan surface renders into one offscreen CAMetalLayer kept for the life of
++ * the process. Its CAContext is handed once to Ready through the bridge
++ * library (READY_WINE_HOSTED_BRIDGE, ready_wine_hosted.h), which Ready shows
++ * with CALayerHost inside its own window. Input, focus and the window size
++ * come back from Ready through the same bridge and drive the window that
++ * created the latest surface.
++ */
++#include "ready_wine_hosted.h"
++#include <unistd.h>
++#include <libproc.h>
++#include <sys/stat.h>
++#include <limits.h>
++#include <math.h>
++
++@interface WineWindow (ReadyHostedPrivate)
++- (void)setFrameAndWineFrame:(NSRect)frame;
++- (void)postWindowFrameChanged:(NSRect)frame fullscreen:(BOOL)full resizing:(BOOL)resizing skipSizeMove:(BOOL)skip;
++@end
++
++static void rwh_main(dispatch_block_t block) { if (pthread_main_np()) block(); else OnMainThread(block); }
++
++static BOOL rwh_enabled, rwh_managed;
++static id rwh_activity;
++static uint32_t rwh_windows_pid;
++static uint16_t rwh_pe[32768];
++static NSMutableDictionary *rwh_windows;     /* HWND -> WineWindow (not retained), main thread */
++static NSMutableSet *rwh_visible;            /* logically visible HWNDs, main thread */
++/* The bridge knows one window: the first one that rendered (rwh_primary_hwnd,
++ * constant once set). The window Ready's input and size go to is the top-level
++ * window that created the latest Vulkan surface (rwh_target). */
++static uint64_t rwh_primary_hwnd;
++static WineWindow *rwh_target;               /* retained */
++static uint64_t rwh_target_hwnd;
++static const struct rwh_bridge_v1 *rwh_bridge;
++static void *rwh_bridge_handle;
++static BOOL rwh_focused;
++/* The hosted layer and its exported context, created once per process. */
++static CAMetalLayer *rwh_layer;
++static uint32_t rwh_context_id;
++static BOOL rwh_geometry_known;
++static CGSize rwh_geometry_size;             /* Ready's view, points */
++/* The window takes the size of Ready's view, except when the game is shown on
++ * the external GPU's own monitor (READY_VULKAN_PRESENT=display): the monitor
++ * then sets the size and Ready's view only shows a black frame. */
++static BOOL rwh_follow_host_size = YES;
++
++static BOOL rwh_same_image(const char *expected, const unsigned short *image, unsigned int chars)
++{
++    @autoreleasepool
++    {
++        NSString *wanted = [NSString stringWithUTF8String:expected];
++        NSString *actual = [NSString stringWithCharacters:image length:chars];
++        if (!wanted.length || !actual.length) return NO;
++        if ([wanted compare:actual options:NSCaseInsensitiveSearch | NSLiteralSearch] == NSOrderedSame) return YES;
++        /* Compare the files themselves (drive mappings, symbolic links, case):
++         * a drive letter is the prefix's dosdevices link of that name. */
++        const char *prefix = getenv("WINEPREFIX");
++        NSString * (^unix_path)(NSString *) = ^NSString *(NSString *dos) {
++            unichar letter = dos.length >= 4 ? ([dos characterAtIndex:0] | 0x20) : 0;
++            if (!prefix || letter < 'a' || letter > 'z' || [dos characterAtIndex:1] != ':' || [dos characterAtIndex:2] != '\\') return nil;
++            return [[NSString stringWithFormat:@"%s/dosdevices/%c:", prefix, (char)letter] stringByAppendingString:
++                    [[dos substringFromIndex:2] stringByReplacingOccurrencesOfString:@"\\" withString:@"/"]];
++        };
++        NSString *a = unix_path(wanted), *b = unix_path(actual);
++        char ra[PATH_MAX], rb[PATH_MAX];
++        return a && b && realpath(a.fileSystemRepresentation, ra) && realpath(b.fileSystemRepresentation, rb) && !strcmp(ra, rb);
++    }
++}
++
++/* Called by macdrv_init before the Cocoa application exists. pid and image
++ * are the Windows process ID and the Win32 path of the process image. */
++void ready_wine_hosted_configure(unsigned int pid, const unsigned short *image, unsigned int image_chars)
++{
++    const char *requested = getenv("READY_WINE_HOSTED"), *service = getenv("READY_HOSTED_GAME_SERVICE"),
++        *nonce = getenv("READY_HOSTED_GAME_NONCE"), *transport = getenv("READY_HOSTED_GAME_TRANSPORT"),
++        *prefix = getenv("WINEPREFIX"), *expected = getenv("READY_WINE_HOSTED_PE");
++    char canonical[PATH_MAX];
++    struct stat status;
++    BOOL valid_nonce;
++
++    if (!requested || strcmp(requested, "1")) return;
++    valid_nonce = nonce && strnlen(nonce, 65) == 64;
++    if (valid_nonce)
++        for (unsigned i = 0; i < 64; i++)
++            if (!((nonce[i] >= '0' && nonce[i] <= '9') || (nonce[i] >= 'a' && nonce[i] <= 'f') || (nonce[i] >= 'A' && nonce[i] <= 'F')))
++            { valid_nonce = NO; break; }
++    rwh_managed = service && !strncmp(service, "local.ready.hostedgame.", 23) && strnlen(service, 257) > 23 &&
++        strnlen(service, 257) <= 256 && valid_nonce && transport && !strcmp(transport, "remote-layer") &&
++        prefix && prefix[0] == '/' && realpath(prefix, canonical) && !stat(canonical, &status) && S_ISDIR(status.st_mode) &&
++        status.st_uid == geteuid() && !(status.st_mode & 0022);
++    if (!rwh_managed)
++    {
++        fprintf(stderr, "ready-hosted: incomplete hosted session (service, nonce, transport or prefix); windows are shown normally\n");
++        return;
++    }
++    rwh_windows_pid = pid;
++    {
++        const char *present = getenv("READY_VULKAN_PRESENT");
++        rwh_follow_host_size = !present || strcmp(present, "display");
++    }
++    if (expected && image && image_chars && image_chars < 32768 && rwh_same_image(expected, image, image_chars))
++    {
++        @autoreleasepool
++        {
++            NSString *wanted = [NSString stringWithUTF8String:expected];
++            if (wanted.length && wanted.length < 32768)
++            {
++                [wanted getCharacters:rwh_pe range:NSMakeRange(0, wanted.length)];
++                rwh_pe[wanted.length] = 0;
++                rwh_enabled = YES;
++            }
++        }
++    }
++    @autoreleasepool
++    {
++        char native[PROC_PIDPATHINFO_MAXSIZE] = {0};
++        NSString *name = image && image_chars < 32768 ? [NSString stringWithCharacters:image length:image_chars] : @"";
++        proc_pidpath(getpid(), native, sizeof(native));
++        fprintf(stderr, "ready-hosted: managed=1 renderer=%u nativePID=%d windowsPID=%u executable=%s image=%s\n",
++                (unsigned)rwh_enabled, getpid(), pid, native, name.UTF8String ?: "");
++    }
++}
++bool ready_wine_hosted_enabled(void) { return rwh_enabled; }
++bool ready_wine_hosted_managed(void) { return rwh_managed; }
++
++void ready_wine_hosted_keep_awake(void)
++{
++    /* Normal Wine does this while becoming a foreground application. Hosting
++     * never does that, but keeps the same App Nap policy for the game. */
++    if (rwh_enabled && !enable_app_nap && !rwh_activity)
++        rwh_activity = [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
++                                                                       reason:@"Rendering hosted Windows program"] retain];
++}
++
++static NSValue *rwh_key(void *hwnd) { return [NSValue valueWithPointer:hwnd]; }
++static WineWindow *rwh_find(uint64_t hwnd)
++{
++    return (WineWindow *)[[rwh_windows objectForKey:rwh_key((void *)(uintptr_t)hwnd)] pointerValue];
++}
++static void rwh_register(WineWindow *window, void *hwnd)
++{
++    if (!rwh_managed) return;
++    if (!rwh_windows) { rwh_windows = [NSMutableDictionary new]; rwh_visible = [NSMutableSet new]; }
++    [rwh_windows setObject:[NSValue valueWithPointer:window] forKey:rwh_key(hwnd)];
++}
++static void rwh_unregister(WineWindow *window)
++{
++    void *hwnd = NULL;
++    if (!rwh_managed || !rwh_windows) return;
++    for (NSValue *key in [rwh_windows allKeys])
++        if ([[rwh_windows objectForKey:key] pointerValue] == window) { hwnd = [key pointerValue]; [rwh_windows removeObjectForKey:key]; }
++    if (hwnd) [rwh_visible removeObject:rwh_key(hwnd)];
++    if (window == rwh_target) { [rwh_target release]; rwh_target = nil; rwh_target_hwnd = 0; }
++}
++static void rwh_visibility(WineWindow *window, void *hwnd, BOOL visible)
++{
++    if (visible) [rwh_visible addObject:rwh_key(hwnd)];
++    else [rwh_visible removeObject:rwh_key(hwnd)];
++    if (rwh_bridge && window == rwh_target) rwh_bridge->window_visibility(rwh_primary_hwnd, visible);
++}
++static BOOL rwh_can_focus(WineWindow *window)
++{
++    /* Before Ready is connected Wine may establish its logical initial focus.
++     * Afterwards only Ready's focus messages give it back. */
++    return rwh_enabled && (!rwh_bridge || (window == rwh_target && rwh_focused));
++}
++
++/* Ready's view size, in points: the target window and the hosted layer follow it. */
++static void rwh_apply_size(void)
++{
++    WineWindow *window = rwh_target;
++    if (!rwh_geometry_known || !rwh_follow_host_size) return;
++    if (rwh_layer)
++    {
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        rwh_layer.anchorPoint = CGPointZero;
++        rwh_layer.position = CGPointZero;
++        rwh_layer.bounds = CGRectMake(0, 0, rwh_geometry_size.width, rwh_geometry_size.height);
++        [CATransaction commit];
++        [CATransaction flush];
++    }
++    if (window)
++    {
++        NSRect frame = [window contentRectForFrameRect:window.wine_fractionalFrame];
++        if (fabs(frame.size.width - rwh_geometry_size.width) < 0.5 && fabs(frame.size.height - rwh_geometry_size.height) < 0.5) return;
++        frame.size = NSSizeFromCGSize(rwh_geometry_size);
++        [window setFrameAndWineFrame:[window frameRectForContentRect:frame]];
++        [window postWindowFrameChanged:window.wine_fractionalFrame fullscreen:NO resizing:NO skipSizeMove:YES];
++    }
++}
++
++#include "ready_hosted_input.m"
++
++static int rwh_geometry(uint64_t hwnd, const struct rwh_geometry *geometry, void *user)
++{
++    (void)user;
++    if (!geometry || geometry->size < sizeof(*geometry) || hwnd != rwh_primary_hwnd ||
++        !isfinite(geometry->width) || !isfinite(geometry->height) || geometry->width < 1 || geometry->height < 1 ||
++        geometry->width > 16384 || geometry->height > 16384) return 0;
++    struct rwh_geometry value = *geometry;
++    rwh_main(^{
++        rwh_geometry_size = CGSizeMake(value.width, value.height);
++        rwh_geometry_known = YES;
++        rwh_apply_size();
++    });
++    return 1;
++}
++
++/* Main thread. The first surface connects to Ready; later surfaces (a new
++ * swapchain, another top-level window) reuse the same layer and context and
++ * only move input and size to their window. */
++static void rwh_export_attempt(uint64_t hwnd, unsigned int attempt)
++{
++    CAMetalLayer *layer = rwh_layer;
++    WineWindow *window = rwh_find(hwnd);
++    if (!rwh_enabled || !layer || !rwh_context_id) return;
++    if (!window || !layer.device)
++    {
++        /* The window's Cocoa object may follow the swapchain shortly. */
++        if (attempt < 600)
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(),
++                           ^{ rwh_export_attempt(hwnd, attempt + 1); });
++        else fprintf(stderr, "ready-hosted: window %#llx has no Cocoa window; its surface is not shown\n", (unsigned long long)hwnd);
++        return;
++    }
++    if (window != rwh_target)
++    {
++        [rwh_target release];
++        rwh_target = [window retain];
++        rwh_target_hwnd = hwnd;
++        rwh_input_target_changed();
++        rwh_apply_size();
++    }
++    if (rwh_bridge) return;
++
++    const char *path = getenv("READY_WINE_HOSTED_BRIDGE");
++    if (!path || path[0] != '/') { fprintf(stderr, "ready-hosted: no bridge library\n"); _exit(78); }
++    if (!rwh_bridge_handle) rwh_bridge_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    rwh_bridge_entry entry = rwh_bridge_handle ? (rwh_bridge_entry)dlsym(rwh_bridge_handle, READY_WINE_HOSTED_ENTRY) : NULL;
++    const struct rwh_bridge_v1 *api = entry ? entry() : NULL;
++    if (!api || api->version != READY_WINE_HOSTED_ABI || api->size < sizeof(*api))
++    {
++        fprintf(stderr, "ready-hosted: bridge %s rejected (%s)\n", path, rwh_bridge_handle ? "ABI" : dlerror());
++        _exit(78);
++    }
++    struct rwh_process_info process = {sizeof(process), READY_WINE_HOSTED_ABI, rwh_windows_pid, getpid(), hwnd, rwh_pe, 0, 0};
++    while (process.pe_image_chars < 32767 && rwh_pe[process.pe_image_chars]) process.pe_image_chars++;
++    struct rwh_driver_callbacks callbacks = {sizeof(callbacks), READY_WINE_HOSTED_ABI, rwh_deliver_input, rwh_geometry};
++    rwh_primary_hwnd = hwnd;
++    if (!api->initialize(&process, &callbacks, NULL)) { fprintf(stderr, "ready-hosted: Ready refused the session\n"); _exit(78); }
++    rwh_bridge = api;
++    NSRect frame = [window contentRectForFrameRect:window.wine_fractionalFrame];
++    struct rwh_window_info info = {sizeof(info), READY_WINE_HOSTED_ABI, hwnd, window,
++                                   frame.origin.x, frame.origin.y, frame.size.width, frame.size.height};
++    if (!api->window_created(&info)) { fprintf(stderr, "ready-hosted: window rejected\n"); _exit(78); }
++
++    CGSize pixels = layer.drawableSize;
++    if (pixels.width < 1 || pixels.height < 1)
++        pixels = CGSizeMake(layer.bounds.size.width * layer.contentsScale, layer.bounds.size.height * layer.contentsScale);
++    struct rwh_surface_info surface = {0};
++    surface.size = sizeof(surface);
++    surface.version = READY_WINE_HOSTED_ABI;
++    surface.hwnd = rwh_primary_hwnd;
++    surface.context_id = rwh_context_id;
++    surface.pixel_format = layer.pixelFormat;
++    surface.metal_layer = layer;
++    surface.device_registry_id = [layer.device registryID];
++    surface.pixel_width = fmax(1, fmin(8192, pixels.width));
++    surface.pixel_height = fmax(1, fmin(8192, pixels.height));
++    surface.display_sync_enabled = layer.displaySyncEnabled;
++    surface.logical_width = layer.bounds.size.width;
++    surface.logical_height = layer.bounds.size.height;
++    surface.contents_scale = layer.contentsScale;
++    if (!rwh_bridge->context_created(&surface)) { fprintf(stderr, "ready-hosted: Ready refused the surface\n"); _exit(78); }
++    rwh_input_bridge_ready();
++    fprintf(stderr, "ready-hosted: context %u shown in Ready (window %#llx, %ux%u)\n", rwh_context_id,
++            (unsigned long long)hwnd, surface.pixel_width, surface.pixel_height);
++}
++
++/* Any thread. Returns the layer a hosted Vulkan surface of window hwnd
++ * (top-level window toplevel) renders into. */
++static CAMetalLayer *rwh_surface_layer(void *toplevel, CGRect bounds)
++{
++    __block CAMetalLayer *layer = nil;
++    rwh_main(^{
++        if (!rwh_layer)
++        {
++            id<MTLDevice> device = macdrv_create_metal_device();
++            CAMetalLayer *created = device ? [[CAMetalLayer alloc] init] : nil;
++            CAContext *context;
++            if (!created) return;
++            created.device = device;
++            created.pixelFormat = MTLPixelFormatBGRA8Unorm;
++            created.framebufferOnly = YES;
++            /* Ready's view may be larger than the game's swapchain. */
++            created.magnificationFilter = kCAFilterLinear;
++            created.minificationFilter = kCAFilterLinear;
++            created.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++            created.contentsScale = win_scale;
++            created.anchorPoint = CGPointZero;
++            created.bounds = cgrect_mac_from_win(bounds);
++            context = [[CAContext contextWithCGSConnection:CGSMainConnectionID() options:[NSDictionary dictionary]] retain];
++            [context setLayer:created];
++            if (!context || ![context contextId]) { [context release]; [created release]; return; }
++            rwh_layer = created;           /* kept, with its context, for the life of the process */
++            rwh_context_id = [context contextId];
++            fprintf(stderr, "ready-hosted: hosted layer context %u\n", rwh_context_id);
++        }
++        else if (!rwh_geometry_known || !rwh_follow_host_size)
++        {
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES];
++            rwh_layer.bounds = cgrect_mac_from_win(bounds);
++            [CATransaction commit];
++        }
++        layer = rwh_layer;
++    });
++    if (layer)
++    {
++        uint64_t hwnd = (uint64_t)(uintptr_t)toplevel;
++        dispatch_async(dispatch_get_main_queue(), ^{ rwh_export_attempt(hwnd, 0); });
++    }
++    return layer;
++}
+diff --git a/dlls/winemac.drv/ready_hosted_input.m b/dlls/winemac.drv/ready_hosted_input.m
+new file mode 100644
+index 0000000..94e084d
+--- /dev/null
++++ b/dlls/winemac.drv/ready_hosted_input.m
+@@ -0,0 +1,525 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * Input for Ready hosted presentation (Wine 12). Included by ready_hosted.m.
++ * Ready sends keyboard, mouse and focus events through the bridge; they reach
++ * Wine exactly as the Cocoa event handlers of cocoa_app.m deliver them
++ * (key events through the window, mouse input through
++ * macdrv_send_mouse_input). The cursor is virtual: Wine's cursor position,
++ * clipping and visibility are kept here and reported to Ready, never applied
++ * to the Mac's pointer. All state belongs to Wine's Cocoa main thread except
++ * the client rectangles, published by Wine's window code.
++ */
++#include "ready_hosted_mouse_motion.h"
++#include <stdatomic.h>
++#include <os/lock.h>
++
++@interface WineApplicationController (ReadyHostedInputCapture)
++@property(retain, nonatomic) WineWindow *mouseCaptureWindow;
++@end
++
++static BOOL rwi_input_allowed = YES;
++static BOOL rwi_visible = YES, rwi_host_hidden, rwi_association_known, rwi_associated = YES;
++static BOOL rwi_clipped, rwi_position_known, rwi_pending_warp, rwi_restore_barrier;
++static CGRect rwi_clip;
++static CGPoint rwi_pending_point;
++static double rwi_x = .5, rwi_y = .5, rwi_dx, rwi_dy, rwi_scroll_x, rwi_scroll_y, rwi_scroll_time;
++static double rwi_raw_x, rwi_raw_y;  /* sub-pixel remainder of the raw motion sent to Wine */
++static uint64_t rwi_sequence, rwi_modifiers;
++static uint32_t rwi_buttons;
++static BOOL rwi_keys[256];
++static NSCursor *rwi_cursor_source;
++
++/* Client rectangles in Win32 (raw monitor DPI) coordinates, published by
++ * window.c whenever a window's geometry changes. */
++static os_unfair_lock rwi_rect_lock = OS_UNFAIR_LOCK_INIT;
++static struct { uint64_t hwnd; CGRect rect; } rwi_rects[32];
++static uint32_t rwi_rect_next;
++void ready_wine_hosted_input_update_rect(uint64_t hwnd, CGRect rect)
++{
++    if (!hwnd || !isfinite(rect.origin.x) || !isfinite(rect.origin.y) || !isfinite(rect.size.width) || !isfinite(rect.size.height)) return;
++    os_unfair_lock_lock(&rwi_rect_lock);
++    unsigned slot = 0;
++    for (; slot < 32; slot++) if (rwi_rects[slot].hwnd == hwnd) break;
++    if (slot == 32) slot = rwi_rect_next++ % 32;
++    rwi_rects[slot].hwnd = hwnd;
++    rwi_rects[slot].rect = rect;
++    os_unfair_lock_unlock(&rwi_rect_lock);
++}
++static CGRect rwi_rect_for_hwnd(uint64_t hwnd)
++{
++    CGRect known = CGRectZero;
++    os_unfair_lock_lock(&rwi_rect_lock);
++    for (unsigned i = 0; i < 32; i++) if (rwi_rects[i].hwnd == hwnd) { known = rwi_rects[i].rect; break; }
++    os_unfair_lock_unlock(&rwi_rect_lock);
++    return known;
++}
++static CGRect rwi_window_rect(void)
++{
++    if (!rwh_target) return CGRectZero;
++    CGRect known = rwi_rect_for_hwnd(rwh_target_hwnd);
++    if (known.size.width >= 1 && known.size.height >= 1) return known;
++    NSRect rect = [rwh_target contentRectForFrameRect:rwh_target.wine_fractionalFrame];
++    [[WineApplicationController sharedController] flipRect:&rect];
++    return cgrect_win_from_mac(NSRectToCGRect(rect));
++}
++static BOOL rwi_rect_valid(CGRect rect)
++{
++    return isfinite(rect.origin.x) && isfinite(rect.origin.y) && isfinite(rect.size.width) && isfinite(rect.size.height) &&
++           rect.size.width >= 1 && rect.size.height >= 1;
++}
++static double rwi_limit(double value, double low, double high) { return fmin(high, fmax(low, value)); }
++static CGPoint rwi_limit_point(CGPoint point, CGRect rect)
++{
++    return CGPointMake(rwi_limit(point.x, CGRectGetMinX(rect), CGRectGetMaxX(rect) - 1),
++                       rwi_limit(point.y, CGRectGetMinY(rect), CGRectGetMaxY(rect) - 1));
++}
++static CGPoint rwi_position(void)
++{
++    CGRect rect = rwi_window_rect();
++    if (!rwi_rect_valid(rect)) return rwi_pending_warp ? rwi_pending_point : CGPointZero;
++    CGPoint point = CGPointMake(rect.origin.x + rwi_x * rect.size.width, rect.origin.y + rwi_y * rect.size.height);
++    point = rwi_limit_point(point, rect);
++    if (rwi_clipped) point = rwi_limit_point(point, rwi_clip);
++    return point;
++}
++static void rwi_adopt_point(CGPoint point)
++{
++    CGRect rect = rwi_window_rect();
++    if (!rwi_rect_valid(rect)) return;
++    point = rwi_limit_point(point, rect);
++    if (rwi_clipped) point = rwi_limit_point(point, rwi_clip);
++    rwi_x = rwi_limit((point.x - rect.origin.x) / rect.size.width, 0, 1);
++    rwi_y = rwi_limit((point.y - rect.origin.y) / rect.size.height, 0, 1);
++    rwi_position_known = YES;
++}
++static int rwi_policy(uint32_t kind, uint32_t action, double x, double y, struct rwh_pointer_reply *reply)
++{
++    if (!rwh_bridge || !rwh_bridge->pointer_policy || !rwh_primary_hwnd) return 0;
++    struct rwh_pointer_request request = {sizeof(request), READY_WINE_HOSTED_ABI, kind, action, x, y};
++    struct rwh_pointer_reply value = {0};
++    if (!rwh_bridge->pointer_policy(rwh_primary_hwnd, &request, &value) || value.size != sizeof(value) ||
++        value.version != READY_WINE_HOSTED_ABI || value.error) return 0;
++    if (reply) *reply = value;
++    return 1;
++}
++static int rwi_send_position(void)
++{
++    if (!rwh_bridge) return 1;
++    return rwi_policy(RWH_POINTER_WARP, 0, rwi_x, rwi_y, NULL);
++}
++/* Pointer association (captured relative mouse while the game clips the
++ * cursor), visibility and pending warps, reported to Ready. */
++static int rwi_apply_policy(void)
++{
++    if (!rwh_bridge) return 1;  /* recorded; applied once Ready is connected */
++    BOOL associated = !rwi_clipped;
++    if (!rwi_association_known || associated != rwi_associated)
++    {
++        struct rwh_pointer_reply reply;
++        if (!rwi_policy(RWH_POINTER_ASSOCIATE, associated, 0, 0, &reply)) return 0;
++        rwi_association_known = YES;
++        rwi_associated = associated;
++        rwi_host_hidden = reply.hide_count > 0;
++        if (!rwi_position_known) { rwi_x = reply.x; rwi_y = reply.y; rwi_position_known = YES; }
++    }
++    if (rwi_visible == rwi_host_hidden)
++    {
++        if (!rwi_policy(RWH_POINTER_CURSOR, rwi_visible ? RWH_CURSOR_SHOW : RWH_CURSOR_HIDE, 0, 0, NULL)) return 0;
++        rwi_host_hidden = !rwi_visible;
++    }
++    if (rwi_pending_warp)
++    {
++        rwi_adopt_point(rwi_pending_point);
++        if (!rwi_send_position()) return 0;
++        rwi_pending_warp = NO;
++    }
++    return 1;
++}
++static void rwh_input_bridge_ready(void)
++{
++    rwi_association_known = NO;
++    (void)rwi_apply_policy();
++}
++static void rwh_input_target_changed(void)
++{
++    rwi_dx = rwi_dy = 0;
++}
++
++bool ready_wine_hosted_input_enabled(void) { return rwh_managed; }
++int ready_wine_hosted_input_get_cursor(CGPoint *point)
++{
++    if (!point) return 0;
++    rwh_main(^{ *point = rwi_position(); });
++    return 1;
++}
++/* Returns 2 when the requested position was not applied as asked: the caller
++ * (macdrv_SetCursorPos) then restores wineserver's cursor position. */
++int ready_wine_hosted_input_set_cursor(CGPoint point)
++{
++    if (!isfinite(point.x) || !isfinite(point.y)) return 0;
++    __block int result = 1;
++    rwh_main(^{
++        if (!rwh_bridge) { rwi_pending_point = point; rwi_pending_warp = YES; return; }
++        if (!rwh_focused || !rwi_input_allowed) { result = 2; return; }
++        CGRect rect = rwi_window_rect();
++        if (!rwi_rect_valid(rect)) { result = 0; return; }
++        BOOL center = fabs(point.x - CGRectGetMidX(rect)) <= 1 && fabs(point.y - CGRectGetMidY(rect)) <= 1;
++        /* After Ready's overlay closes the game may recenter on WM_SETFOCUS:
++         * keep the position it had until real motion arrives. */
++        if (rwi_restore_barrier && center) { result = 2; return; }
++        rwi_restore_barrier = NO;
++        rwi_adopt_point(point);
++        rwi_dx = rwi_dy = 0;
++        result = rwi_send_position();
++        CGPoint actual = rwi_position();
++        if (result && (fabs(actual.x - point.x) > .001 || fabs(actual.y - point.y) > .001)) result = 2;
++    });
++    return result;
++}
++void ready_wine_hosted_input_cursor_shape(NSCursor *cursor)
++{
++    /* Ready draws its own pointer; the game's cursor image is not forwarded. */
++    rwh_main(^{
++        if (cursor == rwi_cursor_source) return;
++        [rwi_cursor_source release];
++        rwi_cursor_source = [cursor retain];
++    });
++}
++void ready_wine_hosted_input_cursor_visible(int visible)
++{
++    rwh_main(^{ rwi_visible = visible != 0; (void)rwi_apply_policy(); });
++}
++static BOOL rwi_covers_desktop(CGRect rect)
++{
++    if (CGRectIsInfinite(rect)) return YES;
++    WineApplicationController *controller = [WineApplicationController sharedController];
++    for (NSScreen *screen in NSScreen.screens)
++    {
++        NSRect frame = screen.frame;
++        [controller flipRect:&frame];
++        if (!CGRectContainsRect(rect, cgrect_win_from_mac(NSRectToCGRect(frame)))) return NO;
++    }
++    return NSScreen.screens.count > 0;
++}
++int ready_wine_hosted_input_clip(CGRect rect)
++{
++    if (!CGRectIsInfinite(rect) && !rwi_rect_valid(rect)) return 0;
++    __block int result = 1;
++    rwh_main(^{
++        rwi_clipped = !rwi_covers_desktop(rect);
++        rwi_clip = rect;
++        rwi_dx = rwi_dy = 0;
++        if (rwi_position_known) rwi_adopt_point(rwi_position());
++        result = rwi_apply_policy();
++        if (result && rwh_bridge && rwi_position_known) result = rwi_send_position();
++    });
++    return result;
++}
++int ready_wine_hosted_input_is_clipping(void)
++{
++    __block int result = 0;
++    rwh_main(^{ result = rwi_clipped; });
++    return result;
++}
++
++static NSEvent *rwi_key_event(const struct rwh_input *input, NSEventType type, uint64_t modifiers)
++{
++    NSString *characters = [[[NSString alloc] initWithBytes:input->characters length:input->characters_length
++                                                    encoding:NSUTF8StringEncoding] autorelease];
++    return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:modifiers timestamp:input->timestamp
++                        windowNumber:rwh_target.windowNumber context:nil characters:characters ?: @""
++         charactersIgnoringModifiers:characters ?: @"" isARepeat:input->repeat != 0 keyCode:(unsigned short)input->key_code];
++}
++static void rwi_trace(const char *stage, uint64_t hwnd, const struct rwh_input *input, int extra);
++/* Mouse input for the target window, with the raw motion given explicitly
++ * (SEND_HWMSG_RAWINPUT, as Wine's GCMouse input does). Wine otherwise derives
++ * raw input from the cursor's change, and the cursor may already be at the new
++ * position: the game reads it (GetCursorPos answers with this driver's virtual
++ * position, updated as the motion arrives) and may set it back. The motion
++ * then counts as none and the game, reading raw input, never moves. */
++static void rwi_mouse_raw(UINT flags, int x, int y, DWORD data, unsigned long time, const struct raw_mouse *raw)
++{
++    struct rwh_input sent = {.x = x, .y = y, .flags = flags, .delta_x = raw && raw->count ? raw->data[0].x : 0,
++                             .delta_y = raw && raw->count ? raw->data[0].y : 0};
++    rwi_trace(rwh_target_hwnd ? "mouse-sent" : "mouse-no-target", rwh_target_hwnd, &sent, (int)data);
++    if (!rwh_target_hwnd) return;
++    INPUT input = {.type = INPUT_MOUSE};
++    if (flags & MOUSEEVENTF_ABSOLUTE || x || y) flags |= MOUSEEVENTF_MOVE;
++    input.mi.dx = x;
++    input.mi.dy = y;
++    input.mi.mouseData = data;
++    input.mi.dwFlags = flags;
++    input.mi.time = time;
++    NtUserSendHardwareInput((HWND)(uintptr_t)rwh_target_hwnd, SEND_HWMSG_RAWINPUT, &input, (LPARAM)raw);
++}
++static void rwi_mouse(UINT flags, int x, int y, DWORD data, unsigned long time)
++{
++    rwi_mouse_raw(flags, x, y, data, time, NULL);
++}
++/* The raw motion of DX, DY points in Windows pixels, remainders kept. */
++static void rwi_raw_motion(double dx, double dy, double scale, struct raw_mouse *raw)
++{
++    rwi_raw_x += dx * scale;
++    rwi_raw_y += dy * scale;
++    raw->count = 0;
++    int x = (int)rwi_raw_x, y = (int)rwi_raw_y;
++    if (!x && !y) return;
++    rwi_raw_x -= x;
++    rwi_raw_y -= y;
++    raw->data[0].x = x;
++    raw->data[0].y = y;
++    raw->count = 1;
++}
++static UINT rwi_button_flags(uint32_t button, BOOL pressed, DWORD *data)
++{
++    *data = 0;
++    switch (button)
++    {
++    case 0: return pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
++    case 1: return pressed ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
++    case 2: return pressed ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
++    default:
++        *data = 1 << (button - 3);
++        return pressed ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
++    }
++}
++/* Focus loss or Ready's overlay: release every key and button the game holds. */
++static void rwi_release_held(WineWindow *window, const struct rwh_input *input)
++{
++    struct rwh_input release = *input;
++    release.characters_length = 0;
++    release.repeat = 0;
++    uint64_t retained = rwi_modifiers & NSEventModifierFlagCapsLock;  /* latched, not held */
++    [window flagsChanged:rwi_key_event(&release, NSEventTypeFlagsChanged, retained)];
++    for (unsigned key = 0; key < 256; key++)
++        if (rwi_keys[key])
++        {
++            release.key_code = key;
++            [window postKeyEvent:rwi_key_event(&release, NSEventTypeKeyUp, retained)];
++            rwi_keys[key] = NO;
++        }
++    CGPoint point = rwi_position();
++    unsigned long ticks = [[WineApplicationController sharedController] ticksForEventTime:input->timestamp];
++    for (unsigned button = 0; button < 32; button++)
++        if (rwi_buttons & (1u << button))
++        {
++            DWORD data;
++            UINT flags = rwi_button_flags(button, NO, &data);
++            rwi_mouse(flags | MOUSEEVENTF_ABSOLUTE, floor(point.x), floor(point.y), data, ticks);
++        }
++    WineApplicationController *controller = [WineApplicationController sharedController];
++    if (controller.mouseCaptureWindow == window)
++    {
++        macdrv_event *event = macdrv_create_event(RELEASE_CAPTURE, window);
++        [window.queue postEvent:event];
++        macdrv_release_event(event);
++        controller.mouseCaptureWindow = nil;
++    }
++    rwi_buttons = 0;
++    rwi_modifiers = retained;
++    rwi_dx = rwi_dy = rwi_scroll_x = rwi_scroll_y = 0;
++}
++static BOOL rwi_valid_input(const struct rwh_input *input)
++{
++    return input && input->size == sizeof(*input) && input->version == READY_WINE_HOSTED_ABI && input->sequence &&
++        input->type >= RWH_KEY_DOWN && input->type <= RWH_FOCUS && input->key_code < 256 && input->button < 32 &&
++        input->characters_length <= sizeof(input->characters) &&
++        isfinite(input->timestamp) && isfinite(input->x) && isfinite(input->y) && input->x >= 0 && input->x <= 1 &&
++        input->y >= 0 && input->y <= 1 && isfinite(input->delta_x) && isfinite(input->delta_y) &&
++        fabs(input->delta_x) < 1e6 && fabs(input->delta_y) < 1e6 && isfinite(input->scroll_x) && isfinite(input->scroll_y) &&
++        fabs(input->scroll_x) < 1e6 && fabs(input->scroll_y) < 1e6;
++}
++/* Bridge callback (main thread). x/y are normalized in Ready's view, deltas
++ * are points. */
++/* RWH_INPUT_TRACE=1: the first input events, then one in 256, on stderr (session log). */
++static void rwi_trace(const char *stage, uint64_t hwnd, const struct rwh_input *input, int extra)
++{
++    static int enabled = -1;
++    static unsigned long count;
++    if (enabled < 0) enabled = getenv("RWH_INPUT_TRACE") && !strcmp(getenv("RWH_INPUT_TRACE"), "1");
++    if (!enabled) return;
++    ++count;
++    if (count > 60 && count % 256) return;
++    /* Wine's own view: the foreground window raw input goes to, the cursor
++     * the server holds, the cursor clip and the target window's rectangle. */
++    POINT cursor = {0};
++    RECT clip = {0}, window = {0};
++    HWND foreground = NtUserGetForegroundWindow();
++    NtUserGetCursorPos(&cursor);
++    NtUserGetClipCursor(&clip);
++    if (rwh_target_hwnd) NtUserGetWindowRect((HWND)(uintptr_t)rwh_target_hwnd, &window, 0);
++    fprintf(stderr, "ready-hosted-input #%lu %s type=%u flags=0x%x key=%u button=%u d=%.2f,%.2f xy=%.3f,%.3f hwnd=0x%llx "
++            "primary=0x%llx target=0x%llx focused=%d allowed=%d extra=%d fg=%p cursor=%d,%d clip=%d,%d-%d,%d "
++            "rect=%d,%d-%d,%d clipped=%d\n", count, stage, input ? input->type : 0,
++            input ? input->flags : 0, input ? input->key_code : 0, input ? input->button : 0, input ? input->delta_x : 0,
++            input ? input->delta_y : 0, input ? input->x : 0, input ? input->y : 0, (unsigned long long)hwnd,
++            (unsigned long long)rwh_primary_hwnd, (unsigned long long)rwh_target_hwnd, rwh_focused, rwi_input_allowed, extra,
++            foreground, (int)cursor.x, (int)cursor.y, (int)clip.left, (int)clip.top, (int)clip.right, (int)clip.bottom,
++            (int)window.left, (int)window.top, (int)window.right, (int)window.bottom, rwi_clipped);
++    /* How the game reads the mouse: its raw input registrations (when they change). */
++    RAWINPUTDEVICE devices[8];
++    UINT device_count = ARRAY_SIZE(devices);
++    static UINT reported_devices = ~0u;
++    UINT got = NtUserGetRegisteredRawInputDevices(devices, &device_count, sizeof(devices[0]));
++    if (got != ~0u && got != reported_devices)
++    {
++        reported_devices = got;
++        fprintf(stderr, "ready-hosted-input rawinput devices=%u\n", got);
++        for (UINT i = 0; i < got && i < ARRAY_SIZE(devices); ++i)
++            fprintf(stderr, "ready-hosted-input rawinput page=0x%x usage=0x%x flags=0x%x target=%p\n",
++                    devices[i].usUsagePage, devices[i].usUsage, (unsigned)devices[i].dwFlags, devices[i].hwndTarget);
++    }
++}
++static int rwh_deliver_input(uint64_t hwnd, const struct rwh_input *input, void *user)
++{
++    (void)user;
++    rwi_trace("received", hwnd, input, 0);
++    if (hwnd != rwh_primary_hwnd || !rwi_valid_input(input)) return 0;
++    struct rwh_input value = *input;
++    __block int result = 1;
++    rwh_main(^{
++        WineWindow *window = rwh_target;
++        if (value.sequence <= rwi_sequence) { result = 0; return; }
++        rwi_sequence = value.sequence;
++        if (!window) return;  /* the window closed; the game will render a new one */
++        WineApplicationController *controller = [WineApplicationController sharedController];
++        if (value.type == RWH_FOCUS)
++        {
++            if (value.key_code == 2)
++            {
++                rwi_release_held(window, &value);
++                if (value.flags & RWH_INPUT_HOLD) rwi_input_allowed = NO;
++                return;
++            }
++            if (value.key_code == 3)
++            {
++                rwi_input_allowed = YES;
++                if (value.button == 1) rwi_restore_barrier = YES;
++                (void)rwi_apply_policy();
++                return;
++            }
++            if (!value.key_code)
++            {
++                /* Ready's overlay, or Ready leaving the foreground: the game keeps its Windows
++                 * focus and only stops receiving input. A real focus loss would make a
++                 * fullscreen game leave fullscreen and minimize, and nothing in Ready would
++                 * restore it (there is no taskbar); its picture would then stay frozen. */
++                rwi_release_held(window, &value);
++                rwi_input_allowed = NO;
++            }
++            else
++            {
++                BOOL first = !rwh_focused;
++                rwh_focused = YES;
++                rwi_input_allowed = !(value.flags & RWH_INPUT_HOLD);
++                rwi_restore_barrier = value.button == 1;
++                if (first) [controller windowGotFocus:window];
++                (void)rwi_apply_policy();
++            }
++            return;
++        }
++        if (!rwh_focused || !rwi_input_allowed) { rwi_trace("dropped-not-focused", hwnd, &value, 0); return; }
++        if (value.type == RWH_KEY_DOWN || value.type == RWH_KEY_UP)
++        {
++            rwi_modifiers = value.modifiers;
++            rwi_keys[value.key_code] = value.type == RWH_KEY_DOWN;
++            [window postKeyEvent:rwi_key_event(&value, value.type == RWH_KEY_DOWN ? NSEventTypeKeyDown : NSEventTypeKeyUp, value.modifiers)];
++            return;
++        }
++        if (value.type == RWH_FLAGS)
++        {
++            rwi_modifiers = value.modifiers;
++            [window flagsChanged:rwi_key_event(&value, NSEventTypeFlagsChanged, value.modifiers)];
++            return;
++        }
++        BOOL position_sync = value.type == RWH_MOUSE_MOVE && fabs(value.delta_x) + fabs(value.delta_y) < .000001;
++        if (!position_sync && value.modifiers != rwi_modifiers)
++        {
++            rwi_modifiers = value.modifiers;
++            [window flagsChanged:rwi_key_event(&value, NSEventTypeFlagsChanged, value.modifiers)];
++        }
++        if (position_sync || !(value.flags & RWH_INPUT_RELATIVE))
++        {
++            rwi_x = value.x;
++            rwi_y = value.y;
++            rwi_position_known = YES;
++            rwi_adopt_point(rwi_position());
++        }
++        CGRect rect = rwi_window_rect();
++        if (!rwi_rect_valid(rect)) { rwi_trace("invalid-window-rect", hwnd, &value, 0); result = 0; return; }
++        unsigned long ticks = [controller ticksForEventTime:value.timestamp];
++        if (value.type == RWH_MOUSE_MOVE)
++        {
++            if (fabs(value.delta_x) + fabs(value.delta_y) > .000001) rwi_restore_barrier = NO;
++            double scale = win_scale, previous_x = rwi_x, previous_y = rwi_y;
++            BOOL relative = (value.flags & RWH_INPUT_RELATIVE) != 0;
++            if (relative)
++            {
++                CGPoint candidate = rwi_position();
++                candidate.x += value.delta_x * scale;
++                candidate.y += value.delta_y * scale;
++                rwi_adopt_point(candidate);
++            }
++            CGPoint point = rwi_position();
++            RWHMouseMotion packet = rwh_mouse_motion(relative, point.x, point.y, value.delta_x, value.delta_y, scale, &rwi_dx, &rwi_dy);
++            struct raw_mouse raw;
++            rwi_raw_motion(value.delta_x, value.delta_y, scale, &raw);
++            if (packet.relative)
++            {
++                if (packet.x || packet.y || raw.count)
++                    rwi_mouse_raw(MOUSEEVENTF_MOVE_NOCOALESCE, packet.x, packet.y, 0, ticks, &raw);
++            }
++            else rwi_mouse_raw(MOUSEEVENTF_MOVE_NOCOALESCE | MOUSEEVENTF_ABSOLUTE, packet.x, packet.y, 0, ticks, &raw);
++            /* Ready's pointer follows the virtual position; the Mac pointer never moves. */
++            if (relative && (fabs(rwi_x - previous_x) > .00000001 || fabs(rwi_y - previous_y) > .00000001) && !rwi_send_position())
++                result = 0;
++        }
++        else if (value.type == RWH_MOUSE_DOWN || value.type == RWH_MOUSE_UP)
++        {
++            BOOL pressed = value.type == RWH_MOUSE_DOWN;
++            CGPoint point = rwi_position();
++            DWORD data;
++            UINT flags = rwi_button_flags(value.button, pressed, &data);
++            if (pressed) rwi_buttons |= 1u << value.button;
++            else rwi_buttons &= ~(1u << value.button);
++            rwi_mouse(flags | MOUSEEVENTF_ABSOLUTE, floor(point.x), floor(point.y), data, ticks);
++        }
++        else if (value.type == RWH_SCROLL)
++        {
++            CGPoint point = rwi_position();
++            int x_scroll = 0, y_scroll = 0;
++            double x = value.scroll_precise ? value.scroll_point_x : 10 * value.scroll_x;
++            double y = value.scroll_precise ? value.scroll_point_y : 10 * value.scroll_y;
++            if (value.scroll_precise && !x) x = value.scroll_x;
++            if (value.scroll_precise && !y) y = value.scroll_y;
++            x *= -6;
++            y *= 6;
++            if (use_precise_scrolling)
++            {
++                x_scroll = x;
++                y_scroll = y;
++                if (!value.scroll_precise)
++                {
++                    if (x_scroll && abs(x_scroll) < 120) x_scroll = x_scroll > 0 ? 120 : -120;
++                    if (y_scroll && abs(y_scroll) < 120) y_scroll = y_scroll > 0 ? 120 : -120;
++                }
++            }
++            else
++            {
++                if (value.timestamp - rwi_scroll_time > 1) rwi_scroll_x = rwi_scroll_y = 0;
++                if (rwi_scroll_x * x > 0) rwi_scroll_x = 0;
++                if (rwi_scroll_y * y > 0) rwi_scroll_y = 0;
++                rwi_scroll_time = value.timestamp;
++                rwi_scroll_x += x;
++                rwi_scroll_y += y;
++                if (rwi_scroll_x * x > 0) x_scroll = copysign(120 * ceil(fabs(rwi_scroll_x) / 120), x);
++                if (rwi_scroll_y * y > 0) y_scroll = copysign(120 * ceil(fabs(rwi_scroll_y) / 120), y);
++                rwi_scroll_x -= x_scroll;
++                rwi_scroll_y -= y_scroll;
++            }
++            if (y_scroll) rwi_mouse(MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE, floor(point.x), floor(point.y), y_scroll, ticks);
++            if (x_scroll) rwi_mouse(MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE, floor(point.x), floor(point.y), x_scroll, ticks);
++        }
++    });
++    return result;
++}
+diff --git a/dlls/winemac.drv/ready_hosted_mouse_motion.h b/dlls/winemac.drv/ready_hosted_mouse_motion.h
+new file mode 100644
+index 0000000..d86834e
+--- /dev/null
++++ b/dlls/winemac.drv/ready_hosted_mouse_motion.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef READY_HOSTED_MOUSE_MOTION_H
++#define READY_HOSTED_MOUSE_MOTION_H
++#include <stdbool.h>
++#include <math.h>
++typedef struct {bool relative;int x,y;} RWHMouseMotion;
++/* A clipped virtual cursor and an unbounded raw delta are separate domains.
++ * Never change raw packet kind merely because the virtual point hit a clip. */
++static inline RWHMouseMotion rwh_mouse_motion(bool relative,double pointX,double pointY,
++        double dx,double dy,double scale,double*remainderX,double*remainderY){
++ if(!relative){*remainderX=*remainderY=0;return(RWHMouseMotion){false,(int)floor(pointX),(int)floor(pointY)};}
++ *remainderX+=dx;*remainderY+=dy;
++ int x=(int)(*remainderX*scale),y=(int)(*remainderY*scale);
++ *remainderX-=x/scale;*remainderY-=y/scale;return(RWHMouseMotion){true,x,y};
++}
++#endif
+diff --git a/dlls/winemac.drv/ready_wine_hosted.h b/dlls/winemac.drv/ready_wine_hosted.h
+new file mode 100644
+index 0000000..191ffc4
+--- /dev/null
++++ b/dlls/winemac.drv/ready_wine_hosted.h
+@@ -0,0 +1,124 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++#ifndef READY_WINE_HOSTED_H
++#define READY_WINE_HOSTED_H
++#include <stdint.h>
++#include <stddef.h>
++
++#define READY_WINE_HOSTED_ABI 1u
++#define READY_WINE_HOSTED_ENTRY "ReadyWineHostedGetBridgeV1"
++/* All pointer arguments are borrowed for the duration of the call. The bridge
++ * must copy strings/metadata it needs later. Wine objects remain Wine-owned. */
++enum rwh_input_type { RWH_KEY_DOWN=1,RWH_KEY_UP,RWH_MOUSE_MOVE,RWH_MOUSE_DOWN,
++    RWH_MOUSE_UP,RWH_SCROLL,RWH_FLAGS,RWH_FOCUS };
++enum { RWH_INPUT_RELATIVE=1u<<0,RWH_INPUT_DRAG=1u<<1,RWH_INPUT_HOLD=1u<<2 };
++struct rwh_process_info {
++    uint32_t size,version,windows_pid,native_pid;
++    uint64_t primary_hwnd;
++    const uint16_t *pe_image;
++    /* Session feature bits: 1=window sessions, 2=input-only focus release.
++     * Legacy single-window producers retain zero. */
++    uint32_t pe_image_chars,reserved;
++};
++struct rwh_window_info {
++    uint32_t size,version;
++    uint64_t hwnd;
++    void *wine_window;
++    double x,y,width,height;
++};
++struct rwh_surface_info {
++    uint32_t size,version;
++    uint64_t hwnd;
++    uint32_t context_id,pixel_format;
++    void *metal_layer;
++    uint64_t device_registry_id;
++    uint32_t pixel_width,pixel_height,display_sync_enabled,reserved;
++    double logical_width,logical_height,contents_scale;
++};
++struct rwh_input {
++    uint32_t size,version,type,flags;
++    uint64_t sequence,modifiers;
++    uint32_t key_code,button,repeat,characters_length;
++    double timestamp,x,y,delta_x,delta_y,scroll_x,scroll_y;
++    char characters[32];
++    uint32_t scroll_precise,scroll_inverted,scroll_phase,scroll_momentum_phase;
++    uint32_t scroll_cg_phase,scroll_cg_momentum_phase;
++    int64_t scroll_line_x,scroll_line_y,scroll_point_x,scroll_point_y;
++    double scroll_fixed_x,scroll_fixed_y;
++};
++struct rwh_geometry {
++    uint32_t size,version;
++    double x,y,width,height,contents_scale;
++};
++enum rwh_pointer_kind { RWH_POINTER_ASSOCIATE=1,RWH_POINTER_WARP,RWH_POINTER_CURSOR };
++enum { RWH_CURSOR_HIDE=1,RWH_CURSOR_SHOW,RWH_CURSOR_HIDE_UNTIL_MOVE,RWH_CURSOR_CANCEL_UNTIL_MOVE };
++struct rwh_cursor_image {
++ uint32_t size,version,width,height;
++ double logical_width,logical_height,hot_x,hot_y;
++ const uint8_t *rgba;
++};
++struct rwh_pointer_request {
++    uint32_t size,version,kind,action;
++    double x,y;
++};
++struct rwh_pointer_reply {
++    uint32_t size,version;
++    int32_t error;
++    uint32_t captured,associated,hide_count,hidden_until_move,reserved;
++    double x,y;
++};
++struct rwh_driver_callbacks {
++    uint32_t size,version;
++    /* The bridge calls only after authenticated host input. Adapter schedules
++     * Cocoa work through Wine's main-thread dispatcher, preserving FIFO order.
++     * x/y are normalized, top-left; deltas are host logical points. */
++    int (*deliver_input)(uint64_t hwnd,const struct rwh_input *,void *user);
++    int (*apply_geometry)(uint64_t hwnd,const struct rwh_geometry *,void *user);
++};
++struct rwh_bridge_v1 {
++    uint32_t size,version;
++    /* Called only after PE gate AND a same-process primary renderer HWND is
++     * known. Never connect in a library constructor or generic Wine init. */
++    int (*initialize)(const struct rwh_process_info *,const struct rwh_driver_callbacks *,void *user);
++    int (*window_created)(const struct rwh_window_info *);
++    void (*window_destroyed)(uint64_t hwnd);
++    int (*context_created)(const struct rwh_surface_info *);
++    void (*context_destroyed)(uint64_t hwnd,uint32_t context_id);
++    void (*window_visibility)(uint64_t hwnd,uint32_t visible);
++    /* Optional. A bridge may instead observe nextDrawable only for its one
++     * registered original layer. A drawable alone is NOT a presented frame. */
++    void (*drawable_created)(uint64_t hwnd,void *metal_drawable);
++    int (*pointer_policy)(uint64_t hwnd,const struct rwh_pointer_request *,struct rwh_pointer_reply *);
++    /* Optional trailing extension: arm observation before a framework can
++     * cache nextDrawable's IMP. No host connection or frame admission here. */
++    int (*prepare_layer)(void *metal_layer);
++};
++typedef const struct rwh_bridge_v1 *(*rwh_bridge_entry)(void);
++/* Optional session-window table. The existing renderer-only ABI is unchanged. */
++#define RWH_WINDOW_SESSION_ABI 1u
++#define RWH_WINDOW_SESSION_ENTRY "ReadyWineHostedGetWindowSessionV1"
++enum {RWH_WINDOW_BITMAP=1,RWH_WINDOW_METAL=2};
++enum {RWH_WINDOW_VISIBLE=1u,RWH_WINDOW_MODAL=2u,RWH_WINDOW_TOOL=4u,RWH_WINDOW_RESIZABLE=8u,RWH_WINDOW_DISABLED=16u};
++struct rwh_session_window {
++ uint32_t size,version;
++ uint64_t hwnd,generation,owner;
++ uint32_t kind,context_id,flags,pixel_format;
++ void *metal_layer;
++ uint64_t device_registry_id;
++ uint32_t pixel_width,pixel_height;
++ double x,y,width,height,source_width,source_height,content_x,content_y;
++};
++struct rwh_window_session_v1 {
++ uint32_t size,version;
++ int (*initialize)(const struct rwh_process_info*,const struct rwh_driver_callbacks*,void*user);
++ int (*window_update)(const struct rwh_session_window*);
++ void (*window_presented)(uint64_t hwnd,uint64_t generation,uint32_t context);
++ void (*window_closed)(uint64_t hwnd,uint64_t generation);
++ int (*prepare_layer)(void*metal_layer);
++ int (*pointer_policy)(uint64_t hwnd,const struct rwh_pointer_request*,struct rwh_pointer_reply*);
++ /* Optional trailing metadata, never needed for input/render admission. */
++ void (*window_title)(uint64_t hwnd,uint64_t generation,const char *utf8);
++ /* Optional trailing bitmap; borrowed premultiplied RGBA8, <=256x256. */
++ int (*cursor_image)(uint64_t hwnd,const struct rwh_cursor_image*);
++};
++typedef const struct rwh_window_session_v1*(*rwh_window_session_entry)(void);
++#endif
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 5fc5297..1177287 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -533,6 +533,8 @@ static struct macdrv_win_data *macdrv_create_win_data(HWND hwnd, const struct wi
+ 
+     if (!(data = alloc_win_data(hwnd))) return NULL;
+     data->rects = *rects;
++    if (ready_wine_hosted_managed() && parent == NtUserGetDesktopWindow())
++        ready_wine_hosted_input_update_rect((uint64_t)(uintptr_t)hwnd, cgrect_from_rect(rects->client));
+ 
+     if (parent == NtUserGetDesktopWindow())
+         create_cocoa_window(data);
+@@ -1175,6 +1177,16 @@ bool macdrv_client_surface_acquire_metal_swapchain(struct macdrv_client_surface
+ 
+     if (surface->metal_swapchain) return true;
+ 
++    if (ready_wine_hosted_enabled())
++    {
++        HWND toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
++        RECT rect;
++
++        if (!toplevel || !NtUserGetClientRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI))) return false;
++        surface->metal_swapchain = macdrv_create_hosted_swapchain(toplevel, cgrect_from_rect(rect));
++        if (surface->metal_swapchain) return true;
++    }
++
+     if ((data = get_win_data(hwnd)))
+     {
+         release_win_data(data);
+@@ -1659,6 +1671,8 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+ 
+     old_rects = data->rects;
+     data->rects = *new_rects;
++    if (ready_wine_hosted_managed() && data->cocoa_window)
++        ready_wine_hosted_input_update_rect((uint64_t)(uintptr_t)hwnd, cgrect_from_rect(new_rects->client));
+ 
+     TRACE("win %p/%p new_rects %s style %08x flags %08x surface %p\n", hwnd, data->cocoa_window,
+           debugstr_window_rects(new_rects), new_style, swp_flags, surface);

@@ -1,0 +1,234 @@
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1900,12 +1900,12 @@
+ /// [`keep_translation`] does a lowering.
+ pub(crate) fn keep_record(
+     core: &Core,
+-    (content, extended): (&Hash256, bool),
++    (content, extended, pulled): (&Hash256, bool, bool),
+     lowerings: &Lowerings,
+ ) {
+     keep(
+         core,
+-        Caches::record_file(content, extended),
++        Caches::record_file(content, extended, pulled),
+         record_bytes(content, lowerings),
+     );
+ }
+@@ -2381,18 +2381,25 @@
+ 
+     /// The file, under a generation, of the record of the render content of descriptor key digest
+     /// `content`: of a state's own content without the map of extended-range textures, or, where
+-    /// `extended`, with it (`Kinds::maps`).
+-    pub(crate) fn record_file(content: &Hash256, extended: bool) -> String {
++    /// `extended`, with it (`Kinds::maps`). A state that opts into shader vertex fetch uses
++    /// its own filename so a fixed-input pipeline cannot load its lowering.
++    pub(crate) fn record_file(content: &Hash256, extended: bool, pulled: bool) -> String {
+         let form = if extended { "-extended" } else { "" };
+-        format!("{RENDERS}/{}{form}", hex(content))
++        let pull = if pulled { "-pulled" } else { "" };
++        format!("{RENDERS}/{}{form}{pull}", hex(content))
+     }
+ 
+     /// The lowerings the record of the render content of descriptor key digest `content` and form
+     /// `extended` ([`record_file`](Self::record_file)) names,
+     /// where the store holds one that reads as its record ([`read_record`]); bytes that do not are
+     /// removed, a miss.
+-    pub(crate) fn record(&self, content: &Hash256, extended: bool) -> Option<Lowerings> {
+-        let file = Caches::record_file(content, extended);
++    pub(crate) fn record(
++        &self,
++        content: &Hash256,
++        extended: bool,
++        pulled: bool,
++    ) -> Option<Lowerings> {
++        let file = Caches::record_file(content, extended, pulled);
+         (self.store.as_ref()?).get(&file, |bytes| read_record(bytes, content))
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -400,6 +400,9 @@
+     pub(crate) turns: crate::turns::Turns,
+     /// The early copies, where the device takes the lane (`crate::early`).
+     pub(crate) early: Option<Arc<Lane>>,
++    /// The render states of a vertex descriptor pull their attributes
++    /// ([`DeviceOptions::pull_vertices`]).
++    pub(crate) pulls_vertices: bool,
+     /// How every buffer is shared between the queue families.
+     pub(crate) sharing: Sharing,
+     /// What the device exports ([`Device::new_exported_block`]).
+@@ -611,6 +614,16 @@
+     /// For tests of the lane: compare at each submission what the host wrote with what was
+     /// announced ([`Metrics::early_unannounced`](crate::Metrics::early_unannounced)). Slow.
+     pub early_check: bool,
++    /// No Metal counterpart: whether the render states of a vertex descriptor read their
++    /// attributes in the shader, through pushed addresses, in place of Vulkan's vertex input.
++    ///
++    /// Vulkan's vertex input takes each buffer through a descriptor the driver writes at a draw
++    /// that binds another one. RADV writes them into the command buffer's upload memory, which it
++    /// maps: on a card whose memory the host does not map, that is host memory, read across the
++    /// link before the vertex function starts. A pulled fetch takes addresses and strides as push
++    /// constants, and costs the vertex function more instructions. A state the translator does not
++    /// pull for keeps the vertex input. Off unless a consumer asks.
++    pub pull_vertices: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1185,6 +1198,7 @@
+             settle: crate::settle::Settle::default(),
+             turns: crate::turns::Turns::default(),
+             early,
++            pulls_vertices: options.pull_vertices,
+             sharing,
+             exports,
+             claims: Mutex::default(),
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -2021,6 +2021,11 @@
+         self.0 & 4 != 0
+     }
+ 
++    /// This fold, its attributes fetched in the shader.
++    pub(crate) fn pulling(self) -> Fold {
++        Fold(self.0 | 4)
++    }
++
+     /// Whether a draw needs a twin.
+     pub(crate) fn any(self) -> bool {
+         self.0 != 0
+@@ -2209,6 +2214,59 @@
+     if asked.encode {
+         core.counters.count(Metric::ContentLookupsAtEncode);
+     }
++    // Where the device pulls vertex attributes, every content of such a descriptor does; a state
++    // made for indirect command buffers pulls them already.
++    let pulls = core.pulls_vertices
++        && !made_for.fold.pulled()
++        && !descriptor.support_indirect_command_buffers
++        && descriptor.vertex_descriptor.as_ref().is_some_and(|vertex| {
++            use metal2vulkan::metal::VertexFormat as V;
++            // Keep fixed-function conversions for normalized and packed or narrow floats.
++            vertex.attributes.values().all(|attribute| {
++                matches!(
++                    attribute.format,
++                    V::Invalid
++                        | V::Float | V::Float2 | V::Float3 | V::Float4
++                        | V::Char | V::Char2 | V::Char3 | V::Char4
++                        | V::UChar | V::UChar2 | V::UChar3 | V::UChar4
++                        | V::Short | V::Short2 | V::Short3 | V::Short4
++                        | V::UShort | V::UShort2 | V::UShort3 | V::UShort4
++                        | V::Int | V::Int2 | V::Int3 | V::Int4
++                        | V::UInt | V::UInt2 | V::UInt3 | V::UInt4
++                )
++            })
++        })
++        && matches!(descriptor.vertex, StageSource::Function(_));
++    let compiled = match pulls {
++        false => render_content(core, descriptor, made_for, false, asked)?,
++        true => match render_content(core, descriptor, made_for.clone(), true, asked) {
++            // The translator pulls less than vertex input fetches: not from a buffer the function
++            // also reads behind its bind offset, for one. Such a content keeps the vertex input.
++            Err(Error::Translation { error, .. }) if !passes(&error) => {
++                render_content(core, descriptor, made_for, false, asked)?
++            }
++            Err(Error::Unsupported(_)) => render_content(core, descriptor, made_for, false, asked)?,
++            made => made?,
++        },
++    };
++    let made_of = (Some(descriptor.clone()), None);
++    state_of(core, compiled, made_of, sampler_ids)
++}
++
++/// The content of `descriptor` for `made_for` ([`render_pipeline_state`]), the device's or made
++/// here; where `pulls`, its attributes fetched in the shader though `made_for` does not ask it
++/// ([`DeviceOptions::pull_vertices`](crate::DeviceOptions::pull_vertices)).
++fn render_content(
++    core: &Arc<Core>,
++    descriptor: &RenderPipelineDescriptor,
++    mut made_for: MadeFor,
++    pulls: bool,
++    asked: Asked,
++) -> Result<Arc<RenderCompiled>, Error> {
++    let own = made_for.is_own();
++    if pulls {
++        made_for.fold = made_for.fold.pulling();
++    }
+     let (chroma, fold) = (made_for.chroma, made_for.fold);
+     let key = KernelKey {
+         pipeline: core.translator.queried_render_descriptor_key(descriptor),
+@@ -2216,7 +2274,7 @@
+         made_for,
+         lowers: false,
+     };
+-    let compiled = match core.kernels.find_render(&key) {
++    Ok(match core.kernels.find_render(&key) {
+         Some(compiled) => compiled,
+         None => {
+             let began = host_time();
+@@ -2227,12 +2285,11 @@
+                 core.counters.count(Metric::TwoPlaneContents);
+             }
+             let made = (|| -> Result<Arc<RenderCompiled>, Error> {
+-                let content = key.pipeline.digest();
+                 // A content for a pass's 2D arrays or for its draws' bindings or viewport has no
+                 // record of its own, nor has one that reads its commands' records, whose name
+                 // would be that of the state's content under the device's other form of executions.
+-                let own = key.made_for.is_own() && !reads_records(core, descriptor);
+-                let content = (content, chroma.kinds.maps());
++                let own = own && !reads_records(core, descriptor);
++                let content = (key.pipeline.digest(), chroma.kinds.maps(), pulls);
+                 let record = match own {
+                     true => recorded(core, descriptor, content),
+                     false => None,
+@@ -2283,9 +2340,7 @@
+             }
+             made?
+         }
+-    };
+-    let made_of = (Some(descriptor.clone()), None);
+-    state_of(core, compiled, made_of, sampler_ids)
++    })
+ }
+ 
+ /// A state of `compiled` made of a render pipeline's descriptor or of a mesh pipeline's, its
+@@ -3297,13 +3352,13 @@
+ fn recorded(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+-    (content, extended): (&Hash256, bool),
++    (content, extended, pulled): (&Hash256, bool, bool),
+ ) -> Option<(
+     RenderPipelineDescriptor,
+     Option<RenderPipelineDescriptor>,
+     Lowerings,
+ )> {
+-    let lowerings = core.caches.record(content, extended)?;
++    let lowerings = core.caches.record(content, extended, pulled)?;
+     let read = |key: Option<Hash256>| key.map(|key| loaded(core, &key));
+     let (vertex, fragment) = (read(lowerings.vertex), read(lowerings.fragment));
+     let bare = read(lowerings.bare);
+diff --git a/crates/metal2vulkan-runtime/src/tests/cache.rs b/crates/metal2vulkan-runtime/src/tests/cache.rs
+--- a/crates/metal2vulkan-runtime/src/tests/cache.rs
++++ b/crates/metal2vulkan-runtime/src/tests/cache.rs
+@@ -89,7 +89,7 @@
+         bare: None,
+     };
+     (
+-        Caches::record_file(&digest(n), false),
++        Caches::record_file(&digest(n), false, false),
+         record_bytes(&digest(n), &lowerings),
+     )
+ }
+@@ -1593,7 +1593,7 @@
+     let names = store.ahead.to_list().expect("names to list");
+     assert_eq!(names.len(), LISTED);
+     let extended: Vec<_> = (0..LISTED as u32)
+-        .map(|n| Caches::record_file(&digest(n), true))
++        .map(|n| Caches::record_file(&digest(n), true, false))
+         .collect();
+     let longest = list_text((u32::MAX, u32::MAX), &extended).len() as u64;
+     assert!(longest <= LIST_BYTES, "{longest} bytes at most");

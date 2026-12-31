@@ -1,0 +1,537 @@
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -263,17 +263,31 @@
+         width: u8,
+         part: u8,
+     },
+-    /// The conditional size of a runtime sampling's image ([`EmitCx::pixel_size`]).
+-    PixelSize(super::sampler::Source, bool),
+-    /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
+-    /// runtime sampler slot `sampler` ([`EmitCx::pixel_pair`]), for sites of `lanes` plane lanes
+-    /// where the value has lanes, made in the function's first block.
+-    PixelPair {
+-        texture: u32,
+-        sampler: u32,
+-        lanes: u8,
+-        part: u8,
+-    },
++    /// A runtime sampler's masked pixel/nearest predicate, cached where it dominates.
++    SamplerTest(SamplerMemo, u32),
++    /// A sampling's level-0 divisor, with its predicate and plane shape.
++    PixelSize(super::sampler::Source, bool, Option<SValue>, u8),
++    /// A texture slot's reciprocal size, selected pixel factor, or decoded-filter predicate.
++    PixelPair(PixelPairMemo),
++}
++
++/// The identity of a runtime sampler word. Heap words use the emitted SSA value, not just
++/// the source ID, so a replayed or substituted handle cannot reuse a different word's test.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum SamplerMemo {
++    Slot(u32),
++    Handle(SValue),
++}
++
++/// Distinct shader values built from immutable texture/sampler slot data in the entry block.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum PixelPairMemo {
++    /// A texture slot's reciprocal size does not depend on the sampler slot.
++    Reciprocal { texture: u32, compare: bool, lanes: u8 },
++    /// A factor selected by the runtime sampler's pixel-coordinate predicate.
++    Factor { texture: u32, compare: bool, sampler: u32, lanes: u8 },
++    /// Whether a texture/sampler pair needs filtering after its sRGB decode.
++    XrDecode { texture: u32, sampler: u32 },
+ }
+ 
+ /// A value of the indirect command an invocation draws (`stage_io::record`), made once in the
+@@ -753,42 +767,60 @@
+         Ok(made)
+     }
+ 
+-    /// The size for pixel coordinates, recalled by the later sites it dominates. A quad's
+-    /// substituted handles may differ between sites, so those sites query individually.
++    /// Reuse a masked sampler test without hoisting a heap operand out of its defining block.
++    /// A slot's word comes from an immutable push field, so its test can dominate the whole body.
++    pub(crate) fn sampler_test(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        sampler: SamplerMemo,
++        mask: u32,
++        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
++    ) -> BResult<SValue> {
++        let key = Invariant::SamplerTest(sampler, mask);
++        if let Some(value) = self.recall(fb, key) {
++            return Ok(value);
++        }
++        if matches!(sampler, SamplerMemo::Slot(_)) {
++            let value = fb.in_entry_block(|fb| make(self, fb))?;
++            self.remember_at_entry(fb, key, value);
++            Ok(value)
++        } else {
++            let value = make(self, fb)?;
++            self.remember(fb, key, value);
++            Ok(value)
++        }
++    }
++
++    /// The converted plane size for pixel coordinates, recalled only where its definition
++    /// dominates. A quad's substituted handles can name different images and query separately.
+     pub(crate) fn pixel_size(
+         &mut self,
+         fb: &mut FunctionBuilder<'_>,
+         (source, padded): (super::sampler::Source, bool),
+-        make: impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>,
++        (pixel, lanes): (Option<SValue>, u8),
++        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
+     ) -> BResult<SValue> {
+         if self.lane_handle.is_some() {
+-            return make(fb);
+-        }
+-        let key = Invariant::PixelSize(source, padded);
++            return make(self, fb);
++        }
++        let key = Invariant::PixelSize(source, padded, pixel, lanes);
+         if let Some(v) = self.recall(fb, key) {
+             return Ok(v);
+         }
+-        let v = make(fb)?;
++        let v = make(self, fb)?;
+         self.remember(fb, key, v);
+         Ok(v)
+     }
+ 
+-    /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
+-    /// runtime sampler slot `sampler`, for sites of `lanes` plane lanes: made by `make` once, in
+-    /// the function's first block, which dominates every site; its operands are the slots' push
+-    /// fields, the texture's image and constants.
++    /// A memoized texture-slot value made from immutable push data, an image from the slot,
++    /// and constants. It is defined in the entry block and dominates every sampling site.
+     pub(crate) fn pixel_pair(
+         &mut self,
+         fb: &mut FunctionBuilder<'_>,
+-        (texture, sampler, lanes, part): (u32, u32, u8, u8),
++        pair: PixelPairMemo,
+         make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
+     ) -> BResult<SValue> {
+-        let key = Invariant::PixelPair {
+-            texture,
+-            sampler,
+-            lanes,
+-            part,
+-        };
++        let key = Invariant::PixelPair(pair);
+         if let Some(v) = self.recall(fb, key) {
+             return Ok(v);
+         }
+@@ -1815,6 +1847,19 @@
+     use crate::air::ir::BlockId;
+     use crate::spirv::ids::ScalarTy;
+ 
++    #[test]
++    fn slot_reciprocal_factor_and_xr_decode_have_distinct_memo_keys() {
++        let texture = 3;
++        let sampler = 7;
++        let lanes = 2;
++        let reciprocal = Invariant::PixelPair(PixelPairMemo::Reciprocal { texture, compare: false, lanes });
++        let factor = Invariant::PixelPair(PixelPairMemo::Factor { texture, compare: false, sampler, lanes });
++        let decode = Invariant::PixelPair(PixelPairMemo::XrDecode { texture, sampler });
++        assert_ne!(reciprocal, factor);
++        assert_ne!(reciprocal, decode);
++        assert_ne!(factor, decode);
++    }
++
+     /// A phi's incoming value is read by the parallel copy at the end of its incoming block, so
+     /// that block loads it from its demotion variable even when it defines and otherwise uses
+     /// nothing; the defining block never loads its own value.
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1,6 +1,6 @@
+ //! Emission of the sampling strategies.
+ 
+-use crate::lower::emit::EmitCx;
++use crate::lower::emit::{EmitCx, PixelPairMemo, SamplerMemo};
+ use crate::lower::texture::{held_texel, sampled_heap_element, with_word, HeapElement};
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
+ use crate::spirv::builder::ops::image::ArmedOffset;
+@@ -64,6 +64,17 @@
+     lanes: u8,
+     size_lanes: u8,
+ ) -> BResult<SValue> {
++    let divisor = plane_size(fb, size, lanes, size_lanes)?;
++    fb.binary(BinOp::FDiv, x, divisor)
++}
++
++/// Convert only the plane components of an image size to the coordinate's type.
++fn plane_size(
++    fb: &mut FunctionBuilder<'_>,
++    size: SValue,
++    lanes: u8,
++    size_lanes: u8,
++) -> BResult<SValue> {
+     let plane = match (lanes, size_lanes) {
+         (l, s) if l == s => size,
+         (1, _) => fb.composite_extract(size, &[0])?,
+@@ -74,8 +85,7 @@
+     };
+     let f = fb.f32_ty()?;
+     let ty = fb.vec_of(f, lanes)?;
+-    let fsize = fb.convert(ConvOp::ConvertUToF, plane, ty)?;
+-    fb.binary(BinOp::FDiv, x, fsize)
++    fb.convert(ConvOp::ConvertUToF, plane, ty)
+ }
+ 
+ /// The gradients of a rule-2 sample (`Hoist`): the coordinate's derivatives in the open block,
+@@ -1063,9 +1073,9 @@
+ /// any pixel sampler).
+ ///
+ /// `k` is `1 / N` of the texture's level-0 size `N` where the slot's word states pixel
+-/// coordinates, else 1, and both it and the word's tests are made once per pair, in the function's
+-/// first block ([`EmitCx::pixel_pair`]): one size query, one division and two tests for every site
+-/// of the pair. A pixel sampler's coordinate is the product with the reciprocal, where it was the
++/// coordinates, else 1. The reciprocal is made once per image binding and shape, the selected
++/// factor once per pair and the word's tests once per sampler and mask, in the function's first
++/// block ([`EmitCx::pixel_pair`], [`EmitCx::sampler_test`]). A pixel sampler's coordinate is the product with the reciprocal, where it was the
+ /// quotient: within `PrecisionNote::PixelSamplerScaling`. At the centre the product reads the same
+ /// texel: its relative error, the division's and the product's rounding, is a few units of
+ /// `2^-24`, which moves `(i + 0.5) · k · N` by under `2^-8` of a texel on every size up to Metal's
+@@ -1092,31 +1102,32 @@
+     (coord, grad): (SValue, Option<(SValue, SValue)>),
+ ) -> BResult<(SValue, Option<(SValue, SValue)>)> {
+     let lanes = s.lanes;
+-    let pixel = pair_test(
+-        cx,
+-        fb,
+-        (key.texture, n),
+-        SamplerWord::PIXEL_COORDINATES,
+-        PAIR_PIXEL,
+-    )?;
+-    let size_lanes = image.plane + u8::from(image.arrayed);
+-    let factor = cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), |cx, fb| {
+-        let (size, size_lanes) = match pushed_plane(cx, fb, key.texture, lanes)? {
+-            Some(size) => (size, lanes),
+-            None => {
+-                let (img, _) = identity_image(cx, fb, key)?;
+-                let zero = fb.u32_value(0)?;
+-                (fb.query(ImageQuery::SizeLod(zero), img)?, size_lanes)
++    let sampler = Pixel::Spec(n);
++    let pixel = sampler_test(cx, fb, sampler, SamplerWord::PIXEL_COORDINATES)?;
++    let texture = key.texture;
++    let compare = key.compare;
++    let factor = PixelPairMemo::Factor { texture, compare, sampler: n, lanes };
++    let inverse = PixelPairMemo::Reciprocal { texture, compare, lanes };
++    let factor = cx.pixel_pair(fb, factor, |cx, fb| {
++        let one = f32_splat(fb, 1f32.to_bits(), lanes)?;
++        let inverse = cx.pixel_pair(fb, inverse, |cx, fb| {
++            match pushed_plane(cx, fb, key.texture, lanes)? {
++                Some(size) => scale(fb, one, size, lanes, lanes),
++                None => {
++                    let (img, _) = identity_image(cx, fb, key)?;
++                    let (size, size_lanes) = queried_size(fb, img, image)?;
++                    scale(fb, one, size, lanes, size_lanes)
++                }
+             }
+-        };
+-        pair_factor(fb, pixel, size, (lanes, size_lanes))
++        })?;
++        fb.select(pixel, inverse, one)
+     })?;
+     let centred = match s.position {
+         PixelPosition::Scaled => None,
+         PixelPosition::Texel => Some(pixel),
+         PixelPosition::TexelBySpec => {
+             let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
+-            Some(pair_test(cx, fb, (key.texture, n), mask, PAIR_NEAREST)?)
++            Some(sampler_test(cx, fb, sampler, mask)?)
+         }
+         PixelPosition::TexelByWord => {
+             return Err(cx.fail("a word's texel centre through a runtime sampler slot"))
+@@ -1148,31 +1159,24 @@
+     spec: Option<SValue>,
+     (coord, grad): (SValue, Option<(SValue, SValue)>),
+ ) -> BResult<(SValue, Option<(SValue, SValue)>)> {
+-    let pushed = match s.source {
+-        Source::Combined(key) => pushed_plane(cx, fb, key.texture, s.lanes)?,
+-        Source::SlotSampler { key, .. } => pushed_plane(cx, fb, key.texture, s.lanes)?,
+-        _ => None,
+-    };
+-    let (size, size_lanes) = match (pushed, spec) {
+-        (Some(size), _) => (size, s.lanes),
+-        (None, Some(pixel)) => {
+-            let size_lanes = image.plane + u8::from(image.arrayed);
+-            let key = (s.source, s.padded.is_some());
+-            let size =
+-                cx.pixel_size(fb, key, |fb| conditional_size(fb, pixel, parts.img, image))?;
+-            (size, size_lanes)
+-        }
+-        (None, None) => queried_size(fb, parts.img, image)?,
+-    };
++    let divisor = cx.pixel_size(fb, (s.source, s.padded.is_some()), (spec, s.lanes), |cx, fb| {
++        let pushed = match s.source {
++            Source::Combined(key) => pushed_plane(cx, fb, key.texture, s.lanes)?,
++            Source::SlotSampler { key, .. } => pushed_plane(cx, fb, key.texture, s.lanes)?,
++            _ => None,
++        };
++        let (size, size_lanes) = match (pushed, spec) {
++            (Some(size), _) => (size, s.lanes),
++            (None, Some(pixel)) => (
++                conditional_size(fb, pixel, parts.img, image)?,
++                image.plane + u8::from(image.arrayed),
++            ),
++            (None, None) => queried_size(fb, parts.img, image)?,
++        };
++        plane_size(fb, size, s.lanes, size_lanes)
++    })?;
+     let position = centre(cx, fb, s, image)?;
+-    scaled(
+-        fb,
+-        s.lanes,
+-        (size, size_lanes),
+-        spec,
+-        position,
+-        (coord, grad),
+-    )
++    scaled_by(fb, s.lanes, divisor, spec, position, (coord, grad))
+ }
+ 
+ /// The queried level-0 size where `pixel` holds. The other arm uses a size of one so an unused
+@@ -1265,6 +1269,7 @@
+ 
+ /// A pair's factor ([`pair_scaled`]) of `lanes` floats: `1 / N` of the level-0 size `size`
+ /// (`size_lanes` components, the plane's first) where `bool` `pixel` holds, else 1.
++#[cfg(test)]
+ pub(super) fn pair_factor(
+     fb: &mut FunctionBuilder<'_>,
+     pixel: SValue,
+@@ -1292,28 +1297,28 @@
+     fb.binary(BinOp::FMul, at, factor)
+ }
+ 
+-/// The factor [`pair_scaled`] makes once per pair ([`EmitCx::pixel_pair`]), by the sites' plane
+-/// lanes.
+-const PAIR_FACTOR: u8 = 0;
+-/// The test of the slot's word for pixel coordinates, made once per pair.
+-const PAIR_PIXEL: u8 = 1;
+-/// The test of the slot's word for a nearest pixel sampler of one isotropic level, made once per
+-/// pair.
+-const PAIR_NEAREST: u8 = 2;
+-
+-/// Part `part` of texture slot `texture`'s pair with runtime sampler slot `n`: whether the slot's
+-/// word masked by `mask` states a pixel sampler ([`word_states`]), tested once per pair.
+-fn pair_test(
+-    cx: &mut EmitCx<'_>,
+-    fb: &mut FunctionBuilder<'_>,
+-    (texture, n): (u32, u32),
++/// A dominance-safe masked test of the runtime sampler word. A slot test is shared across
++/// texture/sampler pairs. A heap test is keyed by the emitted sampler's actual SSA operand.
++fn sampler_test(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    pixel: Pixel,
+     mask: u32,
+-    part: u8,
+-) -> BResult<SValue> {
+-    cx.pixel_pair(fb, (texture, n, 0, part), |cx, fb| {
+-        let word = sampler_word(cx, fb, Pixel::Spec(n))?;
+-        word_states(fb, word, mask)
+-    })
++) -> BResult<SValue> {
++    match pixel {
++        Pixel::Spec(n) => cx.sampler_test(fb, SamplerMemo::Slot(n), mask, |cx, fb| {
++            let word = sampler_word(cx, fb, pixel)?;
++            word_states(fb, word, mask)
++        }),
++        Pixel::Heap(handle) => {
++            let id = cx.operand(fb, handle)?;
++            cx.sampler_test(fb, SamplerMemo::Handle(id), mask, |_, fb| {
++                let word = fb.composite_extract(id, &[1])?;
++                word_states(fb, word, mask)
++            })
++        }
++        _ => Err(cx.fail("a constexpr sampler's word test")),
++    }
+ }
+ 
+ /// Whether `s`'s plane coordinate is in pixels: `None` when normalized, `Some(None)` always, and
+@@ -1327,10 +1332,9 @@
+     Ok(match s.pixel {
+         Pixel::None => None,
+         Pixel::Always => Some(None),
+-        Pixel::Spec(_) | Pixel::Heap(_) => {
+-            let word = sampler_word(cx, fb, s.pixel)?;
+-            Some(Some(word_states(fb, word, SamplerWord::PIXEL_COORDINATES)?))
+-        }
++        Pixel::Spec(_) | Pixel::Heap(_) => Some(Some(sampler_test(
++            cx, fb, s.pixel, SamplerWord::PIXEL_COORDINATES,
++        )?)),
+     })
+ }
+ 
+@@ -1541,16 +1545,14 @@
+             // The slot's word says whether it is a nearest pixel sampler, as an argument buffer's
+             // sampler's does.
+             let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
+-            let word = sampler_word(cx, fb, s.pixel)?;
+-            Centre::TexelWhere(word_states(fb, word, mask)?)
++            Centre::TexelWhere(sampler_test(cx, fb, s.pixel, mask)?)
+         }
+         PixelPosition::TexelByWord => {
+-            let Pixel::Heap(handle) = s.pixel else {
++            let Pixel::Heap(_) = s.pixel else {
+                 return Err(cx.fail("a word's texel centre without an argument buffer's sampler"));
+             };
+             let mask = SamplerWord::nearest_pixel(image.texel != TexelClass::Float);
+-            let word = heap_sampler_field(cx, fb, handle, SamplerField::Word)?;
+-            Centre::TexelWhere(word_states(fb, word, mask)?)
++            Centre::TexelWhere(sampler_test(cx, fb, s.pixel, mask)?)
+         }
+     })
+ }
+@@ -1598,6 +1600,7 @@
+ 
+ /// The plane coordinate `coord` (`lanes` floats) placed at `centre`, and gradients `grad`, over
+ /// the level-0 size `size` (`size_lanes` components): always, or where `spec` holds.
++#[cfg(test)]
+ pub(super) fn scaled(
+     fb: &mut FunctionBuilder<'_>,
+     lanes: u8,
+@@ -1606,8 +1609,20 @@
+     centre: Centre,
+     (coord, grad): (SValue, Option<(SValue, SValue)>),
+ ) -> BResult<(SValue, Option<(SValue, SValue)>)> {
++    let divisor = plane_size(fb, size, lanes, size_lanes)?;
++    scaled_by(fb, lanes, divisor, spec, centre, (coord, grad))
++}
++
++fn scaled_by(
++    fb: &mut FunctionBuilder<'_>,
++    lanes: u8,
++    divisor: SValue,
++    spec: Option<SValue>,
++    centre: Centre,
++    (coord, grad): (SValue, Option<(SValue, SValue)>),
++) -> BResult<(SValue, Option<(SValue, SValue)>)> {
+     let pick = |fb: &mut FunctionBuilder<'_>, x: SValue, at: SValue| -> BResult<SValue> {
+-        let scaled = scale(fb, at, size, lanes, size_lanes)?;
++        let scaled = fb.binary(BinOp::FDiv, at, divisor)?;
+         match spec {
+             Some(c) => fb.select(c, scaled, x),
+             None => Ok(scaled),
+--- a/crates/metal2vulkan/src/lower/sampler/emit/centre_tests.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit/centre_tests.rs
+@@ -16,7 +16,7 @@
+ use crate::spirv::ids::{GlobalId, TypeId, Value};
+ use crate::spirv::interp::{self, Buffer, Config, Image, Resources};
+ use crate::spirv::ir::{
+-    natural_layout, BinOp, ConvOp, Dim, ExecMode, ExecModel, ImageType, ImageUsage, IoDir,
++    natural_layout, BinOp, ConvOp, Dim, ExecMode, ExecModel, ImageType, ImageUsage, Inst, IoDir,
+     LayoutRule, MemAccess, StorageClass, Type, TypedModule,
+ };
+ 
+@@ -247,8 +247,9 @@
+ }
+ 
+ /// A kernel whose invocation `i` reads an element of an image array and whether its sampler states
+-/// pixel coordinates from buffer 0, and writes the two lanes of the conditional size to buffer 1.
+-fn queried_kernel(tex: ResourceSlot) -> BResult<TypedModule> {
++/// pixel coordinates from buffer 0. `scaled` chooses whether the output holds the size
++/// or the coordinate and both gradients, which share the conditional divisor.
++fn queried_kernel(tex: ResourceSlot, scaled: bool) -> BResult<TypedModule> {
+     let mut b = ModuleBuilder::new();
+     let f32_ = b.ty(Type::Float { width: 32 })?;
+     let u32_ = b.ty(Type::Int {
+@@ -298,10 +299,29 @@
+         texel: TexelClass::Float,
+     };
+     let size = super::conditional_size(&mut f, pixel, img, facts)?;
+-    for k in 0..2 {
+-        let size_lane = f.composite_extract(size, &[k])?;
+-        let to = word(&mut f, output, i, 2, k)?;
+-        f.store(to, size_lane, MemAccess::default())?;
++    if scaled {
++        let coord = super::f32_splat(&mut f, 5f32.to_bits(), 2)?;
++        let dx = super::f32_splat(&mut f, 2f32.to_bits(), 2)?;
++        let dy = super::f32_splat(&mut f, 3f32.to_bits(), 2)?;
++        let (coord, grad) = super::scaled(
++            &mut f, 2, (size, 2), Some(pixel), super::Centre::TexelWhere(pixel),
++            (coord, Some((dx, dy))),
++        )?;
++        let (dx, dy) = grad.expect("both gradients");
++        for (pair, value) in [coord, dx, dy].into_iter().enumerate() {
++            for k in 0..2 {
++                let lane = f.composite_extract(value, &[k])?;
++                let bits = f.convert(ConvOp::Bitcast, lane, u32_)?;
++                let to = word(&mut f, output, i, 6, 2 * pair as u32 + k)?;
++                f.store(to, bits, MemAccess::default())?;
++            }
++        }
++    } else {
++        for k in 0..2 {
++            let size_lane = f.composite_extract(size, &[k])?;
++            let to = word(&mut f, output, i, 2, k)?;
++            f.store(to, size_lane, MemAccess::default())?;
++        }
+     }
+     f.ret(None)?;
+     let main = f.finish()?;
+@@ -324,7 +344,7 @@
+         index: 0,
+     };
+     let sizes = [[4u32, 8], [16, 2], [1, 640]];
+-    let m = queried_kernel(tex).expect("kernel");
++    let m = queried_kernel(tex, false).expect("kernel");
+     let patterns: [[(u32, bool); 8]; 4] = [
+         [0, 1, 2, 0, 1, 2, 0, 1].map(|e| (e, true)),
+         [0, 1, 2, 0, 1, 2, 0, 1].map(|e| (e, false)),
+@@ -389,3 +409,22 @@
+         assert_eq!(got, want, "{lanes:?}");
+     }
+ }
++
++
++#[test]
++fn a_runtime_pixel_coordinate_and_both_gradients_share_one_unsigned_size_conversion() {
++    let tex = ResourceSlot {
++        stage: Stage::Kernel,
++        kind: crate::spirv::testing::heap_image(),
++        index: 0,
++    };
++    let module = queried_kernel(tex, true).expect("kernel");
++    let instructions = || module.blocks().iter().flat_map(|block| &block.insts);
++    assert_eq!(instructions().filter(|node| matches!(
++        node.inst, Inst::Convert { op: ConvOp::ConvertUToF, .. }
++    )).count(), 1);
++    // Sharing the divisor does not replace the exact divisions by multiplies with a reciprocal.
++    assert_eq!(instructions().filter(|node| matches!(
++        node.inst, Inst::Binary { op: BinOp::FDiv, .. }
++    )).count(), 3);
++}
+--- a/crates/metal2vulkan/src/lower/sampler/xr_srgb.rs
++++ b/crates/metal2vulkan/src/lower/sampler/xr_srgb.rs
+@@ -59,7 +59,7 @@
+ //! (`pipeline::COMPILED_STAGE_WEIGHT`) with them keeps the device's filter too ([`without`]), so
+ //! none is refused for this one.
+ 
+-use crate::lower::emit::EmitCx;
++use crate::lower::emit::{EmitCx, PixelPairMemo};
+ use crate::lower::select::Plan;
+ use crate::lower::texture::extended_unorm as xr;
+ use crate::lower::texture::TexelClass;
+@@ -252,9 +252,6 @@
+     t.xr_srgb.then_some(key)
+ }
+ 
+-/// The value part of [`EmitCx::pixel_pair`] that holds a slot pair's [`Site::filters`].
+-const PAIR_DECODES: u8 = u8::MAX;
+-
+ /// The site of sampling `s` of image `image`, whose plane coordinate the device reads as `plane`
+ /// and whose operands are `ops`, if it may take its value from the decoded texels.
+ pub(super) fn site(
+@@ -275,7 +272,8 @@
+         SamplerRef::Slot(_) if !slots_filter(state) => return Ok(None),
+         // The slots' words, whose test every site of the pair shares.
+         SamplerRef::Slot(n) => {
+-            let filters = cx.pixel_pair(fb, (key.texture, n, 0, PAIR_DECODES), |cx, fb| {
++            let pair = PixelPairMemo::XrDecode { texture: key.texture, sampler: n };
++            let filters = cx.pixel_pair(fb, pair, |cx, fb| {
+                 let srgb = xr::names_srgb(cx, fb, key.texture)?;
+                 match super::chroma::sampler_word(cx, fb, s)? {
+                     Word::Read(word) => decoding(fb, srgb, word),

@@ -1,0 +1,12 @@
+{
+  "headers": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.366.tar.gz",
+    "file": "Vulkan-Headers-1.4.366.tar.gz",
+    "sha256": "577b90c208e6fd39ec9a1460e48772f63c76f6f5afb441df2a977a0fdb3f618c"
+  },
+  "loader": {
+    "url": "https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/v1.4.366.tar.gz",
+    "file": "Vulkan-Loader-1.4.366.tar.gz",
+    "sha256": "d6ee019b105ddac28d564b3337b70b9af5489da6f5c0335c72fb3aae1eeff9c1"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "lkl": {
+    "description": "Linux Kernel Library fork with a native Darwin build (Linux 6.12 core)",
+    "url": "https://codeload.github.com/HuanchuanTech/lkl/tar.gz/c4d0895ead9badb52f7bbffe3d529c61c8fc9485",
+    "file": "lkl-c4d0895ead9badb52f7bbffe3d529c61c8fc9485.tar.gz",
+    "sha256": "2e19026dd7e459e052ea604940aab525226b84738495da66ec69109c0b0a3dd1"
+  },
+  "linux": {
+    "description": "Linux 7.3.8: graphics stack (DRM core, scheduler, TTM, amdgpu, dma-buf)",
+    "url": "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz",
+    "file": "linux-7.3.8.tar.xz",
+    "sha256": "92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec"
+  }
+}

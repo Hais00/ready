@@ -1,0 +1,15 @@
+build-essential
+meson
+ninja-build
+pkg-config
+python3-mako
+python3-yaml
+python3-packaging
+glslang-tools
+bison
+flex
+libelf-dev
+zlib1g-dev
+curl
+xz-utils
+ca-certificates

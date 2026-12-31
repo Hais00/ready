@@ -1,0 +1,165 @@
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 476f972..062162d 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1235,6 +1235,9 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+ NTSTATUS ThreadInit() {
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
++  if (Exception::HandlerConfig) {
++    Exception::HandlerConfig->ThreadInit();
++  }
+   const auto CPUArea = GetCPUArea();
+ 
+   static constexpr size_t EmulatorStackSize = 0x40000;
+diff --git a/Source/Windows/Common/TSOHandlerConfig.h b/Source/Windows/Common/TSOHandlerConfig.h
+index f63478d..4d2f49c 100644
+--- a/Source/Windows/Common/TSOHandlerConfig.h
++++ b/Source/Windows/Common/TSOHandlerConfig.h
+@@ -19,6 +19,8 @@ public:
+ 
+     if (TSOEnabled() && FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
+       CTX.SetHardwareTSOSupport(true);
++      HardwareTSO = true;
++      LogMan::Msg::IFmt("FEX: hardware TSO enabled");
+     }
+ 
+     uint64_t Flags = (StrictInProcessSplitLocks() ? FEX_UNALIGN_ATOMIC_STRICT_SPLIT_LOCKS : 0) |
+@@ -33,6 +35,14 @@ public:
+     return UnalignedHandlerType;
+   }
+ 
++  // The code is generated for a TSO core: every thread that runs it must be one. Linux keeps
++  // the memory model across thread creation; macOS sets it per thread.
++  void ThreadInit() const {
++    if (HardwareTSO && !FEX::Windows::UnixLib::TryEnableHardwareTSO()) {
++      LogMan::Msg::EFmt("FEX: hardware TSO unavailable on a new thread");
++    }
++  }
++
+ private:
+   FEX_CONFIG_OPT(TSOEnabled, TSOENABLED);
+   FEX_CONFIG_OPT(HalfBarrierTSOEnabled, HALFBARRIERTSOENABLED);
+@@ -40,5 +50,6 @@ private:
+   FEX_CONFIG_OPT(KernelUnalignedAtomicBackpatching, KERNELUNALIGNEDATOMICBACKPATCHING);
+ 
+   FEXCore::ArchHelpers::Arm64::UnalignedHandlerType UnalignedHandlerType {FEXCore::ArchHelpers::Arm64::UnalignedHandlerType::HalfBarrier};
++  bool HardwareTSO {};
+ };
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/UnixLib/FEXUnixLib.cpp b/Source/Windows/UnixLib/FEXUnixLib.cpp
+index d195357..5c4888c 100644
+--- a/Source/Windows/UnixLib/FEXUnixLib.cpp
++++ b/Source/Windows/UnixLib/FEXUnixLib.cpp
+@@ -4,8 +4,17 @@
+ #include <fcntl.h>
+ #include <string>
+ #include <sys/mman.h>
++#ifndef __APPLE__
+ #include <sys/prctl.h>
++#endif
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <dlfcn.h>
++#include <mach/mach.h>
++#endif
+ 
+ #include "FEXUnixLib.h"
+ 
+@@ -49,6 +58,48 @@ constexpr NTSTATUS STATUS_INTERNAL_ERROR = 0xC00000E5;
+ #define PR_GET_TPIDRRO_CPU 0x7F1DBB0
+ #endif
+ 
++#ifdef __APPLE__
++// macOS has no prctl. A thread's x86-64 compatibility mode (Mach trap
++// thread_set_x86_64_compat, allowed to processes with the
++// com.apple.developer.cross-architecture-support entitlement) puts its core in the
++// TSO memory model, as Rosetta's threads run. It applies to the calling thread only.
++// READY_FEX_HARDWARE_TSO=0 keeps FEX's software TSO (for comparisons).
++static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
++  auto Args = reinterpret_cast<const FEXUnixLib_SetHardwareTSOControlArgs*>(_Args);
++  using CompatFn = kern_return_t (*)(int);
++  static const auto Compat = reinterpret_cast<CompatFn>(dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat"));
++  const char* Setting = getenv("READY_FEX_HARDWARE_TSO");
++  if (Args->Enable && Setting && Setting[0] == '0') {
++    return STATUS_NOT_SUPPORTED;
++  }
++  if (!Compat) {
++    return Args->Enable ? STATUS_NOT_SUPPORTED : STATUS_SUCCESS;
++  }
++  const kern_return_t Result = Compat(Args->Enable ? 1 : 0);
++  if (Args->Enable) {
++    // Threads switched to TSO so far: 1, 2, 4, ... and failures, on stderr.
++    static std::atomic<unsigned> Enabled, Failed;
++    const unsigned Count = (Result == KERN_SUCCESS ? Enabled : Failed).fetch_add(1) + 1;
++    if (!(Count & (Count - 1))) {
++      fprintf(stderr, "READY_FEX hardware_tso=%s threads=%u\n", Result == KERN_SUCCESS ? "on" : "failed", Count);
++    }
++  }
++  return Result == KERN_SUCCESS ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++}
++
++// Linux-only controls: unaligned atomics in the kernel, Linux madvise advice values, VMA names.
++static NTSTATUS FEXUnixLib_SetKernelUnalignedAtomicControlHandler(void*) {
++  return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS FEXUnixLib_MadviseHandler(void*) {
++  return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS FEXUnixLib_SetVMANameHandler(void*) {
++  return STATUS_NOT_SUPPORTED;
++}
++#else
+ static NTSTATUS FEXUnixLib_SetHardwareTSOControlHandler(void* _Args) {
+   auto Args = reinterpret_cast<const FEXUnixLib_SetHardwareTSOControlArgs*>(_Args);
+   if (Args->Enable) {
+@@ -80,6 +131,8 @@ static NTSTATUS FEXUnixLib_SetVMANameHandler(void* _Args) {
+            STATUS_INTERNAL_ERROR;
+ }
+ 
++#endif
++
+ constexpr static int USER_PERMS = S_IRWXU | S_IRWXG | S_IRWXO;
+ static inline void* InitializeSHM(uint32_t MapSize, uint32_t MaxSize) {
+   void* Base {};
+@@ -105,7 +158,9 @@ static inline void* InitializeSHM(uint32_t MapSize, uint32_t MaxSize) {
+     goto err;
+   }
+ 
++#ifndef __APPLE__
+   prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, reinterpret_cast<void*>(Base), MaxSize, "FEXMem_Misc");
++#endif
+ 
+   // Allocate a small working shared space for now, grow as necessary.
+   {
+@@ -188,7 +243,11 @@ static NTSTATUS FEXUnixLib_GetPIDHandler(void* _Args) {
+ 
+ static NTSTATUS FEXUnixLib_CheckSupportsTPIDRRO_CPUHandler(void* _Args) {
+   auto Args = reinterpret_cast<FEXUnixLib_CheckSupportsTPIDRRO_CPU*>(_Args);
++#ifdef __APPLE__
++  Args->Result = 0;  // XNU keeps the CPU number elsewhere
++#else
+   Args->Result = prctl(PR_GET_TPIDRRO_CPU, 0, 0, 0, 0);
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index c0a35ae..4d6cc75 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -753,6 +753,9 @@ void BTCpuThreadInit() {
+   static constexpr size_t DefaultWow64CS {4};
+   std::scoped_lock Lock(ThreadCreationMutex);
+   FEX::Windows::InitCRTThread();
++  if (Context::HandlerConfig) {
++    Context::HandlerConfig->ThreadInit();
++  }
+   auto* Thread = CTX->CreateThread();
+ 
+   // Default segment setup.

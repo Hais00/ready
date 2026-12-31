@@ -1,0 +1,22 @@
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1826,6 +1826,19 @@
+     /// `gauge` at `value`: what an object the device holds counts itself, read after it moved.
+     pub(crate) fn set(&self, gauge: Gauge, value: u64) {
+         self.atomics.gauges[gauge].store(value, Relaxed);
++    }
++
++    /// A lock-free snapshot of the recording counts used by Ready's sampled frame diagnostics:
++    /// terminal blit barriers folded, previous buffer sets reused, buffer sets written, and
++    /// bound dispatches, in that order. Individual counters can advance between loads.
++    pub fn ready_frame_costs(&self) -> [u64; 4] {
++        [
++            Metric::TerminalBlitBarriersFolded,
++            Metric::BufferSetsPrevious,
++            Metric::BufferSetsWritten,
++            Metric::BoundDispatches,
++        ]
++        .map(|metric| self.atomics.counts[metric].load(Relaxed))
+     }
+ 
+     /// No Metal counterpart: the cumulative counts since the device was made.

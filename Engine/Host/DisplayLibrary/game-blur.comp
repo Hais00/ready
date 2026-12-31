@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 440
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, binding = 0) uniform Filter {
+    vec2 sampleStep;
+} uniforms;
+layout(binding = 1) uniform sampler2D sourceImage;
+layout(rgba8, binding = 2) writeonly uniform image2D destination;
+
+void main()
+{
+    ivec2 extent = imageSize(destination);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, extent)))
+        return;
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(extent);
+    if (all(equal(uniforms.sampleStep, vec2(0.0)))) {
+        // Prefilter fine detail before reducing the live frame. Sampling
+        // only its center makes small, moving features shimmer at 4K.
+        vec2 step = 0.25 / vec2(extent);
+        vec2 crossStep = vec2(step.x, -step.y);
+        vec4 average = textureLod(sourceImage, uv - step, 0.0) + textureLod(sourceImage, uv + step, 0.0)
+                     + textureLod(sourceImage, uv - crossStep, 0.0) + textureLod(sourceImage, uv + crossStep, 0.0);
+        imageStore(destination, pixel, average * 0.25);
+        return;
+    }
+
+    // Sigma 8, truncated at three sigma. Adjacent texels are paired into
+    // a bilinear sample, with no gaps in the Gaussian kernel.
+    const vec2 taps[12] = vec2[12](
+        vec2(1.4941408932, 0.0980269620), vec2(3.4863315314, 0.0906877868),
+        vec2(5.4785288375, 0.0788341890), vec2(7.4707366066, 0.0643936182),
+        vec2(9.4629586132, 0.0494234786), vec2(11.4551986043, 0.0356439502),
+        vec2(13.4474602919, 0.0241546147), vec2(15.4397473464, 0.0153806911),
+        vec2(17.4320633892, 0.0092026449), vec2(19.4244119867, 0.0051738061),
+        vec2(21.4167966432, 0.0027331774), vec2(23.4092207951, 0.0013567042)
+    );
+    vec4 result = textureLod(sourceImage, uv, 0.0) * 0.0499767536;
+    for (int i = 0; i < 12; ++i) {
+        vec2 offset = taps[i].x * uniforms.sampleStep;
+        result += taps[i].y * (textureLod(sourceImage, uv - offset, 0.0) +
+                               textureLod(sourceImage, uv + offset, 0.0));
+    }
+    imageStore(destination, pixel, result);
+}

@@ -1,0 +1,124 @@
+--- a/docs/envvars.rst
++++ b/docs/envvars.rst
+@@ -1623,6 +1623,8 @@
+       enable wave32 for vertex/tess/geometry shaders (GFX10+)
+    ``localbos``
+       enable local BOs
++   ``ncl2``
++      barriers that invalidate L2 leave command buffers alone (GFX9, might be useful when they are in GTT)
+    ``lowlatencydec``
+       Enable low latency decoding
+    ``lowlatencyenc``
+--- a/src/amd/common/ac_barrier.c
++++ b/src/amd/common/ac_barrier.c
+@@ -468,6 +468,9 @@
+          if (flags & AC_BARRIER_INV_L2) {
+             /* Writeback and invalidate everything in L2. */
+             tc_flags = EVENT_TC_ACTION_ENA | EVENT_TC_WB_ACTION_ENA;
++
++            if (gfx_level == GFX9 && state->inv_l2_nc_only)
++               tc_flags |= EVENT_TC_NC_ACTION_ENA;
+ 
+             /* Clear the flags. */
+             flags &= ~(AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2);
+@@ -509,7 +512,20 @@
+     */
+    unsigned engine = flags & AC_BARRIER_PFP_SYNC_ME ? V_581A_PREFETCH_PARSER : V_581A_MICRO_ENGINE;
+ 
+-   if (flags & AC_BARRIER_INV_L2 || (gfx_level <= GFX7 && flags & AC_BARRIER_WB_L2)) {
++   if (gfx_level == GFX9 && flags & AC_BARRIER_INV_L2 && state->inv_l2_nc_only) {
++      /* See the list of allowed combinations above: L1 can't be invalidated by the same packet,
++       * which would do nothing at all. L2 first, so that L1 can't be refilled from old lines.
++       */
++      ac_emit_cp_acquire_mem(cs, gfx_level, ip_type, V_581A_MICRO_ENGINE,
++                             S_0085F0_TC_ACTION_ENA(1) | S_0301F0_TC_WB_ACTION_ENA(1) |
++                             S_0301F0_TC_NC_ACTION_ENA(1),
++                             context_roll, rgp_flush_bits);
++      ac_emit_cp_acquire_mem(cs, gfx_level, ip_type, engine,
++                             cp_coher_cntl | S_0085F0_TCL1_ACTION_ENA(1),
++                             context_roll, rgp_flush_bits);
++
++      *rgp_flush_bits |= AC_RGP_FLUSH_INVAL_L2 | AC_RGP_FLUSH_INVAL_VMEM_L0;
++   } else if (flags & AC_BARRIER_INV_L2 || (gfx_level <= GFX7 && flags & AC_BARRIER_WB_L2)) {
+       /* Invalidate L1 & L2. WB must be set on GFX8+ when TC_ACTION is set. */
+       ac_emit_cp_acquire_mem(cs, gfx_level, ip_type, engine,
+                              cp_coher_cntl | S_0085F0_TC_ACTION_ENA(1) | S_0085F0_TCL1_ACTION_ENA(1) |
+--- a/src/amd/common/ac_barrier.h
++++ b/src/amd/common/ac_barrier.h
+@@ -105,6 +105,12 @@
+    uint64_t wait_mem_va;
+    uint32_t *wait_mem_number;
+    uint64_t eop_bug_va;
++
++   /* GFX9: limit AC_BARRIER_INV_L2 to the lines with MTYPE == NC. Correct when everything that is
++    * read or written through L2 is mapped with it. What is mapped with another MTYPE and is only
++    * read by the CP, such as command buffers, is then left alone.
++    */
++   bool inv_l2_nc_only;
+ };
+ 
+ void
+--- a/src/amd/vulkan/radv_cmd_buffer.h
++++ b/src/amd/vulkan/radv_cmd_buffer.h
+@@ -451,6 +451,9 @@
+ 
+    enum amd_ip_type hw_ip;
+ 
++   /* See ac_barrier_state. */
++   bool inv_l2_nc_only;
++
+    struct ac_buffered_sh_regs buffered_sh_regs;
+ };
+ 
+--- a/src/amd/vulkan/radv_cs.c
++++ b/src/amd/vulkan/radv_cs.c
+@@ -47,6 +47,7 @@
+       .wait_mem_va = flush_va,
+       .wait_mem_number = flush_cnt,
+       .eop_bug_va = eop_bug_va,
++      .inv_l2_nc_only = cs->inv_l2_nc_only,
+    };
+ 
+    radeon_check_space(ws, cs->b, 128);
+@@ -58,10 +59,21 @@
+ radv_init_cmd_stream(const struct radv_device *device, struct radv_cmd_stream *cs, const enum amd_ip_type ip_type)
+ {
+    const struct radv_physical_device *pdev = radv_device_physical(device);
++   const struct radv_instance *instance = radv_physical_device_instance(pdev);
+ 
+    cs->buffered_sh_regs.num = 0;
+    cs->hw_ip = ip_type;
+ 
++   /* RADV_PERFTEST=ncl2
++    *
++    * On GFX9 every buffer is mapped with MTYPE_NC, or with MTYPE_UC when it bypasses L2 (RADEON_FLAG_GL2_BYPASS).
++    * The CP fetches command buffers through L2 with MTYPE_UC. When they are in GTT, a barrier that invalidates all of
++    * L2 also waits for the part of the command buffer that is on its way over PCIe, with the pipeline idle.
++    * Limited to MTYPE_NC it doesn't. Only for graphics queues: compute queues were not measured.
++    */
++   cs->inv_l2_nc_only =
++      pdev->info.gfx_level == GFX9 && ip_type == AMD_IP_GFX && instance->perftest_flags & RADV_PERFTEST_NC_L2;
++
+    ac_init_tracked_regs(&cs->tracked_regs, &pdev->info, false);
+ }
+ 
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -140,6 +140,7 @@
+    {"lowlatencydec", RADV_PERFTEST_LOWLATENCYDEC},
+    {"lowlatencyenc", RADV_PERFTEST_LOWLATENCYENC},
+    {"eopvram", RADV_PERFTEST_EOP_VRAM},
++   {"ncl2", RADV_PERFTEST_NC_L2},
+    {NULL, 0},
+ };
+ 
+--- a/src/amd/vulkan/radv_instance.h
++++ b/src/amd/vulkan/radv_instance.h
+@@ -119,6 +119,7 @@
+    RADV_PERFTEST_LOWLATENCYDEC = 1u << 13,
+    RADV_PERFTEST_LOWLATENCYENC = 1u << 14,
+    RADV_PERFTEST_EOP_VRAM = 1u << 15,
++   RADV_PERFTEST_NC_L2 = 1u << 16,
+ };
+ 
+ enum {

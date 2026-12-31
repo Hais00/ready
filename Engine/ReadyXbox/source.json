@@ -1,0 +1,24 @@
+{
+  "ready_xbox": {
+    "repository": "https://github.com/Hais00/ready-xbox-auth",
+    "branch": "ready/xbox-auth",
+    "commit": "fe2ecb740b597a1a7bfcfe26c3db5390df2a570c",
+    "source_url": "https://codeload.github.com/Hais00/ready-xbox-auth/tar.gz/fe2ecb740b597a1a7bfcfe26c3db5390df2a570c",
+    "sha256": "c6b08e915835a5051d644d57b4948cd85e34acee8c91e373d90bdf0c99ca8e7c",
+    "license": "GPL-3.0-only",
+    "reference": "Microsoft and Xbox sign-in engine: C++ core, C API, framework, Swift binding and tests"
+  },
+  "xodus": {
+    "repository": "https://github.com/xodus-gaming/xodus",
+    "commit": "75c6fe755b245cfdb31086697c0d188e855c969a",
+    "license": "GPL-3.0",
+    "reference": "Upstream of the fork. Its PROVENANCE.md lists the ported files and the changes"
+  },
+  "nlohmann_json": {
+    "repository": "https://github.com/nlohmann/json",
+    "ref": "v3.11.3",
+    "source_url": "https://codeload.github.com/nlohmann/json/tar.gz/v3.11.3",
+    "sha256": "0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406",
+    "license": "MIT"
+  }
+}

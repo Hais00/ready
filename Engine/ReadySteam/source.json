@@ -1,0 +1,110 @@
+{
+  "description": "Pinned upstream source tarballs and SHA-256 checksums for ReadySteam (built offline with zero Homebrew dependencies).",
+  "sources": [
+    {
+      "name": "steamkit",
+      "version": "3.5.1-Alpha.1",
+      "license": "LGPL-2.1-only",
+      "url": "https://codeload.github.com/SteamRE/SteamKit/tar.gz/3.5.1-Alpha.1",
+      "filename": "SteamKit-3.5.1-Alpha.1.tar.gz",
+      "sha256": "6782a48ac96b21835783bab97023e0f7acfabb5f79daba10d96289cfa3c4cd53",
+      "role": "reference_and_proto",
+      "notes": "Matches sources.lock.json. Resources/Protobufs submodule commit is 89b77382edac5f747bfc196c2edf8996a7fe92bc."
+    },
+    {
+      "name": "steamtracking-protobufs",
+      "version": "89b77382edac5f747bfc196c2edf8996a7fe92bc",
+      "license": "Unlicense",
+      "url": "https://codeload.github.com/SteamTracking/Protobufs/tar.gz/89b77382edac5f747bfc196c2edf8996a7fe92bc",
+      "filename": "SteamTracking-Protobufs-89b77382edac5f747bfc196c2edf8996a7fe92bc.tar.gz",
+      "sha256": "afdab03964319255c5cfb7dc3dc2f344f77058cdba3aa9639a35d22f70873289",
+      "role": "proto",
+      "notes": "Exact Resources/Protobufs git submodule revision pinned by SteamKit 3.5.1-Alpha.1."
+    },
+    {
+      "name": "abseil-cpp",
+      "version": "20250127.2",
+      "license": "Apache-2.0",
+      "url": "https://github.com/abseil/abseil-cpp/releases/download/20250127.2/abseil-cpp-20250127.2.tar.gz",
+      "filename": "abseil-cpp-20250127.2.tar.gz",
+      "sha256": "f5a67394128fb4d9a18124820026014591942d9c882d9055d4d2412b13bf1c91",
+      "role": "host_and_target"
+    },
+    {
+      "name": "protobuf",
+      "version": "v29.3",
+      "license": "BSD-3-Clause",
+      "url": "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protobuf-29.3.tar.gz",
+      "filename": "protobuf-29.3.tar.gz",
+      "sha256": "008a11cc56f9b96679b4c285fd05f46d317d685be3ab524b2a310be0fbad987e",
+      "role": "host_and_target",
+      "windowsPatch": "Tools/patches/protobuf-29.3-mingw.patch",
+      "windowsPatchSHA256": "523f96ef4453274c5aaeb896b6c835eab2cca59932f20852ffe347edb3fc159e",
+      "notes": "Bundles utf8_range under third_party/utf8_range/. On the Windows target only, use portable descriptor initialization for PE/COFF."
+    },
+    {
+      "name": "openssl",
+      "version": "3.4.8",
+      "license": "Apache-2.0",
+      "url": "https://github.com/openssl/openssl/releases/download/openssl-3.4.8/openssl-3.4.8.tar.gz",
+      "filename": "openssl-3.4.8.tar.gz",
+      "sha256": "9de9ce2f29e584044ae07ab93fc601637be01fdc91d109c5a655ec7419e6022b",
+      "role": "target"
+    },
+    {
+      "name": "ixwebsocket",
+      "version": "v11.4.6",
+      "license": "BSD-3-Clause",
+      "url": "https://codeload.github.com/machinezone/IXWebSocket/tar.gz/v11.4.6",
+      "filename": "IXWebSocket-11.4.6.tar.gz",
+      "sha256": "c024334f8e45980836c67008979a884d6dcc5ef067dd2eb1fa7241f4c17ddc32",
+      "role": "target"
+    },
+    {
+      "name": "libcurl",
+      "version": "8.12.1",
+      "license": "curl",
+      "url": "https://github.com/curl/curl/releases/download/curl-8_12_1/curl-8.12.1.tar.gz",
+      "filename": "curl-8.12.1.tar.gz",
+      "sha256": "7b40ea64947e0b440716a4d7f0b7aa56230a5341c8377d7b609649d4aea8dbcf",
+      "role": "target"
+    },
+    {
+      "name": "zlib",
+      "version": "1.3.1",
+      "license": "Zlib",
+      "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+      "filename": "zlib-1.3.1.tar.gz",
+      "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
+      "role": "target_non_darwin",
+      "notes": "Windows and Linux targets build zlib 1.3.1 from source; Darwin targets link system libz.tbd."
+    },
+    {
+      "name": "zstd",
+      "version": "v1.5.7",
+      "license": "BSD-3-Clause",
+      "url": "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz",
+      "filename": "zstd-1.5.7.tar.gz",
+      "sha256": "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+      "role": "target"
+    },
+    {
+      "name": "nlohmann_json",
+      "version": "v3.11.3",
+      "license": "MIT",
+      "url": "https://codeload.github.com/nlohmann/json/tar.gz/v3.11.3",
+      "filename": "nlohmann-json-3.11.3.tar.gz",
+      "sha256": "0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406",
+      "role": "header_only"
+    },
+    {
+      "name": "doctest",
+      "version": "v2.4.11",
+      "license": "MIT",
+      "url": "https://codeload.github.com/doctest/doctest/tar.gz/v2.4.11",
+      "filename": "doctest-2.4.11.tar.gz",
+      "sha256": "632ed2c05a7f53fa961381497bf8069093f0d6628c5f26286161fbd32a560186",
+      "role": "header_only_test"
+    }
+  ]
+}

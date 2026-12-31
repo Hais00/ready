@@ -1,0 +1,20 @@
+{
+  "glslang": {
+    "url": "https://github.com/KhronosGroup/glslang",
+    "revision": "e1b562a8bed273a02f30b59b66a5d499793cede5",
+    "sha256": "907174a24713c6202c146f164bf81783f1fbc79c8cb821a30f18f159eb980312",
+    "license": "BSD and component terms in glslang.txt"
+  },
+  "spirv-tools": {
+    "url": "https://github.com/KhronosGroup/SPIRV-Tools",
+    "revision": "ef96ed763b43b59b33b31b362f09a02b729fa1c9",
+    "sha256": "82c62146083fd558735a3171cf97cfc47903ca7d368482e87f94bd44883c0f00",
+    "license": "Apache-2.0"
+  },
+  "spirv-headers": {
+    "url": "https://github.com/KhronosGroup/SPIRV-Headers",
+    "revision": "496543121ce6419f23d6fa5d7194ba66c36212d2",
+    "sha256": "a9bb9c48713245eacf97cc539b6f1d45405a92d8813f8b82e635f0a085ee9898",
+    "license": "MIT and per-file terms in spirv-headers.txt"
+  }
+}

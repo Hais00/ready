@@ -1,0 +1,2209 @@
+diff --git a/crates/metal2vulkan-runtime/src/arrays.rs b/crates/metal2vulkan-runtime/src/arrays.rs
+index 0d641b3..13d5484 100644
+--- a/crates/metal2vulkan-runtime/src/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/arrays.rs
+@@ -44,8 +44,9 @@
+ //! are chosen on the guest's side and reproduce in replay.
+ 
+ use crate::bound::Size;
++use crate::descriptor_buffer::{Buffers, Layouts, Props, SET_1, SET_2};
+ use crate::counters::{Counters, Gauge, Metric, Part};
+-use crate::device::lock;
++use crate::device::{lock, Core};
+ use crate::error::{Error, Limit, Refusal};
+ use crate::floor::{
+     BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, PLANE_ELEMENTS, SAMPLERS, SAMPLER_ARRAYS,
+@@ -54,6 +55,7 @@ use crate::floor::{
+ use crate::index_tables::{IndexTable, IndexTables};
+ use crate::Device;
+ use ash::vk;
++use ash::vk::Handle;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::metal::resource_word::{HandleLevels, TexelSwizzle};
+ use metal2vulkan::pipeline::{INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, SECOND_PLANE_SET};
+@@ -456,6 +458,10 @@ pub(crate) struct Arrays {
+     pub(crate) compare: vk::Sampler,
+     /// Optional fetch-tail elements past [`SAMPLED_ELEMENTS`] in set 1's sampled-texture array.
+     pub(crate) fetch_elements: u32,
++    /// Where the device keeps sets 1 and 2 in a descriptor buffer (`crate::descriptor_buffer`),
++    /// that buffer: no pool or set is made, [`set`](Self::set) and set 2's are names alone, and
++    /// each write of an element goes to the buffer.
++    buffers: Option<Box<Buffers>>,
+     pub(crate) grants: Mutex<Grants>,
+     /// The tables by the index of a texture's resource ID, whose entries are written under the
+     /// grants' lock.
+@@ -481,24 +487,76 @@ impl Arrays {
+     /// layout, the second-plane array's, and no set of it. With `inputs`, it makes set 3's layout,
+     /// the input attachments', and an empty set 2 layout where it makes no set 2 layout.
+     ///
++    /// With `descriptors`, sets 1 and 2 lie in a descriptor buffer where the device's limits hold
++    /// them there (`crate::descriptor_buffer`): the layouts are a descriptor buffer's, no pool or
++    /// set is made, and the caller makes the buffer and writes it
++    /// ([`make_store`](Self::make_store)) once the device is whole. In sets elsewhere.
++    ///
+     /// # Safety
+     ///
+     /// `device` is live and was made with the floor's features, `nullDescriptor` and the
+     /// update-after-bind features among them, and with `planes` its limits hold the second-plane
+-    /// array beside set 1's.
++    /// array beside set 1's; with `descriptors`, `VK_EXT_descriptor_buffer` is enabled on it and
++    /// no set 3 is asked for.
+     pub(crate) unsafe fn new(
+         device: &ash::Device,
+         counters: &Counters,
+         args: (u32, bool, u32, u32),
++        descriptors: Option<(ash::ext::descriptor_buffer::Device, Props)>,
+     ) -> Result<Arrays, Error> {
+-        let mut made = Made::default();
+-        // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
+-        let arrays = unsafe { made.make(device, counters, args) };
+-        if arrays.is_err() {
+-            // SAFETY: nothing else holds what was made.
+-            unsafe { made.destroy(device, counters) };
++        let make = |descriptors| {
++            let mut made = Made::default();
++            // SAFETY: the caller's contract; what was made is destroyed where a later step
++            // fails.
++            let arrays = unsafe { made.make(device, counters, args, descriptors) };
++            if arrays.is_err() {
++                // SAFETY: nothing else holds what was made.
++                unsafe { made.destroy(device, counters) };
++            }
++            arrays
++        };
++        if descriptors.is_some() {
++            match make(descriptors) {
++                Err(Error::BelowFloor(_)) => {}
++                made => return made,
++            }
+         }
+-        arrays
++        make(None)
++    }
++
++    /// The descriptor buffers, where the device keeps sets 1 and 2 in one.
++    pub(crate) fn buffers(&self) -> Option<&Buffers> {
++        self.buffers.as_deref()
++    }
++
++    /// On a device that keeps them in a descriptor buffer, makes that buffer and writes every
++    /// element of sets 1 and 2 its default there, as [`new`](Self::new) and
++    /// [`make_plane_set`] write them in sets.
++    ///
++    /// Err: what [`Buffers::make_store`] returns.
++    pub(crate) fn make_store(&self, core: &Core) -> Result<(), Error> {
++        let Some(buffers) = self.buffers() else {
++            return Ok(());
++        };
++        buffers.make_store(core)?;
++        core.counters.rise(Gauge::DescriptorBuffer);
++        // SAFETY: the elements are of the buffer's layouts, each sampler the device's, and
++        // nothing reads the buffer yet.
++        unsafe {
++            fill(
++                |writes| buffers.write(writes),
++                self.set,
++                self.plain,
++                self.compare,
++                self.fetch_elements,
++            );
++            if self.planes_layout.is_some() {
++                let nulls = plane_nulls();
++                let set = vk::DescriptorSet::from_raw(SET_2);
++                buffers.write(&[write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)]);
++            }
++        }
++        Ok(())
+     }
+ 
+     /// Set 1, which each command buffer binds once, before its first pipeline.
+@@ -571,8 +629,15 @@ impl Arrays {
+             return Ok(None);
+         };
+         let made = self.planes.ensure(|| {
+-            // SAFETY: the caller's contract; the layout is the device's.
+-            let made = unsafe { make_plane_set(device, layout) }?;
++            let made = match self.buffers {
++                // Its elements lie in the buffer, written null with it.
++                Some(_) => (
++                    vk::DescriptorPool::null(),
++                    vk::DescriptorSet::from_raw(SET_2),
++                ),
++                // SAFETY: the caller's contract; the layout is the device's.
++                None => unsafe { make_plane_set(device, layout) }?,
++            };
+             counters.rise(Gauge::SecondPlaneSets);
+             Ok(made)
+         });
+@@ -907,7 +972,12 @@ impl Arrays {
+         self.record(writes);
+         // SAFETY: the caller's contract; no shader reads a null element, and only this call, under
+         // the grants' lock, writes it.
+-        unsafe { device.update_descriptor_sets(writes, &[]) };
++        unsafe {
++            match self.buffers() {
++                Some(buffers) => buffers.write(writes),
++                None => device.update_descriptor_sets(writes, &[]),
++            }
++        };
+     }
+ 
+     /// For the device tests: keeps `writes`, a call of [`Arrays::update`], in [`Arrays::calls`],
+@@ -1414,6 +1484,9 @@ impl Arrays {
+             }
+             made.destroy(device, counters);
+         }
++        if self.buffers.is_some() {
++            counters.fall(Gauge::DescriptorBuffer);
++        }
+     }
+ }
+ 
+@@ -1440,9 +1513,21 @@ impl Made {
+         device: &ash::Device,
+         counters: &Counters,
+         (buffers, planes, inputs, mut fetch_elements): (u32, bool, u32, u32),
++        descriptors: Option<(ash::ext::descriptor_buffer::Device, Props)>,
+     ) -> Result<Arrays, Error> {
+         let bindings = buffer_bindings(buffers);
+-        let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
++        // In a descriptor buffer every set layout of a pipeline layout is its own kind, and none
++        // is updated after bind.
++        let (kind, updates) = match descriptors {
++            Some(_) => (
++                vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT,
++                Updates::Buffer,
++            ),
++            None => (vk::DescriptorSetLayoutCreateFlags::empty(), Updates::Late),
++        };
++        let first = vk::DescriptorSetLayoutCreateInfo::default()
++            .flags(kind)
++            .bindings(&bindings);
+         // SAFETY: the device is live.
+         unsafe { supported(device, &first, 0) }?;
+         // SAFETY: the device is live.
+@@ -1454,7 +1539,9 @@ impl Made {
+                 let bindings: Vec<_> = (bindings.iter().copied())
+                     .filter(|binding| binding.binding % KERNEL_BUFFER_BINDINGS < slots)
+                     .collect();
+-                let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
++                let info = vk::DescriptorSetLayoutCreateInfo::default()
++                    .flags(kind)
++                    .bindings(&bindings);
+                 // SAFETY: the device is live, and it supports the layout these bindings are of.
+                 let layout = unsafe { device.create_descriptor_set_layout(&info, None) }
+                     .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
+@@ -1464,7 +1551,7 @@ impl Made {
+         // SAFETY: the device is live, with the update-after-bind features of each binding's type
+         // (the floor's). Fall back to no fetch tail if layout support refuses the extra slots.
+         let make_layout = |fetch| {
+-            with_arrays_layout(layout_counts(fetch), |info| unsafe {
++            arrays_layout(layout_counts(fetch), updates, |info| unsafe {
+                 supported(device, info, 1)?;
+                 device
+                     .create_descriptor_set_layout(info, None)
+@@ -1485,7 +1572,7 @@ impl Made {
+             // SAFETY: the device is live, with the sampled-image update-after-bind feature (the
+             // floor's).
+             self.planes_layout = unsafe {
+-                with_planes_layout(|info| match supported(device, info, SECOND_PLANE_SET) {
++                planes_layout(updates, |info| match supported(device, info, SECOND_PLANE_SET) {
+                     Ok(()) => (device.create_descriptor_set_layout(info, None))
+                         .map(Some)
+                         .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
+@@ -1524,27 +1611,60 @@ impl Made {
+                 }
+             }
+         }
+-        // Each binding's elements: Vulkan adds up the sizes of one type.
+         let counts = layout_counts(fetch_elements);
+-        let sizes: [_; 7] = std::array::from_fn(|index| vk::DescriptorPoolSize {
+-            ty: BINDINGS[index].1,
+-            descriptor_count: counts[index],
+-        });
+-        let info = vk::DescriptorPoolCreateInfo::default()
+-            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+-            .max_sets(1)
+-            .pool_sizes(&sizes);
+-        // SAFETY: the device is live.
+-        let pool = unsafe { device.create_descriptor_pool(&info, None) }
+-            .map_err(Error::vulkan("vkCreateDescriptorPool"))?;
+-        self.pool = Some(pool);
+-        let layouts = [layout];
+-        let info = vk::DescriptorSetAllocateInfo::default()
+-            .descriptor_pool(pool)
+-            .set_layouts(&layouts);
+-        // SAFETY: the pool is the device's, sized for one set of this layout.
+-        let set = unsafe { device.allocate_descriptor_sets(&info) }
+-            .map_err(Error::vulkan("vkAllocateDescriptorSets"))?[0];
++        let buffered = match descriptors {
++            Some((fns, props)) => {
++                let layouts = Layouts {
++                    buffers: std::array::from_fn(|size| match self.smaller.get(size) {
++                        _ if buffers == 0 => None,
++                        Some(&smaller) => smaller,
++                        None => Some(first),
++                    }),
++                    bindings: buffers,
++                    arrays: layout,
++                    counts,
++                    planes: self.planes_layout,
++                };
++                // SAFETY: the layouts are descriptor-buffer layouts of the device, made of these
++                // bindings and counts, and the extension is enabled.
++                let buffered = unsafe { Buffers::new(fns, props, &layouts) };
++                Some(Box::new(buffered.ok_or_else(|| {
++                    Error::BelowFloor(BelowFloor {
++                        missing: vec![Missing::SetLayout { set: 1 }],
++                    })
++                })?))
++            }
++            None => None,
++        };
++        let (pool, set) = match buffered {
++            Some(_) => (
++                vk::DescriptorPool::null(),
++                vk::DescriptorSet::from_raw(SET_1),
++            ),
++            None => {
++                // Each binding's elements: Vulkan adds up the sizes of one type.
++                let sizes: [_; 7] = std::array::from_fn(|index| vk::DescriptorPoolSize {
++                    ty: BINDINGS[index].1,
++                    descriptor_count: counts[index],
++                });
++                let info = vk::DescriptorPoolCreateInfo::default()
++                    .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
++                    .max_sets(1)
++                    .pool_sizes(&sizes);
++                // SAFETY: the device is live.
++                let pool = unsafe { device.create_descriptor_pool(&info, None) }
++                    .map_err(Error::vulkan("vkCreateDescriptorPool"))?;
++                self.pool = Some(pool);
++                let layouts = [layout];
++                let info = vk::DescriptorSetAllocateInfo::default()
++                    .descriptor_pool(pool)
++                    .set_layouts(&layouts);
++                // SAFETY: the pool is the device's, sized for one set of this layout.
++                let set = unsafe { device.allocate_descriptor_sets(&info) }
++                    .map_err(Error::vulkan("vkAllocateDescriptorSets"))?[0];
++                (pool, set)
++            }
++        };
+         let default = |compare: bool| {
+             let info = vk::SamplerCreateInfo::default()
+                 .mag_filter(vk::Filter::NEAREST)
+@@ -1566,8 +1686,15 @@ impl Made {
+         self.plain = Some(plain);
+         let compare = default(true)?;
+         self.compare = Some(compare);
+-        // SAFETY: the set is the device's and no command buffer uses it yet.
+-        unsafe { fill(device, set, plain, compare, fetch_elements) };
++        if buffered.is_none() {
++            // SAFETY: the set is the device's and no command buffer uses it yet.
++            unsafe {
++                let update = |writes: &[vk::WriteDescriptorSet<'_>]| {
++                    device.update_descriptor_sets(writes, &[]);
++                };
++                fill(update, set, plain, compare, fetch_elements);
++            }
++        }
+         let mut grants = Grants::new();
+         grants.fetches = (SAMPLED_ELEMENTS..SAMPLED_ELEMENTS + fetch_elements)
+             .rev()
+@@ -1584,6 +1711,7 @@ impl Made {
+             plain,
+             compare,
+             fetch_elements,
++            buffers: buffered,
+             grants: Mutex::new(grants),
+             tables: IndexTables::default(),
+             samplers: Mutex::new(
+@@ -1649,9 +1777,30 @@ pub(crate) fn buffer_bindings(count: u32) -> Vec<vk::DescriptorSetLayoutBinding<
+ }
+ 
+ /// Runs `f` with set 1's layout, `counts` elements in each binding of [`BINDINGS`].
++#[cfg(test)]
+ pub(crate) fn with_arrays_layout<R>(
+     counts: [u32; 7],
+     f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
++) -> R {
++    arrays_layout(counts, Updates::Late, f)
++}
++
++/// How a layout's elements are written.
++#[derive(Clone, Copy)]
++enum Updates {
++    /// Updated after bind, also while work that uses the set is pending.
++    Late,
++    /// Written before the set's first use.
++    Written,
++    /// In a descriptor buffer, which the host writes at any time.
++    Buffer,
++}
++
++/// [`with_arrays_layout`], its elements written as `updates` says.
++fn arrays_layout<R>(
++    counts: [u32; 7],
++    updates: Updates,
++    f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
+ ) -> R {
+     let bindings: [_; 7] = std::array::from_fn(|index| {
+         let (binding, ty, _) = BINDINGS[index];
+@@ -1661,24 +1810,24 @@ pub(crate) fn with_arrays_layout<R>(
+             .descriptor_count(counts[index])
+             .stage_flags(vk::ShaderStageFlags::ALL)
+     });
+-    with_partial_layout(&bindings, true, f)
++    with_partial_layout(&bindings, updates, f)
+ }
+ 
+-/// Runs `f` with the layout of `bindings`, each partially bound, and, where `late`, updated after
+-/// bind, also while work that uses the set is pending.
++/// Runs `f` with the layout of `bindings`, each partially bound, written as `updates` says.
+ fn with_partial_layout<R>(
+     bindings: &[vk::DescriptorSetLayoutBinding],
+-    late: bool,
++    updates: Updates,
+     f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
+ ) -> R {
+     use vk::DescriptorBindingFlags as B;
+     use vk::DescriptorSetLayoutCreateFlags as L;
+-    let (updates, flags) = match late {
+-        true => (
++    let (updates, flags) = match updates {
++        Updates::Late => (
+             B::UPDATE_AFTER_BIND | B::UPDATE_UNUSED_WHILE_PENDING,
+             L::UPDATE_AFTER_BIND_POOL,
+         ),
+-        false => (B::empty(), L::empty()),
++        Updates::Written => (B::empty(), L::empty()),
++        Updates::Buffer => (B::empty(), L::DESCRIPTOR_BUFFER_EXT),
+     };
+     let each = vec![B::PARTIALLY_BOUND | updates; bindings.len()];
+     let mut binding_flags =
+@@ -1716,13 +1865,22 @@ pub(crate) unsafe fn supported(
+ /// Runs `f` with set 2's layout, the second-plane array's: binding 0, [`PLANE_ELEMENTS`] sampled images
+ /// at every stage, partially bound and updated after bind, also while work that uses the set is
+ /// pending, as set 1's arrays are.
++#[cfg(test)]
+ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
++    planes_layout(Updates::Late, f)
++}
++
++/// [`with_planes_layout`], its elements written as `updates` says.
++fn planes_layout<R>(
++    updates: Updates,
++    f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
++) -> R {
+     let bindings = [vk::DescriptorSetLayoutBinding::default()
+         .binding(0)
+         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+         .descriptor_count(PLANE_ELEMENTS)
+         .stage_flags(vk::ShaderStageFlags::ALL)];
+-    with_partial_layout(&bindings, true, f)
++    with_partial_layout(&bindings, updates, f)
+ }
+ 
+ /// Runs `f` with set 3's layout, the input attachments' ([`INPUT_ATTACHMENT_SET`]): binding `c`
+@@ -1745,7 +1903,7 @@ pub(crate) fn with_inputs_layout<R>(
+                 .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+         })
+         .collect();
+-    with_partial_layout(&bindings, false, f)
++    with_partial_layout(&bindings, Updates::Written, f)
+ }
+ 
+ /// Set 2's pool and its one set, of `layout` ([`with_planes_layout`]), every element written a
+@@ -1787,12 +1945,7 @@ pub(crate) unsafe fn make_plane_set(
+             });
+         }
+     };
+-    let nulls = vec![
+-        vk::DescriptorImageInfo::default()
+-            .image_view(NULL_SAMPLED.0)
+-            .image_layout(NULL_SAMPLED.1);
+-        PLANE_ELEMENTS as usize
+-    ];
++    let nulls = plane_nulls();
+     let writes = [write(set, 0, vk::DescriptorType::SAMPLED_IMAGE, &nulls)];
+     // SAFETY: the set is new and no command buffer uses it; a null image view is a null
+     // descriptor under `nullDescriptor`.
+@@ -1821,17 +1974,17 @@ pub(crate) fn layout_counts(fetch: u32) -> [u32; 7] {
+     counts
+ }
+ 
+-/// Writes every element of `set` its default: a null descriptor in each texture and texel-buffer
++/// Writes every element of `set`, through `update`, its default: a null descriptor in each texture and texel-buffer
+ /// array, the sampled-texture array's second elements and the storage-texture array's level
+ /// elements among them, `plain` in the plain and integer-texture sampler arrays and `compare` in
+ /// the comparison array.
+ ///
+ /// # Safety
+ ///
+-/// `set` is set 1 of `device`, `nullDescriptor` is enabled, and no other thread writes an element
+-/// of it meanwhile.
++/// `set` is set 1 as `update` writes it, `nullDescriptor` is enabled, and no other thread writes
++/// an element of it meanwhile.
+ unsafe fn fill(
+-    device: &ash::Device,
++    update: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
+     set: vk::DescriptorSet,
+     plain: vk::Sampler,
+     compare: vk::Sampler,
+@@ -1897,7 +2050,15 @@ unsafe fn fill(
+     ];
+     // SAFETY: the caller's contract; a null image or buffer view is a null descriptor under
+     // `nullDescriptor`, and each sampler is the device's.
+-    unsafe { device.update_descriptor_sets(&writes, &[]) };
++    update(&writes);
++}
++
++/// Set 2's elements as it is made: every one a null descriptor.
++fn plane_nulls() -> Vec<vk::DescriptorImageInfo> {
++    let null = vk::DescriptorImageInfo::default()
++        .image_view(NULL_SAMPLED.0)
++        .image_layout(NULL_SAMPLED.1);
++    vec![null; PLANE_ELEMENTS as usize]
+ }
+ 
+ /// The write of `views` into texel-buffer `binding` of `set`, from its first element.
+diff --git a/crates/metal2vulkan-runtime/src/bound.rs b/crates/metal2vulkan-runtime/src/bound.rs
+index c8df9ba..097a771 100644
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -168,14 +168,15 @@ pub(crate) const MOST_FREE: usize = 64;
+ pub(crate) const RUN_SETS: u32 = 32;
+ 
+ /// One binding's descriptor: the `VkBuffer`, the offset of the descriptor's first byte in it, its
+-/// range, and whether it is a uniform buffer, at binding [`KERNEL_BUFFER_BINDINGS`] past its
++/// range, whether it is a uniform buffer, and that byte's device address, which a descriptor
++/// buffer takes (`crate::descriptor_buffer`). A uniform buffer's is at binding [`KERNEL_BUFFER_BINDINGS`] past its
+ /// place, rather than a storage buffer at its place (`DeviceProfile::binds_constant_buffers`); a
+ /// null descriptor is the null handle, 0 and `VK_WHOLE_SIZE`.
+-pub(crate) type Descriptor = (vk::Buffer, u64, u64, bool);
++pub(crate) type Descriptor = (vk::Buffer, u64, u64, bool, u64);
+ 
+ /// The null descriptor of a binding nothing is bound to, a uniform buffer's where `uniform`.
+ pub(crate) const fn null(uniform: bool) -> Descriptor {
+-    (vk::Buffer::null(), 0, vk::WHOLE_SIZE, uniform)
++    (vk::Buffer::null(), 0, vk::WHOLE_SIZE, uniform, 0)
+ }
+ 
+ /// What a device's set pools hold.
+@@ -569,6 +570,10 @@ pub(crate) struct Held {
+     set: Option<(vk::DescriptorSet, Size)>,
+     descriptors: Vec<Descriptor>,
+     bound: bool,
++    /// Where the descriptors lie in descriptor buffers (`crate::descriptor_buffer`), in place of
++    /// `set`: the size of set 0 written last into the ring, its ring block's address and its
++    /// offset there.
++    region: Option<(Size, u64, u64)>,
+ }
+ 
+ impl Held {
+@@ -578,6 +583,41 @@ impl Held {
+         self.bound = false;
+     }
+ 
++    /// Whether the current Vulkan command buffer has the set written last bound.
++    pub(crate) fn is_bound(&self) -> bool {
++        self.bound
++    }
++
++    /// In descriptor buffers, the block and offset of the set of `size` written last, where its
++    /// descriptors begin with `descriptors`; `same`, as [`bind`](Self::bind) takes it.
++    pub(crate) fn region(
++        &self,
++        size: Size,
++        descriptors: &[Descriptor],
++        same: bool,
++    ) -> Option<(u64, u64)> {
++        self.region
++            .filter(|&(of, ..)| of == size && (same || self.descriptors.starts_with(descriptors)))
++            .map(|(_, block, offset)| (block, offset))
++    }
++
++    /// In descriptor buffers, keeps the set of `size` written at `offset` of the ring block at
++    /// `block`, its first bindings holding `descriptors`.
++    pub(crate) fn wrote_region(
++        &mut self,
++        (size, block, offset): (Size, u64, u64),
++        descriptors: &[Descriptor],
++    ) {
++        self.region = Some((size, block, offset));
++        self.descriptors.clear();
++        self.descriptors.extend_from_slice(descriptors);
++    }
++
++    /// The current Vulkan command buffer has the set written last bound.
++    pub(crate) fn now_bound(&mut self) {
++        self.bound = true;
++    }
++
+     /// Binds a set of `size`, the bound kernel's, whose first bindings hold `descriptors`, into
+     /// `command` at set 0 of that size's layout: the held set where it is of that size and its
+     /// descriptors begin with them (bound again where `command` does not hold it), else the next of
+@@ -653,7 +693,7 @@ fn write(core: &Core, (set, named): (vk::DescriptorSet, &AtomicU64), descriptors
+     let mut infos = [const { MaybeUninit::uninit() }; KERNEL_BUFFER_BINDINGS as usize];
+     // The places of `descriptors` that hold a uniform buffer's, and those that name a buffer.
+     let (mut uniforms, mut names) = (0, 0);
+-    for (place, (info, &(buffer, offset, range, uniform))) in
++    for (place, (info, &(buffer, offset, range, uniform, _))) in
+         infos.iter_mut().zip(descriptors).enumerate()
+     {
+         info.write(
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 02e441e..ec3ed88 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -445,6 +445,10 @@ pub(crate) struct Building {
+     /// The set of set 0 written last, and whether the current segment's command buffer has it
+     /// bound at the compute bind point (`crate::bound`).
+     views: crate::bound::Held,
++    /// Where the device keeps its descriptors in buffers (`crate::descriptor_buffer`), the ring
++    /// block the current segment's command buffer has bound beside the device's buffer, 0 for the
++    /// device's buffer alone; `None` where it has bound neither.
++    buffers: Option<u64>,
+     /// What the open encoder's last command left for its next.
+     pub(crate) again: Again,
+     /// The graphics pipeline bound in the current segment's command buffer.
+@@ -1203,6 +1207,7 @@ impl CommandBuffer {
+                         sized: None,
+                         arrays: false,
+                         views: crate::bound::Held::default(),
++                        buffers: None,
+                         again: Again::default(),
+                         drawn: None,
+                         looped: None,
+@@ -2759,6 +2764,7 @@ impl Building {
+         self.sized = None;
+         self.arrays = false;
+         self.views.unbound();
++        self.buffers = None;
+         self.drawn = None;
+         self.looped = None;
+         self.planes = [false; 2];
+@@ -3973,13 +3979,11 @@ impl Building {
+                 self.planes[0] = false;
+             }
+             if arrays && !self.arrays {
+-                core.device.cmd_bind_descriptor_sets(
++                self.bind_arrays(
++                    core,
+                     command,
+                     vk::PipelineBindPoint::COMPUTE,
+                     core.kernel_layout(size, false),
+-                    1,
+-                    &[core.arrays.set()],
+-                    &[],
+                 );
+                 self.arrays = true;
+             }
+@@ -3989,6 +3993,121 @@ impl Building {
+         self.bound = Some(pipeline);
+     }
+ 
++    /// Binds set 1 of `layout` into `command`, the current segment's command buffer, at `point`:
++    /// the device's set, or its place in the device's descriptor buffer.
++    ///
++    /// # Safety
++    ///
++    /// `command` is the current segment's, recording; `layout` is one of the device's.
++    pub(crate) unsafe fn bind_arrays(
++        &mut self,
++        core: &Core,
++        command: vk::CommandBuffer,
++        point: vk::PipelineBindPoint,
++        layout: vk::PipelineLayout,
++    ) {
++        // SAFETY: by the caller; set 1 is the device's, of that layout and update-after-bind, or
++        // in the device's descriptor buffer.
++        unsafe {
++            match core.arrays.buffers() {
++                Some(buffers) => {
++                    self.bind_buffers(buffers, command, 0);
++                    buffers.set_arrays(command, point, layout);
++                }
++                None => core.device.cmd_bind_descriptor_sets(
++                    command,
++                    point,
++                    layout,
++                    1,
++                    &[core.arrays.set()],
++                    &[],
++                ),
++            }
++        }
++    }
++
++    /// Binds the device's descriptor buffer into `command`, and beside it, where `block` is not 0,
++    /// the ring block at that address, where the command buffer has not bound them. Whether it
++    /// bound them now, which leaves every offset set before undefined.
++    ///
++    /// # Safety
++    ///
++    /// `command` is the current segment's, recording; the command buffer keeps the block.
++    unsafe fn bind_buffers(
++        &mut self,
++        buffers: &crate::descriptor_buffer::Buffers,
++        command: vk::CommandBuffer,
++        block: u64,
++    ) -> bool {
++        if self.buffers.is_some_and(|held| block == 0 || held == block) {
++            return false;
++        }
++        // SAFETY: by the caller.
++        unsafe { buffers.bind(command, block) };
++        self.buffers = Some(block);
++        true
++    }
++
++    /// [`bind_views`](Self::bind_views) where the device keeps its descriptors in buffers: set 0
++    /// written into the ring where the set written last does not begin with `descriptors`, its
++    /// block bound, and the offset set at the compute bind point; the offsets of sets 1 and 2
++    /// there, which a bind of buffers leaves undefined, set again, and the graphics bind point's
++    /// at its next pipeline. Whether it wrote a set.
++    ///
++    /// # Safety
++    ///
++    /// As [`bind_views`](Self::bind_views).
++    unsafe fn bind_views_buffered(
++        &mut self,
++        core: &Core,
++        buffers: &crate::descriptor_buffer::Buffers,
++        command: vk::CommandBuffer,
++        (descriptors, size, same): (&[crate::bound::Descriptor], Size, bool),
++    ) -> Result<bool, Error> {
++        if same && self.views.is_bound() {
++            return Ok(false);
++        }
++        let held = self.views.region(size, descriptors, same);
++        if held.is_some() && self.views.is_bound() {
++            return Ok(false);
++        }
++        let (block, offset) = match held {
++            Some(held) => held,
++            None => {
++                let align = core.ring.align().max(buffers.alignment());
++                let len = buffers.first_len(size);
++                let (placed, host) = self.gpu.ring.place(core, len, align, (0, 0))?;
++                // SAFETY: the bytes placed are this command buffer's alone, and each descriptor's
++                // buffer it keeps, by the caller.
++                let written = unsafe { buffers.write_first(size, descriptors, host) };
++                self.tally.count(Metric::RingWrites);
++                self.tally.count_by(Metric::DescriptorBytesWritten, written);
++                let region = (placed.address - placed.offset, placed.offset);
++                self.views
++                    .wrote_region((size, region.0, region.1), descriptors);
++                region
++            }
++        };
++        // SAFETY: by the caller; the block is the ring's, which the command buffer keeps, and set
++        // 0 of the size's layout was written at the offset there.
++        unsafe {
++            if self.bind_buffers(buffers, command, block) {
++                self.drawn = None;
++                self.planes[1] = false;
++                let compute = vk::PipelineBindPoint::COMPUTE;
++                if self.arrays {
++                    buffers.set_arrays(command, compute, core.kernel_layout(size, false));
++                }
++                if self.planes[0] {
++                    buffers.set_planes(command, compute, core.kernel_layout(size, true));
++                }
++            }
++            buffers.set_first(command, core.kernel_layout(size, false), offset);
++        }
++        self.views.now_bound();
++        Ok(held.is_none())
++    }
++
+     /// Binds set 2, the second-plane array, into `command`, the current segment's command buffer,
+     /// at `point`, the compute or the graphics bind point, where the segment has not bound it
+     /// there: before the segment's first pipeline at that point that reads it
+@@ -4036,9 +4155,17 @@ impl Building {
+             _ => layout,
+         };
+         // SAFETY: by the caller; the layout and set 2 are the device's, set 2 of that layout and
+-        // update-after-bind.
++        // update-after-bind, or in the device's descriptor buffer.
+         unsafe {
+-            (core.device).cmd_bind_descriptor_sets(command, point, layout, 2, &[set], &[]);
++            match core.arrays.buffers() {
++                Some(buffers) => {
++                    self.bind_buffers(buffers, command, 0);
++                    buffers.set_planes(command, point, layout);
++                }
++                None => {
++                    (core.device).cmd_bind_descriptor_sets(command, point, layout, 2, &[set], &[]);
++                }
++            }
+         }
+         self.planes[at] = true;
+         Ok(true)
+@@ -4089,11 +4216,17 @@ impl Building {
+         let size = self.sized.unwrap_or(Size::Whole);
+         // SAFETY: by the caller; the sets are the command buffer's.
+         let written = unsafe {
+-            self.views.bind(
+-                core,
+-                (command, &mut self.gpu.sets),
+-                (descriptors, size, same),
+-            )
++            match core.arrays.buffers() {
++                Some(buffers) => {
++                    let of = (descriptors, size, same);
++                    self.bind_views_buffered(core, buffers, command, of)
++                }
++                None => self.views.bind(
++                    core,
++                    (command, &mut self.gpu.sets),
++                    (descriptors, size, same),
++                ),
++            }
+         }?;
+         self.again.views = true;
+         self.tally.count(Metric::BoundDispatches);
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 10ebb61..2d85160 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -3923,6 +3923,11 @@ counted! {
+     /// Under [`DeviceOptions::early_check`](crate::DeviceOptions::early_check): ranges the host
+     /// wrote and no copy was asked for. Always a defect.
+     early_unannounced: u64 = EarlyUnannounced,
++    /// Bytes of descriptors the runtime wrote where it keeps them in descriptor buffers
++    /// ([`Gauges::descriptor_buffer`](crate::Gauges::descriptor_buffer)): the elements of sets 1
++    /// and 2 written after the device's making filled them, and those of that fill, and each
++    /// dispatch's set 0.
++    descriptor_bytes_written: u64 = DescriptorBytesWritten,
+     /// Recordings of the runtime's own command buffers on the submit thread (an upload's begin, a
+     /// hand-over of memory another API shares, the moves of heap textures from undefined that a
+     /// withdrawn submission's command buffers made) whose Vulkan call answered out of host or
+@@ -4531,6 +4536,10 @@ counted! {
+     /// Metal holds in two planes to the device's drop, 0 before (`DeviceProfile::second_planes`
+     /// in the translator). Its descriptors take memory only once it is made.
+     second_plane_sets: u64 = SecondPlaneSets,
++    /// 1 where the device keeps sets 0, 1 and 2 in descriptor buffers
++    /// ([`DeviceOptions::descriptors`](crate::DeviceOptions::descriptors)), 0 where in descriptor
++    /// sets.
++    descriptor_buffer: u64 = DescriptorBuffer,
+     /// Imports whose memory is not yet freed: one for each imported block
+     /// (`Device::import_dma_buf` on Unix,
+     /// [`Device::import_host_memory`](crate::Device::import_host_memory)), and one for each
+diff --git a/crates/metal2vulkan-runtime/src/descriptor_buffer.rs b/crates/metal2vulkan-runtime/src/descriptor_buffer.rs
+new file mode 100644
+index 0000000..13bbe97
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/descriptor_buffer.rs
+@@ -0,0 +1,663 @@
++//! Descriptors in buffers the runtime places (`VK_EXT_descriptor_buffer`,
++//! `DeviceOptions::descriptors`), in place of descriptor sets.
++//!
++//! Where the driver makes a descriptor pool's memory in device memory the host maps, and the host
++//! has no window into device memory (an external GPU behind a link whose driver gets no BAR
++//! mapping), a set lies in host memory and the GPU reads it across the link, and again after each
++//! barrier. So the runtime keeps the descriptors itself:
++//!
++//! - sets 1 and 2 (`crate::arrays`) in one buffer of the device, device-local, written by the host
++//!   in a host copy that the early lane brings over (`crate::early`), as the index tables are
++//!   (`crate::index_tables`): each element written where `Arrays` would write it in its set, by the
++//!   same owner, under the same rule;
++//! - a dispatch's set 0 in its command buffer's parameter ring (`crate::bound`), which the lane
++//!   mirrors already.
++//!
++//! Every pipeline that reads those sets is made with `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`
++//! ([`crate::device::Core::pipeline_flags`]), and every set layout of its pipeline layout with the
++//! descriptor-buffer flag. The command buffer binds the device's buffer, and beside it the ring
++//! block that holds its set 0 (`crate::command::Building`).
++
++use crate::arrays::BINDINGS;
++use crate::bound::{Descriptor, Size};
++use crate::counters::{Counters, Metric};
++use crate::device::{lock, Core, Descriptors};
++use crate::early::{Lane, Written};
++use crate::error::Error;
++use crate::floor::Queried;
++use crate::own_buffer::{OwnBuffer, OwnKind};
++use ash::vk;
++use ash::vk::Handle;
++use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, OnceLock};
++
++/// The names `Arrays` writes its elements under where the device keeps them in the buffer: no
++/// `VkDescriptorSet` is made there.
++pub(crate) const SET_1: u64 = 1;
++pub(crate) const SET_2: u64 = 2;
++
++/// The longest descriptor of the types the runtime writes that it takes.
++const LONGEST: usize = 256;
++
++/// What the device's descriptors are made with: each type's descriptor size, the robust one where
++/// `robustBufferAccess` is enabled, and the limits of the buffers.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Props {
++    sampled: usize,
++    storage: usize,
++    sampler: usize,
++    uniform_texel: usize,
++    storage_texel: usize,
++    uniform_buffer: usize,
++    storage_buffer: usize,
++    pub(crate) alignment: u64,
++    max_resource_range: u64,
++    max_sampler_range: u64,
++    resource_space: u64,
++    sampler_space: u64,
++}
++
++/// Whether a device of `physical` keeps its descriptors in buffers, and then what they are made
++/// with. `mode` is the consumer's; `lane`, whether the device takes the early lane; `inputs`,
++/// whether it reads input attachments, set 3, which stays a set. `robust`, whether
++/// `robustBufferAccess` is enabled.
++///
++/// `Auto` picks the buffer only for Mesa's RADV behind the early lane: RADV keeps a descriptor
++/// pool in memory the host maps (`radv_descriptor_pool.c`), which without a host window into device
++/// memory is the host's, and reading it across the link cost a draw over 2,048 textures 6.1 ms per
++/// 6,400 draws on a Radeon RX Vega behind Thunderbolt against 2.7 ms over one texture, and 18.7
++/// against 3.1 with 200 barriers between them. NVIDIA's driver keeps its descriptors in device
++/// memory itself.
++///
++/// # Safety
++///
++/// `physical` is a physical device of `instance`, which `queried` was read from.
++pub(crate) unsafe fn choose(
++    instance: &ash::Instance,
++    physical: vk::PhysicalDevice,
++    queried: &Queried,
++    (mode, lane, inputs, robust): (Descriptors, bool, bool, bool),
++) -> Option<Props> {
++    let listed = (queried.extensions.iter())
++        .any(|name| name.as_c_str() == ash::ext::descriptor_buffer::NAME);
++    let wanted = match mode {
++        Descriptors::Sets => false,
++        Descriptors::Auto => lane && queried.vulkan12.driver_id == vk::DriverId::MESA_RADV,
++        Descriptors::Buffer => true,
++    };
++    if !wanted || !listed || inputs {
++        return None;
++    }
++    let mut features = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
++    let mut all = vk::PhysicalDeviceFeatures2::default().push_next(&mut features);
++    // SAFETY: the caller's contract; the device lists the extension.
++    unsafe { instance.get_physical_device_features2(physical, &mut all) };
++    let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
++    let mut all = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
++    // SAFETY: as above.
++    unsafe { instance.get_physical_device_properties2(physical, &mut all) };
++    let pick = |plain: usize, checked: usize| if robust { checked } else { plain };
++    let props = Props {
++        sampled: p.sampled_image_descriptor_size,
++        storage: p.storage_image_descriptor_size,
++        sampler: p.sampler_descriptor_size,
++        uniform_texel: pick(
++            p.uniform_texel_buffer_descriptor_size,
++            p.robust_uniform_texel_buffer_descriptor_size,
++        ),
++        storage_texel: pick(
++            p.storage_texel_buffer_descriptor_size,
++            p.robust_storage_texel_buffer_descriptor_size,
++        ),
++        uniform_buffer: pick(
++            p.uniform_buffer_descriptor_size,
++            p.robust_uniform_buffer_descriptor_size,
++        ),
++        storage_buffer: pick(
++            p.storage_buffer_descriptor_size,
++            p.robust_storage_buffer_descriptor_size,
++        ),
++        alignment: p.descriptor_buffer_offset_alignment.max(1),
++        max_resource_range: p.max_resource_descriptor_buffer_range,
++        max_sampler_range: p.max_sampler_descriptor_buffer_range,
++        resource_space: (p.resource_descriptor_buffer_address_space_size)
++            .min(p.descriptor_buffer_address_space_size),
++        sampler_space: (p.sampler_descriptor_buffer_address_space_size)
++            .min(p.descriptor_buffer_address_space_size),
++    };
++    let sizes = [
++        props.sampled,
++        props.storage,
++        props.sampler,
++        props.uniform_texel,
++        props.storage_texel,
++        props.uniform_buffer,
++        props.storage_buffer,
++    ];
++    // Two buffers are bound at once, the device's and a ring block, both of resources and the
++    // first of samplers too.
++    let holds = features.descriptor_buffer == vk::TRUE
++        && p.max_descriptor_buffer_bindings >= 2
++        && p.max_resource_descriptor_buffer_bindings >= 2
++        && p.max_sampler_descriptor_buffer_bindings >= 1
++        && props.alignment.is_power_of_two()
++        && sizes.iter().all(|&size| size > 0 && size <= LONGEST);
++    holds.then_some(props)
++}
++
++/// Where one set's binding 0 of each kind lies in its set, and the set's length.
++struct Laid {
++    size: u64,
++    offsets: Vec<u64>,
++}
++
++/// # Safety
++///
++/// `layout` is a descriptor-buffer layout of `fns`'s device, which holds each of `bindings`.
++unsafe fn laid(
++    fns: &ash::ext::descriptor_buffer::Device,
++    layout: vk::DescriptorSetLayout,
++    bindings: impl Iterator<Item = u32>,
++) -> Laid {
++    // SAFETY: the caller's contract.
++    let size = unsafe { fns.get_descriptor_set_layout_size(layout) };
++    let mut offsets = Vec::new();
++    for binding in bindings {
++        offsets.resize(binding as usize + 1, 0);
++        // SAFETY: the caller's contract.
++        offsets[binding as usize] =
++            unsafe { fns.get_descriptor_set_layout_binding_offset(layout, binding) };
++    }
++    Laid { size, offsets }
++}
++
++/// The set layouts `Arrays` made for descriptor buffers, and the elements of each binding of set
++/// 1's.
++pub(crate) struct Layouts {
++    /// Set 0's of each size, in [`Size`]'s order, and the bindings each holds.
++    pub(crate) buffers: [Option<vk::DescriptorSetLayout>; Size::SLOTS.len()],
++    pub(crate) bindings: u32,
++    pub(crate) arrays: vk::DescriptorSetLayout,
++    pub(crate) counts: [u32; 7],
++    pub(crate) planes: Option<vk::DescriptorSetLayout>,
++}
++
++/// The device's descriptor buffers: what `Arrays` keeps where [`choose`] picked them.
++pub(crate) struct Buffers {
++    fns: ash::ext::descriptor_buffer::Device,
++    props: Props,
++    /// Set 0 of each size: its length and where each binding's descriptor lies.
++    first: Vec<Laid>,
++    second: Laid,
++    /// Set 2: where it starts in the device's buffer, and its layout's.
++    third: Option<(u64, Laid)>,
++    /// The device's buffer's bytes.
++    len: u64,
++    store: OnceLock<Store>,
++    /// What each live buffer view of texels is of, which a descriptor is written from.
++    texels: Mutex<HashMap<u64, Texel>>,
++}
++
++/// The device's buffer of sets 1 and 2.
++struct Store {
++    /// Taken at the device's end ([`Buffers::take`]).
++    own: Mutex<Option<OwnBuffer>>,
++    buffer: vk::Buffer,
++    host: crate::memory::Mapping,
++    address: u64,
++    mirrored: Option<vk::Buffer>,
++    early: Option<Arc<Lane>>,
++    counters: Counters,
++}
++
++/// A buffer view's address, range and format.
++#[derive(Clone, Copy)]
++struct Texel {
++    address: u64,
++    range: u64,
++    format: vk::Format,
++}
++
++impl Buffers {
++    /// The buffers of the layouts `layouts`, or `None` where the device's limits do not hold them.
++    ///
++    /// # Safety
++    ///
++    /// Each layout is a descriptor-buffer layout of `device`, made of the counts given, and
++    /// `VK_EXT_descriptor_buffer` is enabled.
++    pub(crate) unsafe fn new(
++        fns: ash::ext::descriptor_buffer::Device,
++        props: Props,
++        layouts: &Layouts,
++    ) -> Option<Buffers> {
++        let first = (layouts.buffers.iter().zip(Size::SLOTS))
++            .map(|(&layout, slots)| {
++                let Some(layout) = layout else {
++                    return Laid {
++                        size: 0,
++                        offsets: Vec::new(),
++                    };
++                };
++                let bindings = (0..layouts.bindings)
++                    .filter(|binding| binding % KERNEL_BUFFER_BINDINGS < slots);
++                // SAFETY: the caller's contract: the layout holds these bindings.
++                unsafe { laid(&fns, layout, bindings) }
++            })
++            .collect();
++        // SAFETY: the caller's contract.
++        let second = unsafe {
++            laid(
++                &fns,
++                layouts.arrays,
++                BINDINGS.iter().map(|&(binding, _, _)| binding),
++            )
++        };
++        let mut len = second.size;
++        let third = layouts.planes.map(|layout| {
++            // SAFETY: the caller's contract.
++            let third = unsafe { laid(&fns, layout, 0..1) };
++            let at = len.next_multiple_of(props.alignment);
++            len = at + third.size;
++            (at, third)
++        });
++        let made = Buffers {
++            fns,
++            props,
++            first,
++            second,
++            third,
++            len,
++            store: OnceLock::new(),
++            texels: Mutex::new(HashMap::new()),
++        };
++        made.holds(&layouts.counts).then_some(made)
++    }
++
++    /// Whether each array of sets 1 and 2 ends within the range its type takes in a buffer.
++    fn holds(&self, counts: &[u32; 7]) -> bool {
++        let within = |&(binding, ty, _): &(u32, vk::DescriptorType, u32)| {
++            let end = self.second.offsets[binding as usize]
++                + u64::from(counts[binding as usize]) * self.size_of(ty) as u64;
++            end <= match ty {
++                vk::DescriptorType::SAMPLER => self.props.max_sampler_range,
++                _ => self.props.max_resource_range,
++            }
++        };
++        BINDINGS.iter().all(within)
++            && self.len <= self.props.max_resource_range
++            && self.len <= self.props.sampler_space
++            && self.len <= self.props.resource_space
++    }
++
++    /// The offset alignment set 0's place in the ring takes.
++    pub(crate) fn alignment(&self) -> u64 {
++        self.props.alignment
++    }
++
++    fn size_of(&self, ty: vk::DescriptorType) -> usize {
++        match ty {
++            vk::DescriptorType::SAMPLED_IMAGE => self.props.sampled,
++            vk::DescriptorType::STORAGE_IMAGE => self.props.storage,
++            vk::DescriptorType::SAMPLER => self.props.sampler,
++            vk::DescriptorType::UNIFORM_TEXEL_BUFFER => self.props.uniform_texel,
++            vk::DescriptorType::STORAGE_TEXEL_BUFFER => self.props.storage_texel,
++            vk::DescriptorType::UNIFORM_BUFFER => self.props.uniform_buffer,
++            _ => self.props.storage_buffer,
++        }
++    }
++
++    /// Keeps what the buffer view `view` is of, `range` bytes of texels of `format` at `address`,
++    /// until [`forget_texels`](Self::forget_texels).
++    pub(crate) fn note_texels(
++        &self,
++        view: vk::BufferView,
++        (address, range, format): (u64, u64, vk::Format),
++    ) {
++        let texel = Texel {
++            address,
++            range,
++            format,
++        };
++        lock(&self.texels).insert(view.as_raw(), texel);
++    }
++
++    /// The buffer view `view` goes.
++    pub(crate) fn forget_texels(&self, view: vk::BufferView) {
++        lock(&self.texels).remove(&view.as_raw());
++    }
++
++    /// Makes the device's buffer, every byte 0, which the caller then fills (`Arrays`).
++    ///
++    /// Err: what [`OwnBuffer::make`] returns.
++    pub(crate) fn make_store(&self, core: &Core) -> Result<(), Error> {
++        let own = OwnBuffer::make(core, OwnKind::Descriptors, self.len)?;
++        let host = own.host();
++        // SAFETY: the mapping spans the `len` bytes, which nothing else reads or writes yet.
++        unsafe { host.get().write_bytes(0, self.len as usize) };
++        let store = Store {
++            buffer: own.buffer,
++            host,
++            address: own.address,
++            mirrored: own.mirrored_from(),
++            early: core.early.clone(),
++            counters: core.counters.clone(),
++            own: Mutex::new(Some(own)),
++        };
++        store.announce(0, self.len, self.len);
++        let made = self.store.set(store);
++        debug_assert!(made.is_ok(), "made once");
++        Ok(())
++    }
++
++    /// The device's buffer, taken at the device's end.
++    pub(crate) fn take(&self) -> Option<OwnBuffer> {
++        lock(&self.store.get()?.own).take()
++    }
++
++    fn store(&self) -> &Store {
++        self.store.get().expect("made with the device")
++    }
++
++    /// Writes the elements of `writes`, each of set [`SET_1`] or [`SET_2`], as
++    /// `vkUpdateDescriptorSets` would write them into the set.
++    ///
++    /// # Safety
++    ///
++    /// Each write is valid for its set's layout, its views and samplers live, no work in flight
++    /// reads an element it changes, and the calls' host access to the elements is synchronized.
++    pub(crate) unsafe fn write(&self, writes: &[vk::WriteDescriptorSet<'_>]) {
++        let store = self.store();
++        for write in writes {
++            let (base, offsets) = match write.dst_set.as_raw() {
++                SET_2 => {
++                    let (at, third) = self.third.as_ref().expect("set 2 has a layout");
++                    (*at, &third.offsets)
++                }
++                _ => (0, &self.second.offsets),
++            };
++            let ty = write.descriptor_type;
++            let size = self.size_of(ty);
++            let at = base
++                + offsets[write.dst_binding as usize]
++                + u64::from(write.dst_array_element) * size as u64;
++            let len = u64::from(write.descriptor_count) * size as u64;
++            debug_assert!(at + len <= self.len);
++            store.open(at, len);
++            let mut descriptor = [0u8; LONGEST];
++            // What the descriptor held was made of: a run of equal elements is made once.
++            let mut held = None;
++            for element in 0..write.descriptor_count as usize {
++                let texels = ty == vk::DescriptorType::UNIFORM_TEXEL_BUFFER
++                    || ty == vk::DescriptorType::STORAGE_TEXEL_BUFFER;
++                let of = if texels {
++                    // SAFETY: a texel write points at as many views as it writes.
++                    let view = unsafe { *write.p_texel_buffer_view.add(element) };
++                    (view.as_raw(), 0, 0)
++                } else {
++                    // SAFETY: an image or sampler write points at as many infos as it writes.
++                    let info = unsafe { &*write.p_image_info.add(element) };
++                    (
++                        info.image_view.as_raw(),
++                        info.sampler.as_raw(),
++                        info.image_layout.as_raw(),
++                    )
++                };
++                if held != Some(of) {
++                    held = Some(of);
++                    let into = &mut descriptor[..size];
++                    match texels {
++                        true => {
++                            let texel = (of.0 != 0)
++                                .then(|| lock(&self.texels).get(&of.0).copied())
++                                .flatten();
++                            debug_assert_eq!(texel.is_some(), of.0 != 0, "a view noted");
++                            self.texel(ty, texel, into);
++                        }
++                        // SAFETY: as above, and the caller's contract.
++                        false => unsafe {
++                            self.image(ty, &*write.p_image_info.add(element), into)
++                        },
++                    }
++                }
++                // SAFETY: within the buffer, whose elements the caller keeps to this call.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(
++                        descriptor.as_ptr(),
++                        store.host.at(at + (element * size) as u64).as_ptr(),
++                        size,
++                    );
++                }
++            }
++            store.announce(at, len, self.len);
++            store.counters.count_by(Metric::DescriptorBytesWritten, len);
++        }
++    }
++
++    /// The descriptor of a sampler, or of an image in its layout, a null one where `info` names no
++    /// view, into `into`.
++    ///
++    /// # Safety
++    ///
++    /// The sampler or view `info` names is live and of the device, and `nullDescriptor` is enabled.
++    unsafe fn image(
++        &self,
++        ty: vk::DescriptorType,
++        info: &vk::DescriptorImageInfo,
++        into: &mut [u8],
++    ) {
++        let image: *const vk::DescriptorImageInfo = match info.image_view == vk::ImageView::null() {
++            true => std::ptr::null(),
++            false => info,
++        };
++        let data = match ty {
++            vk::DescriptorType::SAMPLER => vk::DescriptorDataEXT {
++                p_sampler: &info.sampler,
++            },
++            vk::DescriptorType::STORAGE_IMAGE => vk::DescriptorDataEXT {
++                p_storage_image: image,
++            },
++            _ => vk::DescriptorDataEXT {
++                p_sampled_image: image,
++            },
++        };
++        let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
++        // SAFETY: the caller's contract; `into` is of the type's descriptor size.
++        unsafe { self.fns.get_descriptor(&get, into) };
++    }
++
++    /// The descriptor of a texel buffer, a null one where `texel` is `None`, into `into`.
++    fn texel(&self, ty: vk::DescriptorType, texel: Option<Texel>, into: &mut [u8]) {
++        let info = texel.map(|texel| {
++            vk::DescriptorAddressInfoEXT::default()
++                .address(texel.address)
++                .range(texel.range)
++                .format(texel.format)
++        });
++        let info = info.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
++        let data = match ty {
++            vk::DescriptorType::UNIFORM_TEXEL_BUFFER => vk::DescriptorDataEXT {
++                p_uniform_texel_buffer: info,
++            },
++            _ => vk::DescriptorDataEXT {
++                p_storage_texel_buffer: info,
++            },
++        };
++        let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
++        // SAFETY: the address range is a live view's (`note_texels`), or null under
++        // `nullDescriptor`; `into` is of the type's descriptor size.
++        unsafe { self.fns.get_descriptor(&get, into) };
++    }
++
++    /// Set 0's length in the pipelines of kernels of `size`.
++    pub(crate) fn first_len(&self, size: Size) -> u64 {
++        self.first[size.at()].size
++    }
++
++    /// Writes set 0 of `size` at `into`, its first bindings holding `descriptors`, and answers the
++    /// bytes of descriptors written. The other bindings are no kernel's that takes the set.
++    ///
++    /// # Safety
++    ///
++    /// `into` spans [`first_len`](Self::first_len) bytes the caller alone writes, and each
++    /// descriptor's address range lies in a buffer of the device.
++    pub(crate) unsafe fn write_first(
++        &self,
++        size: Size,
++        descriptors: &[Descriptor],
++        into: crate::memory::Mapping,
++    ) -> u64 {
++        let set = &self.first[size.at()];
++        let mut written = 0;
++        for (place, &(buffer, _, range, uniform, address)) in descriptors.iter().enumerate() {
++            let (binding, ty) = match uniform {
++                true => (
++                    KERNEL_BUFFER_BINDINGS as usize + place,
++                    vk::DescriptorType::UNIFORM_BUFFER,
++                ),
++                false => (place, vk::DescriptorType::STORAGE_BUFFER),
++            };
++            let info = vk::DescriptorAddressInfoEXT::default()
++                .address(address)
++                .range(range);
++            let info = match buffer == vk::Buffer::null() {
++                true => std::ptr::null(),
++                false => std::ptr::from_ref(&info),
++            };
++            let data = match uniform {
++                true => vk::DescriptorDataEXT {
++                    p_uniform_buffer: info,
++                },
++                false => vk::DescriptorDataEXT {
++                    p_storage_buffer: info,
++                },
++            };
++            let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
++            let len = self.size_of(ty);
++            let mut descriptor = [0u8; LONGEST];
++            // SAFETY: the caller's contract, or null under `nullDescriptor`.
++            unsafe {
++                self.fns.get_descriptor(&get, &mut descriptor[..len]);
++                let at = into.at(set.offsets[binding]).as_ptr();
++                std::ptr::copy_nonoverlapping(descriptor.as_ptr(), at, len);
++            }
++            written += len as u64;
++        }
++        written
++    }
++
++    /// Binds the device's buffer into `command` as buffer 0, and beside it, where `block` is not 0,
++    /// the ring block at that address as buffer 1. Every offset the command buffer set before is
++    /// undefined after it.
++    ///
++    /// # Safety
++    ///
++    /// `command` is recording, and the block a ring block of the device that the command buffer
++    /// keeps.
++    pub(crate) unsafe fn bind(&self, command: vk::CommandBuffer, block: u64) {
++        let infos = [
++            vk::DescriptorBufferBindingInfoEXT::default()
++                .address(self.store().address)
++                .usage(STORE_USAGE),
++            vk::DescriptorBufferBindingInfoEXT::default()
++                .address(block)
++                .usage(RING_USAGE),
++        ];
++        let count = 1 + usize::from(block != 0);
++        // SAFETY: the caller's contract; each buffer was made with the usage named.
++        unsafe { (self.fns).cmd_bind_descriptor_buffers(command, &infos[..count]) };
++    }
++
++    /// Sets set 1 of `layout` to the device's buffer's.
++    ///
++    /// # Safety
++    ///
++    /// `command` is recording with the device's buffer bound ([`bind`](Self::bind)), and `layout`
++    /// takes set 1.
++    pub(crate) unsafe fn set_arrays(
++        &self,
++        command: vk::CommandBuffer,
++        point: vk::PipelineBindPoint,
++        layout: vk::PipelineLayout,
++    ) {
++        // SAFETY: the caller's contract.
++        unsafe {
++            (self.fns).cmd_set_descriptor_buffer_offsets(command, point, layout, 1, &[0], &[0])
++        };
++    }
++
++    /// Sets set 2 of `layout` to the device's buffer's.
++    ///
++    /// # Safety
++    ///
++    /// As [`set_arrays`](Self::set_arrays), `layout` taking set 2.
++    pub(crate) unsafe fn set_planes(
++        &self,
++        command: vk::CommandBuffer,
++        point: vk::PipelineBindPoint,
++        layout: vk::PipelineLayout,
++    ) {
++        let (at, _) = self.third.as_ref().expect("set 2 has a layout");
++        // SAFETY: the caller's contract.
++        unsafe {
++            (self.fns).cmd_set_descriptor_buffer_offsets(command, point, layout, 2, &[0], &[*at])
++        };
++    }
++
++    /// Sets set 0 of `layout` at the compute bind point to `offset` of the bound ring block.
++    ///
++    /// # Safety
++    ///
++    /// `command` is recording with that block bound ([`bind`](Self::bind)), and set 0 of `layout`
++    /// was written at `offset` of it.
++    pub(crate) unsafe fn set_first(
++        &self,
++        command: vk::CommandBuffer,
++        layout: vk::PipelineLayout,
++        offset: u64,
++    ) {
++        let point = vk::PipelineBindPoint::COMPUTE;
++        // SAFETY: the caller's contract.
++        unsafe {
++            (self.fns).cmd_set_descriptor_buffer_offsets(command, point, layout, 0, &[1], &[offset])
++        };
++    }
++}
++
++impl Store {
++    /// Has the early lane wait for the host's write of `len` bytes at `at`.
++    fn open(&self, at: u64, len: u64) {
++        if let Some(early) = &self.early {
++            early.open(self.buffer, at, len);
++        }
++    }
++
++    /// Has what the host wrote there copied to the device (`crate::early`).
++    fn announce(&self, at: u64, len: u64, block_len: u64) {
++        let Some(early) = &self.early else {
++            return;
++        };
++        if let Some(host) = self.mirrored {
++            early.announce(|say| {
++                say(Written {
++                    host,
++                    device: self.buffer,
++                    offset: at,
++                    len,
++                    block_len,
++                })
++            });
++        }
++        early.close(self.buffer, at, len);
++    }
++}
++
++/// The usage of the device's buffer of sets 1 and 2 as a descriptor buffer.
++pub(crate) const STORE_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
++    vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT.as_raw()
++        | vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT.as_raw(),
++);
++
++/// The usage of a ring block as a descriptor buffer, of set 0.
++pub(crate) const RING_USAGE: vk::BufferUsageFlags =
++    vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT;
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 2c50c5f..237de83 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -533,10 +533,32 @@ const HALTED_IDLE: u8 = 2;
+ /// A stop ended at its deadline.
+ const HALTED_LATE: u8 = 3;
+ 
++/// No Metal counterpart: where a device keeps the descriptors its shaders read
++/// ([`DeviceOptions::descriptors`]).
++#[non_exhaustive]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Descriptors {
++    /// In descriptor buffers the runtime places in device memory where all hold: the device takes
++    /// the early lane, its driver is Mesa's RADV, it offers `VK_EXT_descriptor_buffer`, and no
++    /// set of input attachments is needed (it has the attachment feedback loop). In descriptor
++    /// sets elsewhere.
++    #[default]
++    Auto,
++    /// In descriptor sets.
++    Sets,
++    /// In descriptor buffers on any device that offers what they need, of any driver; in sets
++    /// where it does not.
++    Buffer,
++}
++
+ /// No Metal counterpart: what [`Device::new`] takes besides the physical device.
+ #[non_exhaustive]
+ #[derive(Clone, Default)]
+ pub struct DeviceOptions {
++    /// No Metal counterpart: where the descriptors of textures, samplers and a kernel's buffers
++    /// lie ([`Descriptors`]). [`Gauges::descriptor_buffer`](crate::Gauges::descriptor_buffer)
++    /// says what the device took.
++    pub descriptors: Descriptors,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -863,6 +885,7 @@ impl Device {
+         // The Ready texture bridge requests BC sampling only when the physical
+         // device supports it. Enable that optional feature on the same device.
+         enabled_features.core.texture_compression_bc = queried.features.core.texture_compression_bc;
++        let robust = enabled_features.core.robust_buffer_access == vk::TRUE;
+         // An optional extension's structure goes in only where the extension is enabled.
+         let mut features = enabled_features.chain(|name| capabilities.extensions.contains(&name));
+         // SAFETY: as for the floor check.
+@@ -875,11 +898,33 @@ impl Device {
+                 &options.extensions,
+             )
+         };
+-        let pointers: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
++        let mut pointers: Vec<*const c_char> =
++            extensions.iter().map(|name| name.as_ptr()).collect();
++        // Descriptors in buffers (`crate::descriptor_buffer`), but not beside a consumer that
++        // enables the extension itself, whose own feature structure names it.
++        let consumers = (extensions.iter())
++            .any(|name| name.as_c_str() == ash::ext::descriptor_buffer::NAME);
++        let mode = (options.descriptors, plan.is_some());
++        // SAFETY: `raw` is the instance's, which `queried` was read from.
++        let descriptors = unsafe {
++            crate::descriptor_buffer::choose(
++                vk_instance,
++                raw,
++                &queried,
++                (mode.0, mode.1, !capabilities.feedback_loop, robust),
++            )
++        }
++        .filter(|_| !consumers);
++        let mut descriptor_buffer =
++            vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+         let mut info = vk::DeviceCreateInfo::default()
+             .queue_create_infos(&queue_infos)
+-            .enabled_extension_names(&pointers)
+             .push_next(&mut features);
++        if descriptors.is_some() {
++            pointers.push(ash::ext::descriptor_buffer::NAME.as_ptr());
++            info = info.push_next(&mut descriptor_buffer);
++        }
++        let mut info = info.enabled_extension_names(&pointers);
+         // SAFETY: `info.p_next` heads the floor's chain, and the links live through the call.
+         info.p_next = unsafe { extension::chain(info.p_next, &mut links) };
+         // SAFETY: `info` and everything it points to live through the call; the floor checked
+@@ -911,11 +956,6 @@ impl Device {
+         let atom = properties.limits.non_coherent_atom_size;
+         let render_passes = crate::render_pass::RenderPasses::new();
+         let counters = Counters::new();
+-        let caches = Caches::new(
+-            options.pipeline_cache_dir.as_deref(),
+-            (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
+-            &counters,
+-        );
+         // The translator's window: the device's `maxPushConstantsSize` up to 256 bytes.
+         let window = translator.profile().push_window();
+         // Set 0's bindings: a kernel's storage buffers where it reaches its buffer arguments
+@@ -945,15 +985,20 @@ impl Device {
+             Some(cap) => fetch_elements.min(cap),
+             None => fetch_elements,
+         };
++        let descriptors = descriptors.map(|props| {
++            let fns = ash::ext::descriptor_buffer::Device::new(vk_instance, &device);
++            (fns, props)
++        });
+         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
+         // queue's family, its push limit holds the window, and its limits the second-plane array
+-        // where `planes`.
++        // where `planes`; with `VK_EXT_descriptor_buffer` where `descriptors` is given.
+         let made = unsafe {
+             objects(
+                 &device,
+                 &capabilities,
+                 &counters,
+                 (window, buffers, planes, inputs, fetch_elements),
++                descriptors,
+             )
+         };
+         let (memory_types, done, arrays, layouts) = match made {
+@@ -965,6 +1010,20 @@ impl Device {
+             }
+         };
+ 
++        // The layout flags can change the driver's pipeline binaries with the same SPIR-V.
++        let descriptor_cache = options
++            .pipeline_cache_dir
++            .as_ref()
++            .filter(|_| arrays.buffers().is_some())
++            .map(|dir| dir.join("descriptor-buffer"));
++        let cache_dir = descriptor_cache
++            .as_deref()
++            .or(options.pipeline_cache_dir.as_deref());
++        let caches = Caches::new(
++            cache_dir,
++            (options.pipeline_cache_cap).unwrap_or(cache::DEFAULT_CAP),
++            &counters,
++        );
+         let (layout, planes_layout, inputs_layout, kernel_layouts) = layouts;
+ 
+         // SAFETY: the device was made with one queue of `family`.
+@@ -1124,12 +1183,14 @@ impl Device {
+         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
+         let reaper = Reaper::new(counters.clone());
+         let live = instance.teardowns().live();
++        // Set 0's places in the ring take the descriptor buffers' offset alignment too.
++        let chunk_align = match constant_views {
++            true => metal2vulkan::device::CONSTANT_COPY_ALIGNMENT,
++            false => 0,
++        };
+         let ring = Ring::new(
+             translator.profile().buffer_base_alignment(),
+-            match constant_views {
+-                true => metal2vulkan::device::CONSTANT_COPY_ALIGNMENT,
+-                false => 0,
+-            },
++            chunk_align.max(arrays.buffers().map_or(0, |buffers| buffers.alignment())),
+         );
+         let core = Arc::new(Core {
+             instance,
+@@ -1260,6 +1321,9 @@ impl Device {
+         lock(&device.shared.threads).complete = Some(complete);
+         let host = counted("m2v-host", Role::Host, complete::run_standby)?;
+         lock(&device.shared.threads).host = Some(host);
++        let core = &device.shared.core;
++        // The buffer of sets 1 and 2, where the device keeps them in one, needs the whole device.
++        core.arrays.make_store(core)?;
+         Ok(device)
+     }
+ 
+@@ -2350,6 +2414,7 @@ unsafe fn objects(
+     capabilities: &floor::Capabilities,
+     counters: &Counters,
+     (window, buffers, planes, inputs, fetch_elements): (u32, u32, bool, u32, u32),
++    descriptors: Option<(ash::ext::descriptor_buffer::Device, crate::descriptor_buffer::Props)>,
+ ) -> Result<(floor::MemoryTypes, Done, Arrays, Layouts), Error> {
+     // SAFETY: the caller's contract.
+     let memory_types =
+@@ -2358,7 +2423,7 @@ unsafe fn objects(
+     let made = unsafe { Done::new(device) }.and_then(|mut done| {
+         // SAFETY: the device is live, with the floor's features.
+         let args = (buffers, planes, inputs, fetch_elements);
+-        let arrays = match unsafe { Arrays::new(device, counters, args) } {
++        let arrays = match unsafe { Arrays::new(device, counters, args, descriptors) } {
+             Ok(arrays) => arrays,
+             Err(error) => {
+                 // SAFETY: the completion objects are unused.
+@@ -2595,6 +2660,16 @@ impl Core {
+         self.kernel_layouts[size.at()][usize::from(planes)]
+     }
+ 
++    /// What every pipeline that reads set 0, 1 or 2 of the device's layouts is made with:
++    /// `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` where those sets lie in descriptor buffers
++    /// (`crate::descriptor_buffer`), else nothing.
++    pub(crate) fn pipeline_flags(&self) -> vk::PipelineCreateFlags {
++        match self.arrays.buffers() {
++            Some(_) => vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT,
++            None => vk::PipelineCreateFlags::empty(),
++        }
++    }
++
+     /// The digest of what the device enabled that a compiled stage can depend on
+     /// ([`enables_digest`]). Two devices of one physical device opened with the same
+     /// [`DeviceOptions`] have one, and so do two that differ in the presenting extensions alone;
+@@ -2999,6 +3074,7 @@ impl Drop for Core {
+         let (ring_blocks, ring_allocations) = unsafe { self.ring.destroy(&self.device) };
+         let mut owned: Vec<_> = self.arrays.tables.take().collect();
+         owned.extend(self.zero_source.take());
++        owned.extend(self.arrays.buffers().and_then(|buffers| buffers.take()));
+         // SAFETY: the device is idle, and nothing made from it is left but these objects.
+         let owned = unsafe {
+             self.device.destroy_pipeline_layout(self.layout, None);
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index f350303..230eae0 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3695,7 +3695,8 @@ fn view(table: &Tables, slot: u32, bases: Bases, uniform: bool) -> (Descriptor,
+                 Some(range) => {
+                     let (reached, at) = buffer.device_range();
+                     debug_assert!((at + offset) % align == 0);
+-                    ((reached, at + offset, view_bytes(range), true), 0)
++                    let address = BufferObject::gpu_address(&**buffer) + offset;
++                    ((reached, at + offset, view_bytes(range), true, address), 0)
+                 }
+                 None => (null(true), 0),
+             }
+@@ -3706,12 +3707,13 @@ fn view(table: &Tables, slot: u32, bases: Bases, uniform: bool) -> (Descriptor,
+             let ahead = at - start;
+             // A buffer is at most 2 GiB long, and its bind offset within it.
+             let word = u32::try_from(ahead + offset).unwrap_or(u32::MAX);
+-            ((reached, start, ahead + buffer.length(), uniform), word)
++            let address = BufferObject::gpu_address(&**buffer) - ahead;
++            ((reached, start, ahead + buffer.length(), uniform, address), word)
+         }
+         Some(Bound::Bytes(placed, length, _)) if *length > 0 => {
+             debug_assert!(placed.address % align == 0);
+             let bound = bases.copy_bound(u64::from(*length));
+-            ((placed.buffer, placed.offset, bound, uniform), 0)
++            ((placed.buffer, placed.offset, bound, uniform, placed.address), 0)
+         }
+         _ => (null(uniform), 0),
+     }
+diff --git a/crates/metal2vulkan-runtime/src/fault.rs b/crates/metal2vulkan-runtime/src/fault.rs
+index bf73fa4..cd627ce 100644
+--- a/crates/metal2vulkan-runtime/src/fault.rs
++++ b/crates/metal2vulkan-runtime/src/fault.rs
+@@ -920,6 +920,8 @@ pub enum RangeKind {
+     HandleLevels,
+     /// A region of an indirect command buffer's execution's preprocess memory.
+     Preprocess,
++    /// The descriptor buffer of sets 1 and 2.
++    Descriptors,
+ }
+ 
+ impl fmt::Display for RangeKind {
+@@ -933,6 +935,7 @@ impl fmt::Display for RangeKind {
+             RangeKind::TexelSwizzles => f.write_str("texture buffer swizzle table"),
+             RangeKind::HandleLevels => f.write_str("texture level table"),
+             RangeKind::Preprocess => f.write_str("preprocess region"),
++            RangeKind::Descriptors => f.write_str("descriptor buffer"),
+         }
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index a667017..3b4fbf0 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -37,6 +37,7 @@ mod d3d11;
+ mod declared;
+ mod deferred;
+ mod depth_stencil;
++mod descriptor_buffer;
+ mod device;
+ mod dgc;
+ mod driver_bugs;
+@@ -135,7 +136,7 @@ pub use counters::{
+ #[cfg(windows)]
+ pub use d3d11::D3d11Plane;
+ pub use depth_stencil::DepthStencilState;
+-pub use device::{Device, DeviceOptions, RawDevice};
++pub use device::{Descriptors, Device, DeviceOptions, RawDevice};
+ pub use early::{Early, EarlyCopy, EarlyLane};
+ pub use encoded::{CommandFactors, CommandPatches, IndirectRenderCommand};
+ pub use encoded_dispatch::IndirectComputeCommand;
+diff --git a/crates/metal2vulkan-runtime/src/own.rs b/crates/metal2vulkan-runtime/src/own.rs
+index b3ad8e4..dd64e8a 100644
+--- a/crates/metal2vulkan-runtime/src/own.rs
++++ b/crates/metal2vulkan-runtime/src/own.rs
+@@ -221,7 +221,9 @@ impl Reads {
+         core: &Core,
+         kernel: OwnKernel,
+     ) -> Result<vk::Pipeline, Error> {
+-        kernel_pipeline(core, &mut self.made, kernel, self.layout)
++        // A layout of its own, whose set stays a set.
++        let layout = (self.layout, vk::PipelineCreateFlags::empty());
++        kernel_pipeline(core, &mut self.made, kernel, layout)
+     }
+ 
+     /// The set's image is `view`, in the general layout.
+@@ -283,7 +285,7 @@ fn kernel_pipeline(
+     core: &Core,
+     made: &mut Vec<(OwnKernel, vk::ShaderModule, vk::Pipeline)>,
+     kernel: OwnKernel,
+-    layout: vk::PipelineLayout,
++    (layout, flags): (vk::PipelineLayout, vk::PipelineCreateFlags),
+ ) -> Result<vk::Pipeline, Error> {
+     if let Some(&(_, _, pipeline)) = made.iter().find(|(held, ..)| *held == kernel) {
+         return Ok(pipeline);
+@@ -296,6 +298,7 @@ fn kernel_pipeline(
+         .module(module)
+         .name(c"main");
+     let info = vk::ComputePipelineCreateInfo::default()
++        .flags(flags)
+         .stage(stage)
+         .layout(layout);
+     let (key, call) = (Some(Key::of(&words)), "vkCreateComputePipelines");
+@@ -385,6 +388,7 @@ fn draw_pipeline(
+     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+     let mut rendering = states.rendering;
+     let info = vk::GraphicsPipelineCreateInfo::default()
++        .flags(core.pipeline_flags())
+         .stages(&stages)
+         .vertex_input_state(&input)
+         .input_assembly_state(&assembly)
+@@ -455,7 +459,8 @@ impl OwnKernels {
+     /// Err: [`Error::Translation`] where the translator makes no module of it for the device's
+     /// profile; [`Error::Vulkan`] where the module or the pipeline cannot be made.
+     pub(crate) fn pipeline(&self, core: &Core, kernel: OwnKernel) -> Result<vk::Pipeline, Error> {
+-        kernel_pipeline(core, &mut lock(&self.made), kernel, core.layout)
++        let layout = (core.layout, core.pipeline_flags());
++        kernel_pipeline(core, &mut lock(&self.made), kernel, layout)
+     }
+ 
+     /// The pipeline of the draw `key` on `core`'s device, made now where it is not yet, as
+diff --git a/crates/metal2vulkan-runtime/src/own_buffer.rs b/crates/metal2vulkan-runtime/src/own_buffer.rs
+index e3ea210..7f394e1 100644
+--- a/crates/metal2vulkan-runtime/src/own_buffer.rs
++++ b/crates/metal2vulkan-runtime/src/own_buffer.rs
+@@ -7,6 +7,7 @@
+ //! off that type is a heap of 246 MiB, which every program on the machine shares.
+ 
+ use crate::counters::{Gauge, Metric, Site};
++use crate::descriptor_buffer;
+ use crate::device::Core;
+ use crate::dgc;
+ use crate::error::Error;
+@@ -33,6 +34,9 @@ pub(crate) enum OwnKind {
+     /// Preprocess memory of generated commands, by address, in a memory type of `bits`, a
+     /// device-local one first; not mapped.
+     Preprocess { bits: u32 },
++    /// Sets 1 and 2 of a device that keeps its descriptors in buffers
++    /// (`crate::descriptor_buffer`): the ring's memory type, mapped, mirrored as a ring block is.
++    Descriptors,
+ }
+ 
+ impl OwnKind {
+@@ -42,7 +46,7 @@ impl OwnKind {
+             OwnKind::RingBlock => Some(Site::RingBlock),
+             OwnKind::Staging => Some(Site::StagingRegion),
+             OwnKind::ZeroSource => Some(Site::ZeroSource),
+-            OwnKind::IndexTable(_) | OwnKind::Preprocess { .. } => None,
++            OwnKind::IndexTable(_) | OwnKind::Preprocess { .. } | OwnKind::Descriptors => None,
+         }
+     }
+ 
+@@ -53,6 +57,7 @@ impl OwnKind {
+             OwnKind::IndexTable(IndexTable::TexelSwizzles) => Some(RangeKind::TexelSwizzles),
+             OwnKind::IndexTable(IndexTable::HandleLevels) => Some(RangeKind::HandleLevels),
+             OwnKind::Preprocess { .. } => Some(RangeKind::Preprocess),
++            OwnKind::Descriptors => Some(RangeKind::Descriptors),
+             OwnKind::Staging | OwnKind::ZeroSource => None,
+         }
+     }
+@@ -66,7 +71,8 @@ impl OwnKind {
+             OwnKind::RingBlock
+             | OwnKind::Staging
+             | OwnKind::ZeroSource
+-            | OwnKind::IndexTable(_) => MemoryClass::Shared,
++            | OwnKind::IndexTable(_)
++            | OwnKind::Descriptors => MemoryClass::Shared,
+         }
+     }
+ 
+@@ -80,6 +86,8 @@ impl OwnKind {
+             OwnKind::ZeroSource => 2,
+             OwnKind::Preprocess { .. } => 3,
+             OwnKind::IndexTable(_) => 4,
++            // No test fails it.
++            OwnKind::Descriptors => 0,
+         }
+     }
+ }
+@@ -99,7 +107,7 @@ pub(crate) struct OwnBuffer {
+     pub(crate) spilled: bool,
+     /// Where the allocation is mapped, whole, until it is freed.
+     host: Option<Mapping>,
+-    /// Under the early lane (`crate::early`), of a ring block or an index table: what the host
++    /// Under the early lane (`crate::early`), of a ring block, an index table or the descriptors: what the host
+     /// writes, copied from there to `buffer`, which then is device-local and not mapped.
+     /// `memory` and `host` are its.
+     mirror: Option<Mirror>,
+@@ -136,11 +144,17 @@ impl OwnBuffer {
+         let device = &core.device;
+         // The device's half of a mirrored block, first: where device memory has no room, the
+         // block is made as without the lane, and read across the link.
+-        let mirrored =
+-            core.early.is_some() && matches!(kind, OwnKind::RingBlock | OwnKind::IndexTable(_));
+-        let mut mirror = match mirrored {
+-            true => device_half(core, len)?,
+-            false => None,
++        let mirrored = core.early.is_some()
++            && matches!(
++                kind,
++                OwnKind::RingBlock | OwnKind::IndexTable(_) | OwnKind::Descriptors
++            );
++        // Both halves of a buffer that holds descriptors take its usage as a descriptor buffer:
++        // the device's for the GPU, the host's where it becomes the block.
++        let usage = match (kind, core.arrays.buffers()) {
++            (OwnKind::RingBlock, Some(_)) => floor::BUFFER_USAGE | descriptor_buffer::RING_USAGE,
++            (OwnKind::Descriptors, _) => floor::BUFFER_USAGE | descriptor_buffer::STORE_USAGE,
++            _ => floor::BUFFER_USAGE,
+         };
+         let mut preprocess = vk::BufferUsageFlags2CreateInfoKHR::default()
+             .usage(dgc::PREPROCESS_USAGE | vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
+@@ -149,7 +163,7 @@ impl OwnBuffer {
+         let info = match kind {
+             // A mirrored block's host half too: it becomes the block where its device half is
+             // dropped below, to spill.
+-            OwnKind::RingBlock | OwnKind::IndexTable(_) => info.usage(floor::BUFFER_USAGE),
++            OwnKind::RingBlock | OwnKind::IndexTable(_) | OwnKind::Descriptors => info.usage(usage),
+             OwnKind::Staging => info.usage(copied | vk::BufferUsageFlags::TRANSFER_DST),
+             OwnKind::ZeroSource => info.usage(copied),
+             OwnKind::Preprocess { .. } => info.push_next(&mut preprocess),
+@@ -162,10 +176,26 @@ impl OwnBuffer {
+         // where the device's generated commands are enabled.
+         unsafe { device.get_device_buffer_memory_requirements(&of, &mut needs) };
+         let requirements = needs.memory_requirements;
++        // A buffer with a descriptor buffer's usage may take other types than one without (RADV
++        // keeps it in the 32-bit address space). The mapped type must be coherent even when
++        // there is no suitable type with all the preferred type's flags.
++        let fitting = |preferred: u32| {
++            fitting(&core.capabilities.memory, preferred, requirements.memory_type_bits)
++        };
+         let memory_type = match kind {
+-            OwnKind::RingBlock | OwnKind::ZeroSource | OwnKind::IndexTable(_) => {
+-                core.memory_types.ring
++            OwnKind::RingBlock | OwnKind::Descriptors => {
++                let ring = core.memory_types.ring;
++                if usage.intersects(descriptor_buffer::STORE_USAGE) {
++                    fitting(ring).ok_or_else(|| {
++                        Error::vulkan("vkGetDeviceBufferMemoryRequirements")(
++                            vk::Result::ERROR_FEATURE_NOT_PRESENT,
++                        )
++                    })?
++                } else {
++                    ring
++                }
+             }
++            OwnKind::ZeroSource | OwnKind::IndexTable(_) => core.memory_types.ring,
+             OwnKind::Staging => core.memory_type(MemoryClass::Shared),
+             OwnKind::Preprocess { bits } => match bits & requirements.memory_type_bits {
+                 0 => {
+@@ -180,11 +210,18 @@ impl OwnBuffer {
+         let shared = core.memory_type(MemoryClass::Shared);
+         let spill = (matches!(
+             kind,
+-            OwnKind::RingBlock | OwnKind::ZeroSource | OwnKind::IndexTable(_)
++            OwnKind::RingBlock
++                | OwnKind::ZeroSource
++                | OwnKind::IndexTable(_)
++                | OwnKind::Descriptors
+         ) && shared != memory_type
+             && core.coherence.is_none()
+             && requirements.memory_type_bits & (1 << shared) != 0)
+             .then_some(shared);
++        let mut mirror = match mirrored {
++            true => device_half(core, len, usage)?,
++            false => None,
++        };
+         let bytes = requirements.size.max(len);
+         let mut flags =
+             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+@@ -371,13 +408,34 @@ impl Half {
+     }
+ }
+ 
+-/// A device-local buffer of `len` bytes and every usage, with its address; `None` where device
+-/// memory is out of room.
+-fn device_half(core: &Core, len: u64) -> Result<Option<Half>, Error> {
++/// The preferred mapped type if allowed, then a type with the same flags or a coherent one.
++fn fitting(memory: &vk::PhysicalDeviceMemoryProperties, preferred: u32, bits: u32) -> Option<u32> {
++    if bits & (1 << preferred) != 0 {
++        return Some(preferred);
++    }
++    let types = memory.memory_types_as_slice();
++    let first = |flags| {
++        (0u32..)
++            .zip(types)
++            .find(|(index, kind)| bits & (1 << index) != 0 && kind.property_flags.contains(flags))
++            .map(|(index, _)| index)
++    };
++    first(types[preferred as usize].property_flags).or_else(|| {
++        first(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)
++    })
++}
++
++/// A device-local buffer of `len` bytes and `usage`, every usage among them, with its address;
++/// `None` where device memory is out of room.
++fn device_half(
++    core: &Core,
++    len: u64,
++    usage: vk::BufferUsageFlags,
++) -> Result<Option<Half>, Error> {
+     let device = &core.device;
+-    let info = core.sharing.of(vk::BufferCreateInfo::default()
+-        .size(len)
+-        .usage(floor::BUFFER_USAGE));
++    let info = core
++        .sharing
++        .of(vk::BufferCreateInfo::default().size(len).usage(usage));
+     let of = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
+     let mut needs = vk::MemoryRequirements2::default();
+     // SAFETY: the device is live, and the create info valid.
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 6650370..a5154f8 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -4070,7 +4070,7 @@ impl Kernel {
+                     stage = stage.push_next(required);
+                 }
+                 let mut info = vk::ComputePipelineCreateInfo::default()
+-                    .flags(flags)
++                    .flags(flags | core.pipeline_flags())
+                     .stage(stage)
+                     .layout(core.kernel_layout(
+                         Size::of(self.interface.views.len()),
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index 9ed841d..3c8205c 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -430,13 +430,13 @@ pub(crate) fn free(core: &Core, object: Free) {
+         Free::TexelView(view) => {
+             // SAFETY: no pending work uses it: every command buffer that used the texture buffer
+             // held it until it retired, and its elements of set 1 are null or another texture's.
+-            unsafe { device.destroy_buffer_view(view, None) };
++            unsafe { crate::texture::destroy_texel_view(core, view) };
+             core.counters.fall(Gauge::Textures);
+         }
+         Free::RowsView(view) => {
+             // SAFETY: no pending work uses it: every command buffer that used the texture held it
+             // until it retired, and its texel-buffer elements are null or another object's.
+-            unsafe { device.destroy_buffer_view(view, None) };
++            unsafe { crate::texture::destroy_texel_view(core, view) };
+             core.counters.fall(Gauge::RowsViews);
+         }
+         Free::SamplerIndex(index, owner, uses) => {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index d40bf52..80e4822 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4321,6 +4321,7 @@ impl RenderCompiled {
+         let core = &self.core;
+         let mut linked = vk::PipelineLibraryCreateInfoKHR::default().libraries(libraries);
+         let mut info = vk::GraphicsPipelineCreateInfo::default()
++            .flags(core.pipeline_flags())
+             .push_next(&mut linked)
+             .layout(self.layout(inputs));
+         if let (Some(pass), _) = self.form(inputs) {
+@@ -4615,6 +4616,7 @@ impl RenderCompiled {
+             None => info.push_next(&mut rendering),
+         };
+         let mut info = info
++            .flags(core.pipeline_flags())
+             .stages(&stages)
+             .viewport_state(&viewport)
+             .rasterization_state(&rasterization)
+@@ -4656,7 +4658,8 @@ impl RenderCompiled {
+             });
+         }
+         let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+-        let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
++        let flags = info.flags | vk::PipelineCreateFlags::LIBRARY_KHR;
++        let info = (info.flags(flags)).push_next(&mut library);
+         let of = (&self.origin, PipelinePart::Library);
+         created_through_cache(core, of, key, CREATE, |cache, feedback| {
+             let info = info.push_next(feedback);
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b5598c3..a356300 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -2670,14 +2670,8 @@ pub(crate) unsafe fn record_ycbcr_rendering(
+         device.cmd_begin_rendering(command, &info);
+         // Set 1 at the command buffer's first graphics pipeline, as a draw binds it.
+         if first {
+-            device.cmd_bind_descriptor_sets(
+-                command,
+-                vk::PipelineBindPoint::GRAPHICS,
+-                core.layout,
+-                1,
+-                &[core.arrays.set()],
+-                &[],
+-            );
++            let point = vk::PipelineBindPoint::GRAPHICS;
++            building.bind_arrays(core, command, point, core.layout);
+         }
+         if bind {
+             device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+@@ -7264,14 +7258,8 @@ impl RenderCommandEncoder {
+         // that layout and update-after-bind.
+         unsafe {
+             if first {
+-                core.device.cmd_bind_descriptor_sets(
+-                    command,
+-                    vk::PipelineBindPoint::GRAPHICS,
+-                    core.layout,
+-                    1,
+-                    &[core.arrays.set()],
+-                    &[],
+-                );
++                let point = vk::PipelineBindPoint::GRAPHICS;
++                building.bind_arrays(core, command, point, core.layout);
+                 self.inputs_bound = false;
+             }
+             // Set 3 after sets 1 and 2, whose binds may leave it unbound, for every pipeline
+diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+index d1972df..fc99a6e 100644
+--- a/crates/metal2vulkan-runtime/src/ring.rs
++++ b/crates/metal2vulkan-runtime/src/ring.rs
+@@ -925,7 +925,7 @@ impl Writes {
+     /// `len` bytes for [`write_at`](Self::write_at) to fill, their tail zeroed: where they lie, and
+     /// their mapping.
+     #[inline]
+-    fn place(
++    pub(crate) fn place(
+         &mut self,
+         core: &Core,
+         len: u64,
+diff --git a/crates/metal2vulkan-runtime/src/stage.rs b/crates/metal2vulkan-runtime/src/stage.rs
+index b7b623a..ca1f3cf 100644
+--- a/crates/metal2vulkan-runtime/src/stage.rs
++++ b/crates/metal2vulkan-runtime/src/stage.rs
+@@ -1032,6 +1032,7 @@ unsafe fn compile_through(
+         stage = stage.push_next(required);
+     }
+     let mut info = vk::ComputePipelineCreateInfo::default()
++        .flags(core.pipeline_flags())
+         .stage(stage)
+         .layout(core.kernel_layout(request.size, request.planes));
+     // As the device makes the pipeline (`crate::pipeline::kernel_robustness`).
+diff --git a/crates/metal2vulkan-runtime/src/tests/arrays.rs b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+index 7684c18..d8da4dc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/arrays.rs
++++ b/crates/metal2vulkan-runtime/src/tests/arrays.rs
+@@ -544,7 +544,7 @@ mod on_device {
+                 false => core.capabilities.in_place_colors,
+             };
+             let made = (buffers, planes, inputs, core.arrays.fetch_elements);
+-            let second = unsafe { Arrays::new(&core.device, &counters, made) }
++            let second = unsafe { Arrays::new(&core.device, &counters, made, None) }
+                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+             let micros = start.elapsed().as_micros();
+             assert_eq!(counters.gauges().device_samplers, 4, "{name}");
+diff --git a/crates/metal2vulkan-runtime/src/tests/capture_replay.rs b/crates/metal2vulkan-runtime/src/tests/capture_replay.rs
+index a4a1516..07fea18 100644
+--- a/crates/metal2vulkan-runtime/src/tests/capture_replay.rs
++++ b/crates/metal2vulkan-runtime/src/tests/capture_replay.rs
+@@ -872,7 +872,8 @@ pub(crate) mod on_device {
+                 | RangeKind::Sparse
+                 | RangeKind::TexelSwizzles
+                 | RangeKind::HandleLevels
+-                | RangeKind::Preprocess => {
++                | RangeKind::Preprocess
++                | RangeKind::Descriptors => {
+                     panic!("{name}: memory a replay could meet and not give up: {span:?}")
+                 }
+             }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index be6bfaa..752b2e6 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -691,11 +691,11 @@ pub(crate) struct TexelRows {
+ ///
+ /// The buffer is `core`'s, of both texel-buffer usages, whose features `format` holds; the range
+ /// lies in it at the alignment both usages take, with no more texels than
+-/// `maxTexelBufferElements`.
++/// `maxTexelBufferElements`; and `address` is the device address of its byte `at`.
+ unsafe fn texel_view(
+     core: &Core,
+     format: vk::Format,
+-    (buffer, at): (vk::Buffer, u64),
++    (buffer, at, address): (vk::Buffer, u64, u64),
+     range: u64,
+ ) -> Result<vk::BufferView, Error> {
+     let info = vk::BufferViewCreateInfo::default()
+@@ -704,8 +704,26 @@ unsafe fn texel_view(
+         .offset(at)
+         .range(range);
+     // SAFETY: the caller's.
+-    unsafe { core.device.create_buffer_view(&info, None) }
+-        .map_err(Error::vulkan("vkCreateBufferView"))
++    let view = unsafe { core.device.create_buffer_view(&info, None) }
++        .map_err(Error::vulkan("vkCreateBufferView"))?;
++    // A descriptor buffer's element is made from the view's address, not from the view.
++    if let Some(buffers) = core.arrays.buffers() {
++        buffers.note_texels(view, (address, range, format));
++    }
++    Ok(view)
++}
++
++/// Destroys `view`, a [`texel_view`] of `core`'s.
++///
++/// # Safety
++///
++/// No pending work and no element uses it.
++pub(crate) unsafe fn destroy_texel_view(core: &Core, view: vk::BufferView) {
++    if let Some(buffers) = core.arrays.buffers() {
++        buffers.forget_texels(view);
++    }
++    // SAFETY: the caller's.
++    unsafe { core.device.destroy_buffer_view(view, None) };
+ }
+ 
+ /// `view` for each of an index's uniform and storage texel-buffer elements that holds it, else
+@@ -798,7 +816,8 @@ impl TexelRows {
+         // view of a texture buffer of its usage takes (`texel_form`), whose buffer features it
+         // holds; the range lies in the memory shaders reach, at the alignment both usages take,
+         // its texels no more than `maxTexelBufferElements`.
+-        let view = unsafe { texel_view(core, format.into(), (of, at), range) }?;
++        let address = BufferObject::gpu_address(buffer) + place.offset;
++        let view = unsafe { texel_view(core, format.into(), (of, at, address), range) }?;
+         core.counters.rise(Gauge::RowsViews);
+         let whole = buffer.span();
+         Ok(Some(TexelRows {
+@@ -4263,7 +4282,7 @@ impl Device {
+                     Err(error) => {
+                         if let Some(rows) = &rows {
+                             // SAFETY: no element holds the view, and nothing else has it.
+-                            unsafe { core.device.destroy_buffer_view(rows.view, None) };
++                            unsafe { destroy_texel_view(core, rows.view) };
+                             core.counters.fall(Gauge::RowsViews);
+                         }
+                         return Err(error);
+@@ -14745,7 +14764,8 @@ impl Device {
+         // SAFETY: the buffer is the device's, of both texel-buffer usages, whose format features
+         // the format holds (`texel_form`); the range lies in its block's bytes, at the alignment
+         // both usages take, its elements no more than `maxTexelBufferElements`.
+-        let view = unsafe { texel_view(core, form.format, (of, base + offset), range) }?;
++        let address = BufferObject::gpu_address(buffer) + offset;
++        let view = unsafe { texel_view(core, form.format, (of, base + offset, address), range) }?;
+         core.counters.rise(Gauge::Textures);
+         // The uniform element where shaders read it, the storage one where they write it: the
+         // format holds the storage texel buffer (`texel_form`), which a slot declared with a

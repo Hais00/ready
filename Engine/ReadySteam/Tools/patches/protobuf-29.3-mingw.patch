@@ -1,0 +1,21 @@
+From: Ready maintainers
+Subject: [PATCH] protobuf 29.3: restrict section-bound weak defaults to supported targets
+
+Source: https://github.com/protocolbuffers/protobuf/releases/tag/v29.3
+SPDX-License-Identifier: BSD-3-Clause
+Copyright 2008 Google Inc. All rights reserved.
+
+LLVM-MinGW defines both __clang__ and __GNUC__, but PE/COFF does not
+provide ELF's __start_pb_defaults and __stop_pb_defaults. Select the same
+portable protobuf default initialization as the other Windows compiler.
+The host protoc and Unix targets are unchanged.
+
+--- a/src/google/protobuf/port_def.inc
++++ b/src/google/protobuf/port_def.inc
+@@ -653,5 +653,5 @@
+ #endif
+ #if defined(__GNUC__) && defined(__clang__) && !defined(__APPLE__) && \
+-    !defined(_MSC_VER)
++    !defined(_MSC_VER) && !defined(_WIN32)
+ #define PROTOBUF_DESCRIPTOR_WEAK_MESSAGES_ALLOWED
+ #endif

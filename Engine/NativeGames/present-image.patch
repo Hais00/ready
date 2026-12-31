@@ -1,0 +1,26 @@
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -9618,4 +9618,23 @@
+ impl Texture {
++    /// Borrow the native image of a private, single-sample BGRA drawable
++    /// on the same Vulkan device. Ready must complete the producing command
++    /// buffer, keep the texture alive, and restore the image layout before
++    /// returning from Device::with_present_queue. Ownership never transfers.
++    pub fn ready_color_image(&self) -> Option<(vk::Image, vk::ImageLayout, vk::ImageUsageFlags)> {
++        let d = self.descriptor();
++        if d.texture_type != TextureType::Type2D || d.sample_count != 1
++            || d.storage_mode != StorageMode::Private || d.pixel_format != PixelFormat::BGRA8Unorm
++            || d.mipmap_level_count != 1 || d.array_length != 1 || self.inner.named.is_some()
++        {
++            return None;
++        }
++        let native = self.inner.imaged();
++        if native.format != vk::Format::B8G8R8A8_UNORM || native.aspects != vk::ImageAspectFlags::COLOR {
++            return None;
++        }
++        Some((native.image, native.home, native.usage))
++    }
++
+     /// The same texture, held with `device`: a recording that outlives its command buffer's commit
+     /// holds it with one of the runtime's own ([`Device::aside`]).
+     pub(crate) fn held_with(&self, device: &Device) -> Texture {

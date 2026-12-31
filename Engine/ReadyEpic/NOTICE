@@ -1,0 +1,17 @@
+ReadyEpic
+=========
+
+ReadyEpic and ReadyEpicKit are licensed under GPL-3.0-only. The GPL text
+accompanies the framework and is available in the repository as LICENSE.
+
+The Epic service interfaces and BuildPatch formats interoperate with
+Legendary 0.20.43, by Rodney and the Legendary contributors, under GPLv3.
+The C++ port follows Legendary's OAuth, catalog, entitlement, launch, asset,
+ticket, BuildPatch, and save packing behavior. The built-in default Epic Games
+Launcher OAuth client identifiers, User-Agent defaults, and egl_config update
+handling follow legendary/api/egs.py and legendary/api/lgd.py. See the pinned
+archive in source.json for the corresponding Legendary reference and its license.
+
+ReadyEpic uses nlohmann JSON v3.11.3 under the MIT license. The pinned header
+sources and their LICENSE.MIT retain Niels Lohmann and contributors'
+copyright and terms. macOS supplies libcurl, zlib, and system frameworks.

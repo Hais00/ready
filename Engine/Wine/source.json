@@ -1,0 +1,29 @@
+{
+  "wine": {
+    "description": "Wine 12.0-rc1, built for aarch64 + ARM64EC + i386 PE and macOS arm64 Unix side",
+    "git": "https://gitlab.winehq.org/wine/wine.git",
+    "tag": "wine-12.0-rc1",
+    "commit": "42c95e676ec8d00245af5839d39ba330dc6576d0",
+    "networkPolicySHA256": "fb0dce488629bda12f08192da0c5133032f5794bc2404010d61c168c8bc610f8",
+    "patches": [
+      "patches/0001-ready-in-process.patch",
+      "patches/0002-ready-hosted-presentation.patch",
+      "patches/0003-ready-vulkan-gpu-luid.patch",
+      "patches/0004-ready-msync-abandon-real-driver-ags.patch",
+      "patches/0008-ready-fex-jit.patch",
+      "patches/0009-ready-use-adapter-snapshot.patch",
+      "patches/0010-ready-controller-bus.patch",
+      "patches/0011-cache-memory-queries.patch",
+      "patches/0012-defer-suspend-during-thread-init.patch",
+      "patches/0013-darwin-write-watch.patch",
+      "patches/0014-darwin-wow64-vulkan.patch",
+      "patches/0015-darwin-audio-period.patch",
+      "patches/0016-darwin-audio-clock.patch",
+      "patches/0017-darwin-audio-events.patch",
+   "patches/0018-darwin-d3dmetal-window-table.patch",
+   "patches/0019-darwin-suspend-in-host-code.patch",
+   "patches/0020-dll-path-prepend.patch",
+   "patches/0021-arm64ec-code-map-limit.patch"
+    ]
+  }
+}

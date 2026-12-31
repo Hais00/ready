@@ -1,0 +1,20 @@
+{
+  "app_id": 440,
+  "synthetic": true,
+  "files": [
+    {
+      "name": "saves/slot1.bin",
+      "fixture_file": "save_slot1.bin",
+      "size_bytes": 24,
+      "sha1_hex": "5d0bec6487c6b9cfff4eacf9b19db028c77fc015",
+      "modified_unix": 1700000001
+    },
+    {
+      "name": "saves/slot1_v2.bin",
+      "fixture_file": "save_slot1_v2.bin",
+      "size_bytes": 32,
+      "sha1_hex": "4d99a2de821dd405a939c5289b7327a711a98ad9",
+      "modified_unix": 1700000002
+    }
+  ]
+}

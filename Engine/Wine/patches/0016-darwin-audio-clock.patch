@@ -1,0 +1,148 @@
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index f124c18..5be4215 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -31,7 +31,9 @@
+ 
+ #include <stdarg.h>
+ 
++#include <dlfcn.h>
+ #include <errno.h>
++#include <stdint.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -76,8 +78,22 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
+ 
++/* Optional native output clock, exported by the Ready host executable.
++ * Each stream owns a separate context. Only setup resolves the symbol. */
++struct ready_audio_clock_v1
++{
++    void *(*create)(uint32_t rate, uint32_t channels, uint32_t format, uint32_t planar);
++    void (*write)(void *context, uint32_t frames);
++    void (*render)(void *context, uint64_t host_ticks, uint32_t queued, uint32_t frames, AudioBufferList *buffers);
++    void (*reset)(void *context);
++    void (*destroy)(void *context);
++    void (*pause)(void *context);
++};
++
+ struct coreaudio_stream
+ {
++    const struct ready_audio_clock_v1 *audio_clock;
++    void *audio_context;
+     os_unfair_lock lock;
+     AudioComponentInstance unit;
+     AudioComponentInstance mixer_unit;
+@@ -439,6 +455,47 @@ static void convert_to_canonical(const struct coreaudio_stream *stream, const BY
+     }
+ }
+ 
++/* Format codes match the hosted audio ABI. The spatial mixer receives
++ * one float plane per input channel, before its downmix to the device. */
++static uint32_t ready_render_format(const struct coreaudio_stream *stream)
++{
++    const AudioStreamBasicDescription *desc = &stream->dev_desc;
++
++    if (stream->mixer_unit) return 4;
++    if (desc->mFormatID != kAudioFormatLinearPCM ||
++        desc->mBytesPerFrame * 8 != desc->mBitsPerChannel * desc->mChannelsPerFrame) return 0;
++    if (desc->mFormatFlags & kAudioFormatFlagIsFloat)
++        return desc->mBitsPerChannel == 32 ? 4 : desc->mBitsPerChannel == 64 ? 6 : 0;
++    switch (desc->mBitsPerChannel)
++    {
++    case 8: return 5;
++    case 16: return 1;
++    case 24: return 2;
++    case 32: return 3;
++    default: return 0;
++    }
++}
++
++static void ready_render_init(struct coreaudio_stream *stream)
++{
++    const struct ready_audio_clock_v1 *(*provider)(void);
++    const struct ready_audio_clock_v1 *api;
++    uint32_t format;
++
++    if (stream->flow != eRender || !(format = ready_render_format(stream))) return;
++    provider = dlsym(RTLD_DEFAULT, "ready_wine_audio_clock_v1");
++    if (!provider || !(api = provider()) || !api->create || !api->write || !api->render ||
++        !api->reset || !api->destroy || !api->pause) return;
++    stream->audio_context = api->create(stream->fmt->nSamplesPerSec, stream->fmt->nChannels,
++                                        format, stream->mixer_unit != NULL);
++    if (stream->audio_context) stream->audio_clock = api;
++}
++
++static void ready_render_destroy(struct coreaudio_stream *stream)
++{
++    if (stream->audio_clock) stream->audio_clock->destroy(stream->audio_context);
++}
++
+ /* CA is pulling data from us */
+ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+@@ -480,6 +537,14 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+     if(nframes > to_copy_frames)
+         ca_silence_buffer(data, stream, to_copy_frames, nframes - to_copy_frames);
+ 
++    /* Apply the output adjustment to this render buffer only. Include any
++     * underrun silence and leave the WASAPI ring and position untouched. */
++    if (stream->playing && stream->audio_clock && nframes)
++    {
++        const uint64_t ticks = ts && (ts->mFlags & kAudioTimeStampHostTimeValid) ? ts->mHostTime : 0;
++        stream->audio_clock->render(stream->audio_context, ticks, stream->held_frames + to_copy_frames,
++                                    nframes, data);
++    }
+     os_unfair_lock_unlock(&stream->lock);
+ 
+     return noErr;
+@@ -1334,6 +1399,7 @@ static NTSTATUS unix_create_stream(void *args)
+                                   kAudioUnitScope_Output, 1, &input, sizeof(input));
+     }else{
+         AudioComponentInstance input_unit = stream->mixer_unit ? stream->mixer_unit : stream->unit;
++        ready_render_init(stream);
+         input.inputProc = ca_render_cb;
+         sc = AudioUnitSetProperty(input_unit, kAudioUnitProperty_SetRenderCallback,
+                                   kAudioUnitScope_Input, 0, &input, sizeof(input));
+@@ -1379,6 +1445,7 @@ end:
+         if(stream->converter) AudioConverterDispose(stream->converter);
+         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
+         if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++        ready_render_destroy(stream);
+         free(stream->fmt);
+         free(stream);
+     } else {
+@@ -1407,6 +1474,7 @@ static NTSTATUS unix_release_stream( void *args )
+     }
+ 
+     if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
++    ready_render_destroy(stream);
+     if(stream->converter) AudioConverterDispose(stream->converter);
+     free(stream->resamp_buffer);
+     free(stream->wrap_buffer);
+@@ -1794,6 +1862,7 @@ static NTSTATUS unix_stop(void *args)
+         params->result = S_FALSE;
+     else{
+         stream->playing = FALSE;
++        if (stream->audio_clock) stream->audio_clock->pause(stream->audio_context);
+         params->result = S_OK;
+     }
+ 
+@@ -1818,6 +1887,7 @@ static NTSTATUS unix_reset(void *args)
+             stream->written_frames = 0;
+         else
+             stream->written_frames += stream->held_frames;
++        if (stream->audio_clock) stream->audio_clock->reset(stream->audio_context);
+         stream->held_frames = 0;
+         stream->lcl_offs_frames = 0;
+         stream->wri_offs_frames = 0;
+@@ -1922,6 +1992,7 @@ static NTSTATUS unix_release_render_buffer(void *args)
+         stream->held_frames += params->written_frames;
+         stream->written_frames += params->written_frames;
+         stream->getbuf_last = 0;
++        if (stream->audio_clock) stream->audio_clock->write(stream->audio_context, params->written_frames);
+ 
+         params->result = S_OK;
+     }

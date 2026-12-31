@@ -1,0 +1,82 @@
+Subject: Isolate application shader archives by Vulkan adapter
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://github.com/HansKristian-Work/vkd3d-proton.git
+Revision: 16ff748bd71a8662ac993fdf66f79370357608c4
+
+Ready keeps one cache directory per profile and game. Keep separate readers
+and writers per adapter so switching GPUs cannot invalidate pending updates.
+Preserve the upstream notices of Philip Rebohle and Hans-Kristian Arntzen
+for Valve Corporation.
+
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -3213,6 +3213,7 @@
+     const char *app_name_str = NULL;
+     char path_buf[VKD3D_PATH_MAX];
+     char app_name[VKD3D_PATH_MAX];
++    char cache_name[sizeof("vkd3d-proton.ffffffff-ffffffff")];
+     VKD3D_UNUSED size_t i, n;
+     const char *separator;
+     const char *path;
+@@ -3243,6 +3244,34 @@
+     else
+         separator = "";
+
++    /* A stream archive is valid for one adapter. Sharing its writer
++     * across adapters discards pending entries before the next merge.
++     * Keep the unscoped working-directory name and all header validation. */
++    if (path)
++    {
++        const VkPhysicalDeviceProperties *props = &device->device_info.properties2.properties;
++        size_t used = strlen(path) + strlen(separator) + sizeof(".cache.write");
++
++#ifdef _WIN32
++        if (*path == '/')
++            used += 2; /* Wine drive prefix. */
++#endif
++        if (app_name_str)
++            used += 1 + strlen(app_name_str);
++        snprintf(cache_name, sizeof(cache_name), "vkd3d-proton.%04x-%04x",
++                props->vendorID, props->deviceID);
++        /* For PCI IDs the short name fits the original prefix exactly. */
++        if (used + strlen(cache_name) > sizeof(cache->read_path))
++            snprintf(cache_name, sizeof(cache_name), "vk-%04x-%04x", props->vendorID, props->deviceID);
++        if (used + strlen(cache_name) > sizeof(cache->read_path))
++        {
++            WARN("Skipping disk cache because the file name would be truncated.\n");
++            return S_OK;
++        }
++    }
++    else
++        strcpy(cache_name, "vkd3d-proton");
++
+ #ifdef _WIN32
+     /* Wine has some curious bugs when it comes to MoveFileA, DeleteFileA and RenameFileA.
+      * RenameFileA only works if we use Windows style paths with back-slashes (not forward slashes) for whatever reason.
+@@ -3251,20 +3280,15 @@
+      * Normally Wine accepts Unix style paths, but not here for whatever reason. */
+
+     if (path && path[0] == '/')
+-        snprintf(cache->read_path, sizeof(cache->read_path), "Z:\\%s%svkd3d-proton", path + 1, separator);
+-    else if (path)
+-        snprintf(cache->read_path, sizeof(cache->read_path), "%s%svkd3d-proton", path, separator);
++        snprintf(cache->read_path, sizeof(cache->read_path), "Z:\\%s%s%s", path + 1, separator, cache_name);
+     else
+-        strcpy(cache->read_path, "vkd3d-proton");
+-
++#endif
++        snprintf(cache->read_path, sizeof(cache->read_path), "%s%s%s", path ? path : "", separator, cache_name);
++
++#ifdef _WIN32
+     for (i = 0, n = strlen(cache->read_path); i < n; i++)
+         if (cache->read_path[i] == '/')
+             cache->read_path[i] = '\\';
+-#else
+-    if (path)
+-        snprintf(cache->read_path, sizeof(cache->read_path), "%s%svkd3d-proton", path, separator);
+-    else
+-        strcpy(cache->read_path, "vkd3d-proton");
+ #endif
+
+     if (app_name_str)

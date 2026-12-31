@@ -1,0 +1,95 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -3120,6 +3120,9 @@
+                         false => ended,
+                     }
+                 };
++                if pass_homed && ended.is_ok() {
++                    self.count(Metric::TerminalPassHomeBarriersFolded);
++                }
+                 ended.map_err(|result| self.unended(result))
+             }
+             None => Ok(()),
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1869,6 +1869,18 @@
+             counts[Metric::BufferSetMissOther].load(Relaxed),
+             counts[Metric::BufferSetsOlder].load(Relaxed),
+             counts[Metric::AddressDispatches].load(Relaxed),
++        ]
++    }
++
++    /// Sampled counts for indexed rebases, repeated clears, terminal pass-home barriers and
++    /// joined renderings. Each is published from the recording tally, then loaded independently.
++    pub fn ready_render_optimization_hits(&self) -> [u64; 4] {
++        let counts = &self.atomics.counts;
++        [
++            counts[Metric::IndexedRebasesAvoidingBind].load(Relaxed),
++            counts[Metric::RepeatedRenderClearsElided].load(Relaxed),
++            counts[Metric::TerminalPassHomeBarriersFolded].load(Relaxed),
++            counts[Metric::RenderingsJoined].load(Relaxed),
+         ]
+     }
+ 
+@@ -4043,6 +4055,12 @@
+     /// but copies counted in [`copies_ahead`](Self::copies_ahead). No Metal counterpart: a Metal
+     /// render encoder is one pass.
+     renderings_joined: u64 = RenderingsJoined,
++    /// Direct indexed draws that reused a different bound offset by advancing firstIndex.
++    indexed_rebases_avoiding_bind: u64 = IndexedRebasesAvoidingBind,
++    /// Joined render encoders whose redundant matching clear was left out.
++    repeated_render_clears_elided: u64 = RepeatedRenderClearsElided,
++    /// Separate terminal pass-home barrier calls replaced by the segment closing barrier.
++    terminal_pass_home_barriers_folded: u64 = TerminalPassHomeBarriersFolded,
+     /// Copies between two buffers recorded ahead of their segment's commands, as their order among
+     /// them does not matter, so that a rendering left open goes on: none of the segment's earlier
+     /// commands reads or writes the bytes the copy writes, or writes those it reads. No Metal
+--- a/crates/metal2vulkan-runtime/src/joined.rs
++++ b/crates/metal2vulkan-runtime/src/joined.rs
+@@ -38,7 +38,7 @@
+ use crate::hazard::Access;
+ use crate::kept::{ByKind, Lent};
+ use crate::over::Reached;
+-use crate::pass::{Pass, RenderPassDescriptor};
++use crate::pass::{LoadAction, Pass, RenderPassDescriptor};
+ use crate::render::RenderPipelineState;
+ use crate::render_encoder::InlineBarriers;
+ use crate::texture::{TextureInner, TextureObject};
+@@ -462,6 +462,11 @@
+             return None;
+         }
+         self.count(Metric::RenderingsJoined);
++        // An accepted Clear on a named attachment is the identical-clear continuation.
++        let color = &d.color_attachments[0];
++        if color.texture.is_some() && color.load_action == LoadAction::Clear {
++            self.count(Metric::RepeatedRenderClearsElided);
++        }
+         self.open_pass.take()
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1107,6 +1107,9 @@
+         let first = index.1.checked_sub(indices.offset)
+             .and_then(|start| building.held_first_index(index, start, index_count));
+         if let Some(first) = first {
++            if first != 0 {
++                building.count(Metric::IndexedRebasesAvoidingBind);
++            }
+             return first;
+         }
+     }
+@@ -7430,8 +7433,11 @@
+                         }
+                     }
+                     _ => {
+-                        first_index = bind_index(building, device, command, (buffer, offset, ty),
+-                                                 call, PLAIN && !restart);
++                        // A twin can record the draw as indirect, with firstIndex = 0.
++                        first_index = bind_index(
++                            building, device, command, (buffer, offset, ty), call,
++                            PLAIN && !restart && twin == vk::Pipeline::null(),
++                        );
+                     }
+                 }
+             }

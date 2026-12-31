@@ -1,0 +1,99 @@
+Ready userspace A64 CPU. Base https://github.com/lioncash/dynarmic.git
+at a41c380246d3d9f9874f0f792d234dc0cc17c180. Original files
+Copyright (c) 2018, 2022 MerryMage. SPDX-License-Identifier: 0BSD
+
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector.cpp
+@@ -864,10 +864,10 @@
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorMaxS64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+-    (void)code;
+-    (void)ctx;
+-    (void)inst;
+-    ASSERT_FALSE("Unimplemented");
++    EmitThreeOp(code, ctx, inst, [&](auto& result, auto& a, auto& b) {
++        code.CMGT(result->D2(), a->D2(), b->D2());
++        code.BSL(result->B16(), a->B16(), b->B16());
++    });
+ }
+ 
+ template<>
+@@ -887,10 +887,10 @@
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorMaxU64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+-    (void)code;
+-    (void)ctx;
+-    (void)inst;
+-    ASSERT_FALSE("Unimplemented");
++    EmitThreeOp(code, ctx, inst, [&](auto& result, auto& a, auto& b) {
++        code.CMHI(result->D2(), a->D2(), b->D2());
++        code.BSL(result->B16(), a->B16(), b->B16());
++    });
+ }
+ 
+ template<>
+@@ -910,10 +910,10 @@
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorMinS64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+-    (void)code;
+-    (void)ctx;
+-    (void)inst;
+-    ASSERT_FALSE("Unimplemented");
++    EmitThreeOp(code, ctx, inst, [&](auto& result, auto& a, auto& b) {
++        code.CMGT(result->D2(), a->D2(), b->D2());
++        code.BSL(result->B16(), b->B16(), a->B16());
++    });
+ }
+ 
+ template<>
+@@ -933,10 +933,10 @@
+ 
+ template<>
+ void EmitIR<IR::Opcode::VectorMinU64>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+-    (void)code;
+-    (void)ctx;
+-    (void)inst;
+-    ASSERT_FALSE("Unimplemented");
++    EmitThreeOp(code, ctx, inst, [&](auto& result, auto& a, auto& b) {
++        code.CMHI(result->D2(), a->D2(), b->D2());
++        code.BSL(result->B16(), b->B16(), a->B16());
++    });
+ }
+ 
+ template<>
+--- a/src/dynarmic/frontend/A64/translate/impl/impl.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/impl.cpp
+@@ -14,8 +14,9 @@
+ namespace Dynarmic::A64 {
+ 
+ bool TranslatorVisitor::InterpretThisInstruction() {
+-    ir.SetTerm(IR::Term::Interpret(*ir.current_location));
+-    return false;
++    // The A64 host backend has no Interpret terminal. Unsupported guest
++    // instructions belong to the guest exception path.
++    return UnallocatedEncoding();
+ }
+ 
+ bool TranslatorVisitor::UnpredictableInstruction() {
+--- a/src/dynarmic/frontend/A64/translate/impl/system.cpp
++++ b/src/dynarmic/frontend/A64/translate/impl/system.cpp
+@@ -14,6 +14,8 @@
+     CNTFRQ_EL0 = 0b11'1110'011'000'0000,
+     // Counter-timer Physical Count register
+     CNTPCT_EL0 = 0b11'1110'011'001'0000,
++    // LKD virtual time has zero offset from the guest monotonic counter.
++    CNTVCT_EL0 = 0b11'1110'011'010'0000,
+     // Cache Type Register
+     CTR_EL0 = 0b11'0000'011'001'0000,
+     // Data Cache Zero ID register
+@@ -124,6 +126,7 @@
+     case SystemRegisterEncoding::CNTFRQ_EL0:
+         X(32, Rt, ir.GetCNTFRQ());
+         return true;
++    case SystemRegisterEncoding::CNTVCT_EL0:
+     case SystemRegisterEncoding::CNTPCT_EL0:
+         // HACK: Ensure that this is the first instruction in the block it's emitted in, so the cycle count is most up-to-date.
+         if (!ir.block.empty() && !options.wall_clock_cntpct) {

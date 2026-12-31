@@ -1,0 +1,155 @@
+Subject: Remember disjoint D3D12 reads on one UPLOAD page
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://github.com/HansKristian-Work/vkd3d-proton.git
+Revision: 16ff748bd71a8662ac993fdf66f79370357608c4
+
+Apply after explicit-upload-ranges.patch. Retain the single interval for
+contiguous reads, and allocate a byte validity mask on the first gap in
+a snapshot. Pitched texture rows and sparse copies then survive replay.
+On allocation failure keep the existing interval fallback and the dirty
+write watch. Preserve the upstream copyright and license in both files.
+
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+index 56a62354..6f023560 100644
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -268,7 +268,12 @@ void vkd3d_memory_transfer_queue_cleanup(struct vkd3d_memory_transfer_queue *que
+             vkd3d_free_device_memory(queue->device, &slot->memory);
+     }
+ 
+-    vkd3d_free(queue->upload_cache);
++    if (queue->upload_cache)
++    {
++        for (size_t i = 0; i < ARRAY_SIZE(queue->upload_cache->masks); i++)
++            vkd3d_free(queue->upload_cache->masks[i]);
++        vkd3d_free(queue->upload_cache);
++    }
+     vkd3d_free(queue->tracked_resources);
+     vkd3d_free(queue->transfers);
+ 
+@@ -1005,9 +1010,49 @@ static HRESULT vkd3d_expire_upload(struct vkd3d_memory_transfer_queue *queue,
+     return first < end ? vkd3d_upload_copy(queue, shadow, first, end - first) : S_OK;
+ }
+ 
++/* Allocate masks only for slots with disjoint reads, in 32 KiB groups.
++ * Full pages and contiguous intervals need no mask access. */
++static struct vkd3d_upload_mask *vkd3d_upload_get_mask(struct vkd3d_upload_cache *cache, unsigned int index)
++{
++    struct vkd3d_upload_mask **group = &cache->masks[index / VKD3D_UPLOAD_MASK_GROUP];
++    if (!*group)
++    {
++        if (cache->mask_oom)
++            return NULL;
++        if (!(*group = vkd3d_malloc(VKD3D_UPLOAD_MASK_GROUP * sizeof(**group))))
++        {
++            cache->mask_oom = true;
++            return NULL;
++        }
++    }
++    return &(*group)[index % VKD3D_UPLOAD_MASK_GROUP];
++}
++
++/* Return true if every requested byte was already present. A newly
++ * covered byte forces a copy even if old slot contents happen to match. */
++static bool vkd3d_upload_mask_cover(struct vkd3d_upload_mask *mask, size_t begin, size_t end)
++{
++    size_t i, first = begin / 64, last = (end - 1) / 64;
++    bool covered = true;
++    for (i = first; i <= last; i++)
++    {
++        uint64_t bits = UINT64_MAX;
++        if (i == first)
++            bits <<= begin % 64;
++        if (i == last)
++            bits &= UINT64_MAX >> (63 - (end - 1) % 64);
++        if ((mask->valid[i] & bits) != bits)
++        {
++            mask->valid[i] |= bits;
++            covered = false;
++        }
++    }
++    return covered;
++}
++
+ /* A partial page stays watched and dirty. Never re-arm it or treat its
+- * untouched bytes as a valid snapshot. Remember one contiguous interval
+- * per slot. A gap loses cache coverage, never the pending CPU write. */
++ * untouched bytes as a valid snapshot. Track a contiguous interval until
++ * a gap appears, e.g. between pitched texture rows on the same page. */
+ static HRESULT vkd3d_upload_edge(struct vkd3d_memory_transfer_queue *queue, struct vkd3d_upload_shadow *shadow,
+         size_t pos, size_t begin, size_t end)
+ {
+@@ -1033,10 +1078,31 @@ static HRESULT vkd3d_upload_edge(struct vkd3d_memory_transfer_queue *queue, stru
+     snapshot->visited = cache->serial;
+     left = max(begin, pos + snapshot->begin);
+     right = min(end, pos + snapshot->end);
+-    if (left > right)
++    if (!snapshot->end || left > right)
+     {
+-        snapshot->begin = begin - pos;
+-        snapshot->end = end - pos;
++        struct vkd3d_upload_mask *mask = vkd3d_upload_get_mask(cache, page->slot - 1);
++        if (mask)
++        {
++            bool covered;
++            if (snapshot->end)
++            {
++                /* A recycled slot may still have the previous owner's mask. */
++                memset(mask, 0, sizeof(*mask));
++                vkd3d_upload_mask_cover(mask, snapshot->begin, snapshot->end);
++                snapshot->begin = snapshot->end = 0;
++            }
++            covered = vkd3d_upload_mask_cover(mask, begin - pos, end - pos);
++            if (end - begin == 4096)
++                snapshot->end = 4096;
++            if (covered && !memcmp(cache->bytes[page->slot - 1] + (begin - pos), shadow->base + begin, end - begin))
++                return S_OK;
++        }
++        else
++        {
++            /* Memory pressure only loses cache coverage. Keep the watch. */
++            snapshot->begin = begin - pos;
++            snapshot->end = end - pos;
++        }
+     }
+     else
+     {
+@@ -2572,6 +2638,8 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
+                     cache->serial = 0;
+                     memset(cache->pending, 0, sizeof(cache->pending));
+                     memset(cache->snapshots, 0, sizeof(cache->snapshots));
++                    memset(cache->masks, 0, sizeof(cache->masks));
++                    cache->mask_oom = false;
+                     cache->available = VKD3D_UPLOAD_CACHE_PAGES;
+                     for (i = 0; i < cache->available; i++)
+                         cache->slots[i] = i + 1;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 90e32fc6..8415325e 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -969,9 +969,16 @@ struct vkd3d_upload_snapshot
+ {
+     struct vkd3d_upload_page *owner;
+     uint32_t visited;
++    /* A live snapshot with end == 0 uses a byte validity bitmap. */
+     uint16_t begin, end;
+ };
+ 
++#define VKD3D_UPLOAD_MASK_GROUP 64
++struct vkd3d_upload_mask
++{
++    uint64_t valid[4096 / 64];
++};
++
+ struct vkd3d_upload_cache
+ {
+     struct vkd3d_upload_snapshot snapshots[VKD3D_UPLOAD_CACHE_PAGES];
+@@ -981,6 +988,8 @@ struct vkd3d_upload_cache
+     uint16_t slots[VKD3D_UPLOAD_CACHE_PAGES];
+     /* Identity only. No pointer to a freed object is ever dereferenced. */
+     uintptr_t pending[VKD3D_UPLOAD_CACHE_PAGES];
++    struct vkd3d_upload_mask *masks[VKD3D_UPLOAD_CACHE_PAGES / VKD3D_UPLOAD_MASK_GROUP];
++    bool mask_oom;
+ };
+ 
+ struct vkd3d_upload_shadow

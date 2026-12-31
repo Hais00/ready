@@ -1,0 +1,897 @@
+SPDX-License-Identifier: GPL-3.0-only
+LKD (GPL-3.0-only), Copyright (c) the Voile-LKD contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810
+
+Ready: the names in the folders of a slow disk stay in memory, so a missing file or a listing does not wait for a hard
+disk (src/fs/names.c). Every answer is compared with the folder's own times. Test: lkd/tests/test_fs_names.c.
+
+diff --git a/lkd/src/fs/dir.c b/lkd/src/fs/dir.c
+index d7a6e6e..1b4fea2 100644
+--- a/lkd/src/fs/dir.c
++++ b/lkd/src/fs/dir.c
+@@ -49,6 +49,14 @@ static int snapshot(lkd_task *t, lkd_fdobj *o, struct fs_file *f)
+     int rc = 0;
+     const char *gp = o->gpath ? o->gpath : "/";
+     if (o->host_fd >= 0) {
++        struct stat st;
++        struct fs_names *kept = fs_names_get(o->host_fd, &st);
++        for (size_t i = 0; kept && rc == 0 && i < fs_names_count(kept); i++) {
++            const struct fs_dirent *e = fs_names_at(kept, i);
++            rc = snap_add(f, &cap, e->name, e->ino, e->type, 1);
++        }
++        if (kept) { fs_names_put(kept); goto mounts; }
++        uint64_t began = fs_names_clock();
+         /* the descriptor is open for search only (fs_open_host): read the same directory through "." */
+         int d = openat(o->host_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+         if (d < 0) return LKD_HOST_ERR();
+@@ -62,6 +70,7 @@ static int snapshot(lkd_task *t, lkd_fdobj *o, struct fs_file *f)
+             if (rc < 0) break;
+         }
+         closedir(dir);
++        if (rc == 0) fs_names_listed(o->host_fd, &st, began, f->ents, f->nents);
+     } else {
+         rc = snap_add(f, &cap, ".", o->ino ? o->ino : name_hash(gp), LX_DT_DIR, 1);
+         if (rc == 0) rc = snap_add(f, &cap, "..", name_hash(".."), LX_DT_DIR, 0);
+@@ -83,6 +92,7 @@ static int snapshot(lkd_task *t, lkd_fdobj *o, struct fs_file *f)
+             }
+         }
+     }
++mounts:;
+     /* Mount points directly below this directory. */
+     size_t gl = strlen(gp);
+     int n = fs_mount_count();
+diff --git a/lkd/src/fs/fs_init.c b/lkd/src/fs/fs_init.c
+index 97f4d8a..c5a458c 100644
+--- a/lkd/src/fs/fs_init.c
++++ b/lkd/src/fs/fs_init.c
+@@ -76,11 +76,13 @@ void lkd_fs_fork_prepare(lkd_task *t, uint64_t clone_flags)
+     (void)t; (void)clone_flags;
+     lkd_fs_fsctx_fork_prepare();
+     fs_fdtables_fork_prepare();
++    fs_names_fork_prepare();
+ }
+ 
+ void lkd_fs_fork_parent(lkd_task *t, pid_t host_child)
+ {
+     (void)t; (void)host_child;
++    fs_names_fork_parent();
+     fs_fdtables_fork_parent();
+     lkd_fs_fsctx_fork_parent();
+ }
+@@ -88,6 +90,7 @@ void lkd_fs_fork_parent(lkd_task *t, pid_t host_child)
+ void lkd_fs_fork_child(lkd_task *t)
+ {
+     (void)t;
++    fs_names_fork_child();
+     fs_fdtables_fork_child();
+     lkd_fs_fsctx_fork_child();
+     fs_side_lock_fork_child();
+diff --git a/lkd/src/fs/fs_priv.h b/lkd/src/fs/fs_priv.h
+index 72e383f..ade534e 100644
+--- a/lkd/src/fs/fs_priv.h
++++ b/lkd/src/fs/fs_priv.h
+@@ -33,6 +33,7 @@ struct fs_mount {
+     void *priv;
+     int id;                      /* mount id for mountinfo and statx */
+     uint64_t lx_dev;             /* Linux st_dev of the mount root */
++    dev_t dev;                   /* host device of the mount root (FS_MNT_HOST) */
+     char fstype[32];
+ };
+ 
+@@ -119,6 +120,26 @@ struct fs_file {
+ 
+ struct fs_dirent { char *name; uint64_t ino; uint8_t type; };
+ 
++/* ---- Names of the folders of a slow disk (names.c) --------------------------------------------- */
++
++struct fs_names;
++struct fs_names_counts { _Atomic uint64_t missing, served, listed, warmed; };
++extern struct fs_names_counts fs_names_counts;
++extern _Atomic uint64_t fs_names_slow_ns;
++uint64_t fs_names_clock(void);
++void fs_names_took(dev_t dev, uint64_t began);
++int fs_names_any(void);
++int fs_names_disk(dev_t dev);
++int fs_names_missing(const struct stat *dir, const char *host, const char *name);
++struct fs_names *fs_names_get(int fd, struct stat *st);
++size_t fs_names_count(const struct fs_names *n);
++const struct fs_dirent *fs_names_at(const struct fs_names *n, size_t i);
++void fs_names_put(struct fs_names *n);
++void fs_names_listed(int fd, const struct stat *before, uint64_t began, const struct fs_dirent *ents, size_t count);
++void fs_names_fork_prepare(void);
++void fs_names_fork_parent(void);
++void fs_names_fork_child(void);
++
+ uint64_t fs_memfd_bias(lkd_fdobj *o);   /* host phase of a memfd, 0 otherwise (memfd.c) */
+ extern const lkd_fd_ops fs_file_ops, fs_dir_ops, fs_path_ops, fs_stream_ops, fs_pipe_ops, fs_memfd_ops;
+ 
+diff --git a/lkd/src/fs/names.c b/lkd/src/fs/names.c
+new file mode 100644
+index 0000000..5d4fa10
+--- /dev/null
++++ b/lkd/src/fs/names.c
+@@ -0,0 +1,417 @@
++/* names.c: the names in the folders of a slow disk, kept in memory.
++ *
++ * Linux answers a repeated question about a name from its dentry cache, also when the name is not there. On macOS the
++ * catalog of a volume lives in pages that game data pushes out, so on a USB hard disk one such question waited 60 to
++ * 140 ms for a read, on the thread that draws. This file holds, for folders of a disk that proved slow:
++ *   - every name, so that a missing one and a listing need no disk
++ *   - nothing about the files themselves. They are always asked for, and a low priority thread asks for them once a
++ *     minute, which keeps their answer in the memory of the kernel.
++ *
++ * Why an answer cannot be old: the caller has just read the folder's own attributes. A name can only appear or go with
++ * a change of the folder's modification and change times. The names count only while both are those of the listing, and
++ * a listing counts only when both are at least two seconds old, because HFS+ keeps whole seconds.
++ *
++ * A missing name is certain only between ASCII names: a volume may ignore case and compare Unicode by its own rules.
++ */
++#include <dirent.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <sys/mount.h>
++#include <sys/resource.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "fs_priv.h"
++
++#define SETS 64
++#define WAYS 4
++#define MOST_NAMES 200000u
++#define SECOND 1000000000ull
++#define SETTLED 2                    /* seconds since the last change of a folder */
++#define WARM_AFTER 8                 /* questions before the files of a folder are kept warm */
++#define WARM_EVERY (60 * SECOND)
++#define WARM_FOR (600 * SECOND)      /* since the last question */
++#define LONGEST_WAIT (60 * SECOND)
++#define SLOW_AFTER 3
++
++/* Tests change the first and read the second. */
++_Atomic uint64_t fs_names_slow_ns = 10000000;
++struct fs_names_counts fs_names_counts;
++
++struct fs_names {                    /* never changes once a folder has it */
++    _Atomic int refs;
++    int ascii;
++    size_t count, mask;
++    struct fs_dirent *ents;
++    char *text;
++    uint64_t *set;
++};
++
++struct folder {
++    dev_t dev;
++    ino_t ino;                       /* 0: free */
++    struct timespec mtime, ctime;    /* of the folder that `names` lists */
++    struct fs_names *names;
++    char *path;                      /* host path, for the thread */
++    uint64_t used, listed, warmed, retry, wait;
++    unsigned asked, unanswered;
++    int want;
++};
++
++static struct folder g_folders[SETS][WAYS];
++static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_wake = PTHREAD_COND_INITIALIZER;
++static int g_thread, g_idle;
++static _Atomic int g_open = -1;      /* the thread's folder, for a child to close */
++
++static struct { _Atomic int64_t dev; _Atomic unsigned slow; } g_disks[8];   /* dev + 1, 0: free */
++static _Atomic int g_any;
++
++static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++
++/* ---- Which disks are slow ----------------------------------------------------------------------- */
++
++static int disk_is_slow(dev_t dev)
++{
++    if (!atomic_load_explicit(&g_any, memory_order_relaxed)) return 0;
++    for (size_t i = 0; i < sizeof g_disks / sizeof *g_disks; i++)
++        if (atomic_load_explicit(&g_disks[i].dev, memory_order_relaxed) == (int64_t)dev + 1)
++            return atomic_load_explicit(&g_disks[i].slow, memory_order_relaxed) >= SLOW_AFTER;
++    return 0;
++}
++
++int fs_names_any(void) { return atomic_load_explicit(&g_any, memory_order_relaxed); }
++int fs_names_disk(dev_t dev) { return disk_is_slow(dev); }
++
++uint64_t fs_names_clock(void) { return now_ns(); }
++
++/* A question to the disk took from `began` until now. */
++void fs_names_took(dev_t dev, uint64_t began)
++{
++    if (now_ns() - began < atomic_load_explicit(&fs_names_slow_ns, memory_order_relaxed)) return;
++    for (size_t i = 0; i < sizeof g_disks / sizeof *g_disks; i++) {
++        int64_t is = 0;
++        if (!atomic_compare_exchange_strong(&g_disks[i].dev, &is, (int64_t)dev + 1) && is != (int64_t)dev + 1) continue;
++        if (atomic_load(&g_disks[i].slow) < SLOW_AFTER && atomic_fetch_add(&g_disks[i].slow, 1) + 1 >= SLOW_AFTER)
++            atomic_store(&g_any, 1);
++        return;
++    }
++}
++
++/* ---- A set of names ------------------------------------------------------------------------------ */
++
++/* Hash without the case of ASCII letters. *ascii becomes 0 at any other character. Never 0. */
++static uint64_t name_key(const char *s, int *ascii)
++{
++    uint64_t h = 1469598103934665603ull;
++    for (; *s; s++) {
++        uint8_t c = (uint8_t)*s;
++        if (c >= 0x80) *ascii = 0;
++        if (c >= 'A' && c <= 'Z') c |= 0x20;
++        h = (h ^ c) * 1099511628211ull;
++    }
++    h ^= h >> 32;
++    return h ? h : 1;
++}
++
++void fs_names_put(struct fs_names *n)
++{
++    if (!n || atomic_fetch_sub(&n->refs, 1) != 1) return;
++    free(n->ents);
++    free(n->text);
++    free(n->set);
++    free(n);
++}
++
++static struct fs_names *names_new(const struct fs_dirent *ents, size_t count)
++{
++    struct fs_names *n = calloc(1, sizeof *n);
++    if (!n) return NULL;
++    size_t bytes = 0, slots = 16;
++    for (size_t i = 0; i < count; i++) bytes += strlen(ents[i].name) + 1;
++    while (slots < count * 2) slots *= 2;
++    atomic_init(&n->refs, 1);
++    n->ents = malloc((count ? count : 1) * sizeof *n->ents);
++    n->text = malloc(bytes ? bytes : 1);
++    n->set = calloc(slots, sizeof *n->set);
++    if (!n->ents || !n->text || !n->set) { fs_names_put(n); return NULL; }
++    n->count = count;
++    n->mask = slots - 1;
++    n->ascii = 1;
++    char *p = n->text;
++    for (size_t i = 0; i < count; i++) {
++        size_t l = strlen(ents[i].name) + 1;
++        n->ents[i] = ents[i];
++        n->ents[i].name = memcpy(p, ents[i].name, l);
++        p += l;
++        uint64_t key = name_key(ents[i].name, &n->ascii);
++        size_t at = key & n->mask;
++        while (n->set[at] && n->set[at] != key) at = (at + 1) & n->mask;
++        n->set[at] = key;
++    }
++    return n;
++}
++
++static int names_have(const struct fs_names *n, uint64_t key)
++{
++    for (size_t at = key & n->mask; n->set[at]; at = (at + 1) & n->mask)
++        if (n->set[at] == key) return 1;
++    return 0;
++}
++
++size_t fs_names_count(const struct fs_names *n) { return n->count; }
++const struct fs_dirent *fs_names_at(const struct fs_names *n, size_t i) { return &n->ents[i]; }
++
++/* ---- Folders ------------------------------------------------------------------------------------- */
++
++static int same_time(struct timespec a, struct timespec b) { return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; }
++
++static int current(const struct folder *f, const struct stat *st)
++{
++    return f->names && same_time(f->mtime, st->st_mtimespec) && same_time(f->ctime, st->st_ctimespec);
++}
++
++/* g_lock held. The least recently used folder of the set gives its place. */
++static struct folder *folder_at(dev_t dev, ino_t ino, int create)
++{
++    struct folder *set = g_folders[(ino * 11400714819323198485ull >> 32) % SETS], *old = set;
++    for (int i = 0; i < WAYS; i++) {
++        if (set[i].ino == ino && set[i].dev == dev) return &set[i];
++        if (!set[i].ino ? old->ino != 0 : (old->ino && set[i].used < old->used)) old = &set[i];
++    }
++    if (!create) return NULL;
++    fs_names_put(old->names);
++    free(old->path);
++    memset(old, 0, sizeof *old);
++    old->dev = dev;
++    old->ino = ino;
++    return old;
++}
++
++/* Names listed from the open folder may be kept: a local volume whose folder times follow every change. */
++static int may_keep(int fd, const struct stat *st)
++{
++    struct statfs fs;
++    time_t now = time(NULL);
++    return S_ISDIR(st->st_mode) && !(st->st_flags & SF_DATALESS) && now - st->st_mtimespec.tv_sec >= SETTLED &&
++           now - st->st_ctimespec.tv_sec >= SETTLED && fstatfs(fd, &fs) == 0 && (fs.f_flags & MNT_LOCAL) &&
++           (!strcmp(fs.f_fstypename, "hfs") || !strcmp(fs.f_fstypename, "apfs")) && faccessat(fd, ".", X_OK, 0) == 0;
++}
++
++/* `before` was read before the listing. The names are kept only if nothing changed until now. */
++static int keep(int fd, const struct stat *before, const struct fs_dirent *ents, size_t count)
++{
++    struct stat after;
++    if (count > MOST_NAMES || !may_keep(fd, before) || fstat(fd, &after) < 0 ||
++        !same_time(before->st_mtimespec, after.st_mtimespec) || !same_time(before->st_ctimespec, after.st_ctimespec))
++        return 0;
++    struct fs_names *n = names_new(ents, count);
++    if (!n) return 0;
++    pthread_mutex_lock(&g_lock);
++    struct folder *f = folder_at(before->st_dev, before->st_ino, 1);
++    struct fs_names *old = f->names;
++    uint64_t now = now_ns();
++    /* A folder that keeps changing is listed again less and less often. */
++    f->wait = old && now - f->listed < LONGEST_WAIT ? (f->wait * 2 < LONGEST_WAIT ? f->wait * 2 : LONGEST_WAIT) : 2 * SECOND;
++    f->names = n;
++    f->mtime = before->st_mtimespec;
++    f->ctime = before->st_ctimespec;
++    f->used = f->listed = now;
++    f->retry = now + f->wait;
++    f->want = 0;
++    f->unanswered = 0;
++    pthread_mutex_unlock(&g_lock);
++    fs_names_put(old);
++    atomic_fetch_add(&fs_names_counts.listed, 1);
++    return 1;
++}
++
++static void start_thread(void);
++
++/* About to look for `name` in the folder `dir` describes. `host` is the full host path. 1: it is not there. */
++int fs_names_missing(const struct stat *dir, const char *host, const char *name)
++{
++    if (!disk_is_slow(dir->st_dev)) return 0;
++    int ascii = 1, missing = 0, start = 0;
++    uint64_t key = name_key(name, &ascii), now = now_ns();
++    pthread_mutex_lock(&g_lock);
++    struct folder *f = folder_at(dir->st_dev, dir->st_ino, 1);
++    f->used = now;
++    if (f->asked < WARM_AFTER) f->asked++;
++    int known = current(f, dir), wake = known && f->asked >= WARM_AFTER && now - f->warmed >= WARM_EVERY;
++    if (known) {
++        /* Names with a dot in front include those that a volume answers without listing them. */
++        missing = ascii && f->names->ascii && name[0] != '.' && !names_have(f->names, key);
++    } else if (!f->want && now >= f->retry && ++f->unanswered >= 2) {
++        wake = f->want = 1;
++    }
++    if (wake) {
++        const char *end = strrchr(host, '/');
++        free(f->path);
++        f->path = end && end != host ? strndup(host, (size_t)(end - host)) : NULL;
++        start = !g_thread;
++        g_thread = 1;
++        if (g_idle) { g_idle = 0; pthread_cond_signal(&g_wake); }
++    }
++    pthread_mutex_unlock(&g_lock);
++    if (start) start_thread();
++    if (missing) atomic_fetch_add(&fs_names_counts.missing, 1);
++    return missing;
++}
++
++/* The names of an open folder, or NULL. *st is always the folder of now. fs_names_put when done. */
++struct fs_names *fs_names_get(int fd, struct stat *st)
++{
++    struct fs_names *n = NULL;
++    if (fstat(fd, st) < 0) { memset(st, 0, sizeof *st); return NULL; }
++    if (!disk_is_slow(st->st_dev)) return NULL;
++    pthread_mutex_lock(&g_lock);
++    struct folder *f = folder_at(st->st_dev, st->st_ino, 0);
++    if (f && current(f, st)) {
++        n = f->names;
++        atomic_fetch_add(&n->refs, 1);
++        f->used = now_ns();
++    }
++    pthread_mutex_unlock(&g_lock);
++    if (n) atomic_fetch_add(&fs_names_counts.served, 1);
++    return n;
++}
++
++/* A listing that the disk answered: `before` comes from fs_names_get. */
++void fs_names_listed(int fd, const struct stat *before, uint64_t began, const struct fs_dirent *ents, size_t count)
++{
++    if (!before->st_ino) return;
++    fs_names_took(before->st_dev, began);
++    if (disk_is_slow(before->st_dev)) keep(fd, before, ents, count);
++}
++
++/* ---- The thread ---------------------------------------------------------------------------------- */
++
++static int list(int fd, struct fs_dirent **out, size_t *count)
++{
++    int d = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++    DIR *dir = d < 0 ? NULL : fdopendir(d);
++    if (!dir) { if (d >= 0) close(d); return -1; }
++    struct fs_dirent *ents = NULL;
++    size_t n = 0, cap = 0;
++    struct dirent *de;
++    int ok = 1;
++    while (ok && (de = readdir(dir)) != NULL) {
++        if (n == cap) {
++            struct fs_dirent *more = realloc(ents, (cap = cap ? cap * 2 : 256) * sizeof *ents);
++            if (!more) { ok = 0; break; }
++            ents = more;
++        }
++        ents[n] = (struct fs_dirent){ strdup(de->d_name), de->d_ino, lkd_dtype_from_host(de->d_type) };
++        ok = ents[n].name && n < MOST_NAMES;
++        n++;
++    }
++    closedir(dir);
++    *out = ents;
++    *count = n;
++    return ok ? 0 : -1;
++}
++
++/* List the folder again if its names are not those of now, then ask for each file. */
++static void visit(dev_t dev, ino_t ino, const char *path, int warm)
++{
++    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    struct stat st;
++    if (fd < 0) return;
++    g_open = fd;
++    if (fstat(fd, &st) == 0 && st.st_dev == dev && st.st_ino == ino) {
++        struct fs_names *n = fs_names_get(fd, &st);
++        if (!n) {
++            struct fs_dirent *ents = NULL;
++            size_t count = 0;
++            if (list(fd, &ents, &count) == 0 && keep(fd, &st, ents, count)) n = fs_names_get(fd, &st);
++            for (size_t i = 0; i < count; i++) free(ents[i].name);
++            free(ents);
++        }
++        for (size_t i = 0; warm && n && i < n->count; i++) {
++            struct stat file;
++            (void)fstatat(fd, n->ents[i].name, &file, AT_SYMLINK_NOFOLLOW);
++        }
++        if (warm && n) atomic_fetch_add(&fs_names_counts.warmed, 1);
++        fs_names_put(n);
++    }
++    g_open = -1;
++    close(fd);
++}
++
++static void *names_main(void *arg)
++{
++    (void)arg;
++    pthread_setname_np("ready-names");
++    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_UTILITY);
++    pthread_mutex_lock(&g_lock);
++    for (;;) {
++        struct folder *next = NULL;
++        uint64_t now = now_ns(), due = UINT64_MAX;
++        for (int i = 0; i < SETS * WAYS; i++) {
++            struct folder *f = &g_folders[i / WAYS][i % WAYS];
++            if (!f->ino || !f->path) continue;
++            uint64_t at = f->want ? f->retry : f->asked >= WARM_AFTER && now - f->used < WARM_FOR ? f->warmed + WARM_EVERY
++                                                                                                    : UINT64_MAX;
++            if (at < due) { due = at; next = f; }
++        }
++        if (!next || due > now) {
++            g_idle = 1;
++            if (next) {
++                struct timespec wait = { (time_t)((due - now) / SECOND), (long)((due - now) % SECOND) };
++                pthread_cond_timedwait_relative_np(&g_wake, &g_lock, &wait);
++            } else {
++                pthread_cond_wait(&g_wake, &g_lock);
++            }
++            g_idle = 0;
++            continue;
++        }
++        int warm = next->asked >= WARM_AFTER;
++        dev_t dev = next->dev;
++        ino_t ino = next->ino;
++        char *path = strdup(next->path);
++        /* Whatever happens, not again at once: too young a folder is tried again in two seconds. */
++        next->want = 0;
++        next->unanswered = 0;
++        next->retry = now + 2 * SECOND;
++        if (warm) next->warmed = now;
++        pthread_mutex_unlock(&g_lock);
++        if (path) visit(dev, ino, path, warm);
++        free(path);
++        pthread_mutex_lock(&g_lock);
++    }
++    return NULL;
++}
++
++/* Guest signals never run on this thread. */
++static void start_thread(void)
++{
++    pthread_t thread;
++    pthread_attr_t a;
++    sigset_t all, old;
++    sigfillset(&all);
++    pthread_attr_init(&a);
++    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
++    pthread_attr_setstacksize(&a, 256 << 10);
++    pthread_attr_set_qos_class_np(&a, QOS_CLASS_UTILITY, 0);
++    pthread_sigmask(SIG_SETMASK, &all, &old);
++    int failed = pthread_create(&thread, &a, names_main, NULL);
++    pthread_sigmask(SIG_SETMASK, &old, NULL);
++    pthread_attr_destroy(&a);
++    if (!failed) return;
++    pthread_mutex_lock(&g_lock);
++    g_thread = 0;
++    pthread_mutex_unlock(&g_lock);
++}
++
++void fs_names_fork_prepare(void) { pthread_mutex_lock(&g_lock); }
++void fs_names_fork_parent(void) { pthread_mutex_unlock(&g_lock); }
++/* The thread stays with the parent. The names are as good here. */
++void fs_names_fork_child(void)
++{
++    lkd_fork_reinit_mutex(&g_lock, 0);
++    pthread_cond_init(&g_wake, NULL);
++    g_thread = g_idle = 0;
++    if (g_open >= 0) close(g_open);
++    g_open = -1;
++}
+diff --git a/lkd/src/fs/vfs.c b/lkd/src/fs/vfs.c
+index a29db8b..8e30669 100644
+--- a/lkd/src/fs/vfs.c
++++ b/lkd/src/fs/vfs.c
+@@ -131,6 +131,7 @@ static int mount_add(const char *guest_path, int kind, const char *host_dir, int
+     if (kind == FS_MNT_HOST) {
+         nm.host = strdup(real);
+         nm.lx_dev = lkd_dev_to_linux(st.st_dev);
++        nm.dev = st.st_dev;
+         snprintf(nm.fstype, sizeof nm.fstype, "%s", sfs.f_fstypename);
+     } else {
+         nm.ops = ops;
+@@ -360,8 +361,9 @@ static const char *rel_of(const struct fs_mount *m, const char *gpath)
+     return s;
+ }
+ 
+-/* Fill r for gpath (exists or not). Returns 0 (r->exists tells), or -errno other than ENOENT. */
+-static int lookup(lkd_task *t, const char *gpath, struct fs_res *r)
++/* Fill r for gpath (exists or not). Returns 0 (r->exists tells), or -errno other than ENOENT. dir: the host attributes,
++ * read by this resolution, of the folder that holds it, or NULL. */
++static int lookup(lkd_task *t, const char *gpath, struct fs_res *r, const struct stat *dir)
+ {
+     size_t gl = strlen(gpath);
+     if (gl >= sizeof r->gpath) return -LX_ENAMETOOLONG;
+@@ -380,8 +382,14 @@ static int lookup(lkd_task *t, const char *gpath, struct fs_res *r)
+     if (m->kind == FS_MNT_HOST) {
+         host_of(m, gpath, r->host, sizeof r->host);
+         if (strlen(r->host) >= PATH_MAX) return -LX_ENAMETOOLONG; /* host PATH_MAX is 1024 */
+-        if (lstat(r->host, &r->st) == 0) { r->exists = 1; return 0; }
+-        int e = errno;
++        int e = ENOENT;
++        /* a mount point is not a name of the folder above it */
++        if (!dir || gl == m->glen || !fs_names_missing(dir, r->host, strrchr(gpath, '/') + 1)) {
++            uint64_t began = fs_names_clock();
++            e = lstat(r->host, &r->st) == 0 ? 0 : errno;
++            fs_names_took(e ? m->dev : r->st.st_dev, began);
++        }
++        if (!e) { r->exists = 1; return 0; }
+         if (e == ENOENT && fs_is_mount_ancestor(gpath)) { r->exists = 1; r->synthetic = 1; return 0; }
+         if (e == ENOENT) return 0;
+         return -lkd_errno_from_darwin(e);
+@@ -452,6 +460,22 @@ static int join(char *dst, size_t cap, const char *a, const char *b)
+     return (n < 0 || (size_t)n >= cap) ? -LX_ENAMETOOLONG : 0;
+ }
+ 
++/* The host attributes of the folder `resolved`, for the names of a slow disk (names.c). r describes it when looked. */
++static const struct stat *folder_of(const char *resolved, int looked, const struct fs_res *r, struct stat *st)
++{
++    if (!fs_names_any()) return NULL;
++    const struct fs_mount *m = looked ? r->mnt : fs_mount_find(resolved);
++    if (!m || m->kind != FS_MNT_HOST || !fs_names_disk(looked && r->exists && !r->synthetic ? r->st.st_dev : m->dev)) return NULL;
++    if (looked) {
++        if (!r->exists || r->synthetic) return NULL;
++        *st = r->st;
++        return st;
++    }
++    char host[LX_PATH_MAX];
++    host_of(m, resolved, host, sizeof host);
++    return lstat(host, st) == 0 && S_ISDIR(st->st_mode) ? st : NULL;
++}
++
+ /* openat2 RESOLVE_* restrictions for the resolutions of the calling thread (fs_restrict_set). */
+ static _Thread_local const struct fs_restrict *tl_restrict;
+ void fs_restrict_set(const struct fs_restrict *rs) { tl_restrict = rs; }
+@@ -521,7 +545,8 @@ int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct
+         if (strlen(comp) > LX_NAME_MAX) return -LX_ENAMETOOLONG;
+         int rc = join(cand, sizeof cand, resolved, comp);
+         if (rc < 0) return rc;
+-        rc = lookup(t, cand, r);
++        struct stat dir;
++        rc = lookup(t, cand, r, folder_of(resolved, looked, r, &dir));
+         if (rc < 0) return rc;
+         if (rs && (rs->resolve & FS_RESOLVE_NO_XDEV) && r->mnt != fs_mount_find(resolved)) return -LX_EXDEV;
+         if (!r->exists) {
+@@ -561,7 +586,7 @@ int fs_resolve(lkd_task *t, int dirfd, const char *path, unsigned flags, struct
+         memmove(pending, remainder, strlen(remainder) + 1);
+     }
+     if (!looked) {
+-        int rc = lookup(t, resolved, r);
++        int rc = lookup(t, resolved, r, NULL);
+         if (rc < 0) return rc;
+         if (!r->exists) return -LX_ENOENT;
+         if (!LX_S_ISDIR(fs_res_mode(r))) return -LX_ENOTDIR;
+diff --git a/lkd/tests/test_fs_names.c b/lkd/tests/test_fs_names.c
+new file mode 100644
+index 0000000..3201a51
+--- /dev/null
++++ b/lkd/tests/test_fs_names.c
+@@ -0,0 +1,278 @@
++/* test_fs_names.c: the names of the folders of a slow disk, kept in memory (src/fs/names.c).
++ * An answer from memory must be the one the disk would give, at once after any change, also by another process.
++ * LKD_TEST_NAMES_DIR selects the volume: HFS+ keeps whole seconds and is the hard case. */
++#include <dirent.h>
++#include <sys/wait.h>
++
++#include "test_fs_util.h"
++#include "../src/fs/fs_priv.h"
++
++static char ROOT[PATH_MAX], BIND[PATH_MAX];
++static lkd_task *T;
++
++static int64_t gstat(const char *p)
++{
++    struct lx_stat st;
++    return SC(T, newfstatat, AT_CWD, P(p), P(&st), LX_AT_SYMLINK_NOFOLLOW);
++}
++static uint64_t missing(void) { return atomic_load(&fs_names_counts.missing); }
++static uint64_t served(void) { return atomic_load(&fs_names_counts.served); }
++
++/* Ask until the thread has the names. The answer must be right on the way too. */
++static int known(const char *folder)
++{
++    char p[PATH_MAX];
++    snprintf(p, sizeof p, "%s/not-there", folder);
++    for (int i = 0; i < 400; i++) {
++        uint64_t before = missing();
++        if (gstat(p) != -LX_ENOENT) return 0;
++        if (missing() > before) return 1;
++        usleep(25000);
++    }
++    return 0;
++}
++
++static int sorted(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
++
++/* The names of a guest folder in one string, "." and ".." left out. */
++static char *listing(const char *folder)
++{
++    static char out[1 << 16];
++    char *names[512], *buf = malloc(1 << 16);
++    size_t n = 0;
++    int64_t fd = SC(T, openat, AT_CWD, P(folder), LX_O_RDONLY | LX_O_DIRECTORY, 0), got;
++    out[0] = 0;
++    if (fd < 0) { free(buf); return out; }
++    while ((got = SC(T, getdents64, fd, P(buf), 1 << 16)) > 0)
++        for (int64_t at = 0; at < got;) {
++            uint16_t len;
++            memcpy(&len, buf + at + 16, 2);
++            const char *name = buf + at + 19;
++            if (strcmp(name, ".") && strcmp(name, "..") && n < 512) names[n++] = strdup(name);
++            at += len;
++        }
++    SC(T, close, fd);
++    qsort(names, n, sizeof *names, sorted);
++    for (size_t i = 0; i < n; i++) {
++        strlcat(out, names[i], sizeof out);
++        strlcat(out, " ", sizeof out);
++        free(names[i]);
++    }
++    free(buf);
++    return out;
++}
++
++/* A disk that answers quickly is asked every time. */
++LT_TEST(quick_disk)
++{
++    put_dir(ROOT, "quick");
++    atomic_store(&fs_names_slow_ns, UINT64_MAX);
++    for (int i = 0; i < 50; i++) LT_ERRNO(gstat("/quick/not-there"), LX_ENOENT);
++    LT_STREQ(listing("/quick"), "");
++    LT_EQ(missing(), 0);
++    LT_EQ(served(), 0);
++    LT_EQ(atomic_load(&fs_names_counts.listed), 0);
++    atomic_store(&fs_names_slow_ns, 0);
++}
++
++enum { KINDS = 8, ROUNDS = 3 };
++
++static void change(int kind, const char *folder)
++{
++    char a[PATH_MAX], b[PATH_MAX];
++    snprintf(a, sizeof a, "%s/%s", folder, "new.txt");
++    snprintf(b, sizeof b, "%s/%s", folder, "old.txt");
++    switch (kind) {
++    case 0: close(open(a, O_CREAT | O_WRONLY, 0644)); break;
++    case 1: unlink(b); break;
++    case 2: rename(b, a); break;
++    case 3: mkdir(a, 0755); break;
++    case 4: symlink("old.txt", a); break;
++    case 5: link(b, a); break;
++    case 6: snprintf(b, sizeof b, "%s/../outside%s", folder, strrchr(folder, '/') + 1);
++            close(open(b, O_CREAT | O_WRONLY, 0644)); rename(b, a); break;
++    case 7: snprintf(a, sizeof a, "%s/%s", folder, "NEW.txt");
++            close(open(a, O_CREAT | O_WRONLY, 0644)); break;
++    }
++}
++
++/* Every way in which a name appears or goes is seen by the very next question, also when it comes back at once. */
++LT_TEST(changes_are_seen_at_once)
++{
++    char folder[64], host[PATH_MAX], fresh[80], old[80];
++    for (int round = 0; round < ROUNDS; round++) {
++        for (int k = 0; k < KINDS; k++) {
++            snprintf(folder, sizeof folder, "c%d-%d", round, k);
++            put_dir(ROOT, folder);
++            snprintf(host, sizeof host, "%s/old.txt", folder);
++            put_file(ROOT, host, "old");
++        }
++        for (int k = 0; k < KINDS; k++) {
++            snprintf(folder, sizeof folder, "/c%d-%d", round, k);
++            LT_CHECK(known(folder));
++        }
++        for (int k = 0; k < KINDS; k++) {
++            snprintf(folder, sizeof folder, "/c%d-%d", round, k);
++            snprintf(host, sizeof host, "%s%s", ROOT, folder);
++            snprintf(fresh, sizeof fresh, "%s/new.txt", folder);
++            snprintf(old, sizeof old, "%s/old.txt", folder);
++            uint64_t from = missing();
++            LT_ERRNO(gstat(fresh), LX_ENOENT);
++            LT_EQ(missing(), from + 1);
++            LT_EQ(gstat(old), 0);
++            if (round == 1) {          /* by another process */
++                pid_t pid = fork();
++                if (!pid) { change(k, host); _exit(0); }
++                LT_CHECK(waitpid(pid, NULL, 0) == pid);
++            } else {
++                change(k, host);
++            }
++            struct stat st;
++            char there[PATH_MAX];
++            snprintf(there, sizeof there, "%s/new.txt", host);
++            LT_EQ(gstat(fresh), lstat(there, &st) == 0 ? 0 : -LX_ENOENT);
++            LT_EQ(gstat(old), k == 1 || k == 2 ? -LX_ENOENT : 0);
++            LT_MSG(!strcmp(listing(folder), k == 1 ? "" : k == 2 ? "new.txt " : k == 7 ? "NEW.txt old.txt " : "new.txt old.txt "),
++                   "kind %d: %s", k, listing(folder));
++            /* and back, within the same second */
++            unlink(there);
++            rmdir(there);
++            LT_ERRNO(gstat(fresh), LX_ENOENT);
++        }
++    }
++}
++
++LT_TEST(listing_from_memory)
++{
++    put_dir(ROOT, "list");
++    put_file(ROOT, "list/a", "");
++    put_dir(ROOT, "list/d");
++    put_link(ROOT, "list/l", "a");
++    LT_CHECK(known("/list"));
++    uint64_t before = served();
++    LT_STREQ(listing("/list"), "a d l ");
++    LT_CHECK(served() > before);
++    LT_EQ(lkd_vfs_mount_bind("/list/mounted", BIND, 0), 0);
++    LT_STREQ(listing("/list"), "a d l mounted ");
++    LT_EQ(gstat("/list/mounted"), 0);          /* not a name of the folder, and still there */
++    LT_EQ(gstat("/list/mounted/data.txt"), 0);
++    LT_ERRNO(gstat("/list/not-there"), LX_ENOENT);
++}
++
++/* Names that a volume may compare by its own rules are always asked. */
++LT_TEST(uncertain_names)
++{
++    put_dir(ROOT, "case");
++    put_file(ROOT, "case/Anthem_A.upk", "");
++    LT_CHECK(known("/case"));
++    struct stat st;
++    char p[PATH_MAX];
++    snprintf(p, sizeof p, "%s/case/ANTHEM_a.UPK", ROOT);
++    LT_EQ(gstat("/case/ANTHEM_a.UPK"), lstat(p, &st) == 0 ? 0 : -LX_ENOENT);
++    uint64_t before = missing();
++    LT_ERRNO(gstat("/case/.hidden"), LX_ENOENT);
++    LT_ERRNO(gstat("/case/caf\xc3\xa9"), LX_ENOENT);
++    LT_EQ(missing(), before);
++
++    put_dir(ROOT, "other");
++    put_file(ROOT, "other/\xe2\x84\xaa", "");   /* the Kelvin sign, a k to a volume that ignores case */
++    for (int i = 0; i < 100; i++) { gstat("/other/zz"); usleep(30000); }
++    before = missing();
++    snprintf(p, sizeof p, "%s/other/k", ROOT);
++    LT_EQ(gstat("/other/k"), lstat(p, &st) == 0 ? 0 : -LX_ENOENT);
++    LT_ERRNO(gstat("/other/zz"), LX_ENOENT);
++    LT_EQ(missing(), before);
++}
++
++/* The other places a path can start from. */
++LT_TEST(relative_paths)
++{
++    put_dir(ROOT, "rel");
++    put_file(ROOT, "rel/here", "");
++    put_link(ROOT, "to-rel", "rel");
++    LT_CHECK(known("/rel"));
++    struct lx_stat st;
++    int64_t fd = SC(T, openat, AT_CWD, P("/rel"), LX_O_RDONLY | LX_O_DIRECTORY, 0);
++    uint64_t before = missing();
++    LT_ERRNO(SC(T, newfstatat, fd, P("gone"), P(&st), 0), LX_ENOENT);
++    LT_EQ(SC(T, newfstatat, fd, P("here"), P(&st), 0), 0);
++    LT_ERRNO(gstat("/to-rel/gone"), LX_ENOENT);
++    LT_EQ(missing(), before + 2);
++    int64_t made = SC(T, openat, fd, P("gone"), LX_O_CREAT | LX_O_EXCL | LX_O_WRONLY, 0644);
++    LT_CHECK(made >= 0);
++    SC(T, close, made);
++    LT_EQ(SC(T, newfstatat, fd, P("gone"), P(&st), 0), 0);
++    LT_ERRNO(SC(T, openat, fd, P("gone"), LX_O_CREAT | LX_O_EXCL | LX_O_WRONLY, 0644), LX_EEXIST);
++    SC(T, close, fd);
++}
++
++/* The files of a folder in use are asked for without being needed. */
++LT_TEST(files_are_kept_warm)
++{
++    put_dir(ROOT, "warm");
++    put_file(ROOT, "warm/f", "");
++    uint64_t before = atomic_load(&fs_names_counts.warmed);   /* the thread may do it with the listing */
++    LT_CHECK(known("/warm"));
++    for (int i = 0; i < 20; i++) LT_ERRNO(gstat("/warm/gone"), LX_ENOENT);
++    for (int i = 0; i < 200 && atomic_load(&fs_names_counts.warmed) == before; i++) usleep(10000);
++    LT_CHECK(atomic_load(&fs_names_counts.warmed) > before);
++}
++
++/* A child has the names and starts its own thread. */
++LT_TEST(fork_child)
++{
++    put_dir(ROOT, "fork");
++    put_dir(ROOT, "fork2");
++    LT_CHECK(known("/fork"));
++    fs_names_fork_prepare();
++    pid_t pid = fork();
++    if (!pid) {
++        fs_names_fork_child();
++        uint64_t before = missing();
++        int ok = gstat("/fork/gone") == -LX_ENOENT && missing() == before + 1 && known("/fork2");
++        _exit(ok ? 0 : 1);
++    }
++    fs_names_fork_parent();
++    int status = -1;
++    LT_CHECK(waitpid(pid, &status, 0) == pid);
++    LT_EQ(status, 0);
++    LT_ERRNO(gstat("/fork/gone"), LX_ENOENT);
++}
++
++/* More folders than there are places. */
++LT_TEST(many_folders)
++{
++    char p[64];
++    for (int i = 0; i < 600; i++) { snprintf(p, sizeof p, "m%d", i); put_dir(ROOT, p); }
++    for (int turn = 0; turn < 4; turn++)
++        for (int i = 0; i < 600; i++) {
++            snprintf(p, sizeof p, "/m%d/gone", i);
++            LT_ERRNO(gstat(p), LX_ENOENT);
++        }
++    LT_EQ(gstat("/m0"), 0);
++}
++
++int main(void)
++{
++    const char *base = getenv("LKD_TEST_NAMES_DIR");
++    if (base) {
++        snprintf(ROOT, sizeof ROOT, "%s/names-XXXXXX", base);
++        if (!mkdtemp(ROOT)) { perror(ROOT); return 2; }
++    } else make_tmpdir(ROOT, sizeof ROOT, "names");
++    make_tmpdir(BIND, sizeof BIND, "bind");
++    put_file(BIND, "data.txt", "bound\n");
++    lkd_config cfg = { .size = sizeof cfg, .guest_root = ROOT };
++    if (lkd_init_config(&cfg) < 0 || fake_engine_init() < 0) { fprintf(stderr, "init failed\n"); return 2; }
++    T = fs_task();
++    LT_RUN(quick_disk);
++    LT_RUN(changes_are_seen_at_once);
++    LT_RUN(listing_from_memory);
++    LT_RUN(uncertain_names);
++    LT_RUN(relative_paths);
++    LT_RUN(files_are_kept_warm);
++    LT_RUN(fork_child);
++    LT_RUN(many_folders);
++    rm_rf(ROOT);
++    rm_rf(BIND);
++    return lt_finish();
++}

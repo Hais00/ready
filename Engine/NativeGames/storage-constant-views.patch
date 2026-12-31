@@ -1,0 +1,156 @@
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -473,11 +473,11 @@
+     pub(crate) copied_by_block: crate::over::ByBlock,
+     /// The device's compute limits.
+     pub(crate) limits: EncoderLimits,
+-    /// A kernel the runtime lowers reads its constant-space arguments through uniform buffers of
+-    /// set 0 (`LoweringInputs::uniform_constant_buffers`): the translator's profile binds them so
+-    /// (`DeviceProfile::binds_constant_buffers`) and set 1 holds them beside set 0's storage
+-    /// buffers ([`Capabilities::constant_views`](crate::floor::Capabilities::constant_views)).
++    /// The device's compute layouts and pipeline robustness support uniform constant views.
++    /// Precompiled functions keep this support even when new lowerings use storage views.
+     pub(crate) constant_views: bool,
++    /// Lower new compute functions with storage constant views on this device.
++    pub(crate) prefer_storage_constant_views: bool,
+     /// The alignments and limits of set 0's descriptors and `set_bytes` copies, once for every
+     /// dispatch.
+     pub(crate) bases: crate::encoder::Bases,
+@@ -565,6 +565,11 @@
+     /// lie ([`Descriptors`]). [`Gauges::descriptor_buffer`](crate::Gauges::descriptor_buffer)
+     /// says what the device took.
+     pub descriptors: Descriptors,
++    /// Lower translated compute constant arguments through robust storage views even where
++    /// the device supports uniform views. This keeps descriptor contents stable across bind
++    /// offset changes at the cost of using storage loads. Off unless requested. Precompiled
++    /// functions keep their original binding ABI. Uses a separate on-disk cache namespace.
++    pub prefer_storage_constant_views: bool,
+     /// Capture bounded, anonymous executable statistics for ordinary final pipelines if the
+     /// driver offers VK_KHR_pipeline_executable_properties. Defaults off. An enabled device uses
+     /// no persistent pipeline cache; helpers that require their existing compile contract are not captured.
+@@ -1031,6 +1036,7 @@
+         // Constant-space arguments through uniform buffers where the translator's profile binds
+         // them so and set 1 holds them beside set 0's storage buffers (`Core::constant_views`).
+         let constant_views = profile.binds_constant_buffers() && capabilities.constant_views;
++        let prefer_storage_constant_views = constant_views && options.prefer_storage_constant_views;
+         let buffers = match (profile.binds_kernel_buffers(), constant_views) {
+             (false, _) => 0,
+             (true, false) => KERNEL_BUFFER_BINDINGS,
+@@ -1075,16 +1081,19 @@
+             }
+         };
+ 
++        // A/B modes keep separate persistent translations and Vulkan pipeline caches.
++        let storage_constant_cache = options.pipeline_cache_dir.as_ref()
++            .filter(|_| prefer_storage_constant_views)
++            .map(|dir| dir.join("storage-constants"));
++        let selected_cache = storage_constant_cache.as_ref().or(options.pipeline_cache_dir.as_ref());
+         // The layout flags can change the driver's pipeline binaries with the same SPIR-V.
+-        let descriptor_cache = options
+-            .pipeline_cache_dir
+-            .as_ref()
++        let descriptor_cache = selected_cache
+             .filter(|_| arrays.buffers().is_some())
+             .map(|dir| dir.join("descriptor-buffer"));
+         let cache_dir = if statistics_available {
+             None
+         } else {
+-            descriptor_cache.as_deref().or(options.pipeline_cache_dir.as_deref())
++            descriptor_cache.as_deref().or(selected_cache.map(PathBuf::as_path))
+         };
+         let caches = Caches::new(
+             cache_dir,
+@@ -1350,6 +1359,7 @@
+             copied_by_block: crate::over::ByBlock::default(),
+             limits,
+             constant_views,
++            prefer_storage_constant_views,
+             bases: crate::encoder::Bases::of(translator.profile(), ring.align()),
+             ring,
+             spans: crate::fault::Spans::default(),
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1636,7 +1636,9 @@
+                 // which this state can lower again as storage buffers for a dispatch that needs
+                 // it (`LoweringInputs::uniform_constant_buffers`); the slots no uniform range
+                 // holds, in the high half (`LoweringInputs::storage_constant_buffers`).
+-                inputs.uniform_constant_buffers = core.constant_views && !made_for.records;
++                inputs.uniform_constant_buffers = core.constant_views
++                    && !core.prefer_storage_constant_views
++                    && !made_for.records;
+                 inputs.indirect_records = made_for.records;
+                 // Each buffer held to what its accesses state, which this state can lower again for
+                 // a dispatch that binds one at a multiple of 4 below it
+--- a/crates/metal2vulkan-runtime/src/tests/constant_views.rs
++++ b/crates/metal2vulkan-runtime/src/tests/constant_views.rs
+@@ -145,7 +145,7 @@
+     use crate::tests::no_constexpr_samplers;
+     use crate::tests::skips::skipped;
+     use crate::{
+-        Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DeviceOptions,
++        Buffer, ComputePipelineDescriptor, ComputePipelineState, Descriptors, Device, DeviceOptions,
+         DispatchType, Error, FunctionDescriptor, Gap, KernelInputKind, Library, MemoryClass,
+         StageSource,
+     };
+@@ -366,6 +366,41 @@
+             );
+             println!("{name}: a moved constant table read through a set of its own");
+         });
++    }
++
++    #[test]
++    fn storage_constant_views_keep_one_descriptor_and_read_each_offset() {
++        let fixture = fixture();
++        for descriptors in [Descriptors::Sets, Descriptors::Buffer] {
++            each_device_with(
++                || DeviceOptions {
++                    descriptors,
++                    prefer_storage_constant_views: true,
++                    ..DeviceOptions::default()
++                },
++                |name, _, device| {
++                    let counters = device.counters();
++                    if !device.core().prefer_storage_constant_views
++                        || (descriptors == Descriptors::Buffer
++                            && counters.gauges().descriptor_buffer == 0)
++                    {
++                        return;
++                    }
++                    let offsets = [0, 1024, 2048, 1024, 0];
++                    let table = table(name, &device, 2048 + TABLE);
++                    let state = lowered(name, &device, &fixture);
++                    for last in 0..offsets.len() {
++                        let before = counters.metrics();
++                        let result = folds(name, &device, &state, (&table, &offsets[..=last]));
++                        let after = counters.metrics();
++                        assert!(result == want(offsets[last]), "{name}: folds at offset {}", offsets[last]);
++                        assert_eq!(after.buffer_sets_written - before.buffer_sets_written, 1, "{name}");
++                        assert_eq!(after.buffer_sets_held - before.buffer_sets_held, last as u64, "{name}");
++                        assert_eq!(after.translations_at_encode, before.translations_at_encode, "{name}");
++                    }
++                },
++            );
++        }
+     }
+ 
+     /// The folds of a table whose bind offset alone moves, dispatch after dispatch of one encoder,
+--- a/crates/metal2vulkan/src/pipeline/compile/key.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/key.rs
+@@ -177,6 +177,17 @@
+             LazyLock::new(|| InputsKey::of(&LowerInputs::default()));
+         &DEFAULT
+     }
++}
++
++#[cfg(test)]
++#[test]
++fn uniform_and_storage_constant_lowerings_have_distinct_key_inputs() {
++    let storage = LowerInputs::default();
++    let uniform = LowerInputs {
++        uniform_constant_buffers: true,
++        ..storage.clone()
++    };
++    assert_ne!(InputsKey::of(&uniform).text, InputsKey::of(&storage).text);
+ }
+ 
+ #[cfg(test)]

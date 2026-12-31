@@ -1,0 +1,1110 @@
+diff --git a/arch/lkl/include/asm/client_mm.h b/arch/lkl/include/asm/client_mm.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/include/asm/client_mm.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_CLIENT_MM_H
++#define _ASM_LKL_CLIENT_MM_H
++
++/*
++ * The address space of one client process of the host. Linux keeps its VMAs and
++ * page tables as for any process, but the host does not map these user pages
++ * into its own address space. It lends a page to the client process when the
++ * client touches it, and Linux asks for it back when it clears the PTE, like a
++ * TLB shootdown that another CPU has to acknowledge:
++ *
++ *  - pte_clear() of a present PTE takes a reference to the page (custody) and
++ *    calls lkl_client_revoke(), which must not block. The page cannot go back
++ *    to the allocator before the client said that its view is gone.
++ *  - unmap_mapping_pages(), and for other callers (munmap, mprotect) the end
++ *    of the system call, then waits, sleeping, for that acknowledgement
++ *    (LKL_SYSCALL_CLIENT_ACK). It waits at most LKL_CLIENT_ACK_MS for one
++ *    revocation; waits above LKL_CLIENT_SLOW_MS count against the client, and
++ *    once they add up to LKL_CLIENT_BUDGET_MS, or one wait times out, the host
++ *    is told through lkl_client_late() and nobody waits for that client again.
++ *  - The pages in custody are given back when the client acknowledges them, or
++ *    when the address space is destroyed.
++ *
++ * The host's own address space (the one every other task shares) is unchanged.
++ */
++#define LKL_SYSCALL_CLIENT_MM		(-0x4c4b47) /* scope, cookie, limit -> id; for the calling task */
++#define LKL_SYSCALL_CLIENT_PAGE		(-0x4c4b48) /* address -> [1] kernel address, [2] writable, [3] sequence */
++#define LKL_SYSCALL_CLIENT_ACK		(-0x4c4b49) /* id, sequence */
++#define LKL_SYSCALL_CLIENT_STATE	(-0x4c4b4a) /* id, detach -> [2..8] counters */
++
++#define LKL_CLIENT_ACK_MS	250
++#define LKL_CLIENT_SLOW_MS	5
++#define LKL_CLIENT_BUDGET_MS	1000
++
++#ifndef __ASSEMBLY__
++#include <asm/page.h>
++
++struct mm_struct;
++
++/* Set by the host before the first client mm. Called with the page table
++ * lock and the client's lock held: they must not block nor enter Linux. */
++extern void (*lkl_client_revoke)(void *cookie, unsigned long address, unsigned int sequence);
++extern void (*lkl_client_late)(void *cookie, unsigned int sequence);
++
++/* asm/export.h: the scope whose reserve backs this address space, or 0. */
++unsigned int lkl_mm_export_scope(struct mm_struct *mm);
++/* pte_clear() of a present PTE of a client mm, from mmu_mem.c. */
++void lkl_client_mm_zap(struct mm_struct *mm, unsigned long address, pte_t pte);
++/* For mm/memory.c, after the PTEs of a mapping are gone. May sleep. */
++void lkl_client_mm_sync(void);
++long lkl_client_syscall(long no, long *params);
++#endif
++
++#endif
+diff --git a/arch/lkl/include/asm/mmu.h b/arch/lkl/include/asm/mmu.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/include/asm/mmu.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_MMU_H
++#define _ASM_LKL_MMU_H
++
++#ifndef __ASSEMBLY__
++struct lkl_client_mm;
++typedef struct {
++	unsigned long end_brk;
++	/* asm/client_mm.h: the address space of one client process of the host */
++	struct lkl_client_mm *client;
++} mm_context_t;
++#endif
++
++#endif /* _ASM_LKL_MMU_H */
+diff --git a/arch/lkl/include/asm/uaccess.h b/arch/lkl/include/asm/uaccess.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/include/asm/uaccess.h
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _ASM_LKL_UACCESS_H
++#define _ASM_LKL_UACCESS_H
++
++/*
++ * asm-generic's memcpy accessors, with one change for the MMU: a write to user
++ * memory first takes Linux's write fault where the page is read-only, since the
++ * host maps it read-only too (mmu_mem.c). Reads are unchanged.
++ */
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <asm-generic/access_ok.h>
++
++#ifdef CONFIG_MMU
++/* mmu_mem.c: 0, or -EFAULT where the host must not write. */
++int lkl_user_write_prepare(void __user *to, unsigned long n);
++#else
++static inline int lkl_user_write_prepare(void __user *to, unsigned long n) { return 0; }
++#endif
++
++static __always_inline int
++__get_user_fn(size_t size, const void __user *from, void *to)
++{
++	BUILD_BUG_ON(!__builtin_constant_p(size));
++
++	switch (size) {
++	case 1:
++		*(u8 *)to = *((u8 __force *)from);
++		return 0;
++	case 2:
++		*(u16 *)to = get_unaligned((u16 __force *)from);
++		return 0;
++	case 4:
++		*(u32 *)to = get_unaligned((u32 __force *)from);
++		return 0;
++	case 8:
++		*(u64 *)to = get_unaligned((u64 __force *)from);
++		return 0;
++	default:
++		BUILD_BUG();
++		return 0;
++	}
++}
++#define __get_user_fn(sz, u, k)	__get_user_fn(sz, u, k)
++
++static __always_inline int
++__put_user_fn(size_t size, void __user *to, void *from)
++{
++	BUILD_BUG_ON(!__builtin_constant_p(size));
++
++	if (lkl_user_write_prepare(to, size))
++		return -EFAULT;
++	switch (size) {
++	case 1:
++		*(u8 __force *)to = *(u8 *)from;
++		return 0;
++	case 2:
++		put_unaligned(*(u16 *)from, (u16 __force *)to);
++		return 0;
++	case 4:
++		put_unaligned(*(u32 *)from, (u32 __force *)to);
++		return 0;
++	case 8:
++		put_unaligned(*(u64 *)from, (u64 __force *)to);
++		return 0;
++	default:
++		BUILD_BUG();
++		return 0;
++	}
++}
++#define __put_user_fn(sz, u, k)	__put_user_fn(sz, u, k)
++
++#define __get_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	*((type *)dst) = get_unaligned((type *)(src));			\
++	if (0) /* make sure the label looks used to the compiler */	\
++		goto err_label;						\
++} while (0)
++
++#define __put_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	put_unaligned(*((type *)src), (type *)(dst));			\
++	if (0) /* make sure the label looks used to the compiler */	\
++		goto err_label;						\
++} while (0)
++
++static inline __must_check unsigned long
++raw_copy_from_user(void *to, const void __user *from, unsigned long n)
++{
++	memcpy(to, (const void __force *)from, n);
++	return 0;
++}
++
++static inline __must_check unsigned long
++raw_copy_to_user(void __user *to, const void *from, unsigned long n)
++{
++	if (lkl_user_write_prepare(to, n))
++		return n;	/* nothing copied */
++	memcpy((void __force *)to, from, n);
++	return 0;
++}
++#define INLINE_COPY_FROM_USER
++#define INLINE_COPY_TO_USER
++
++#define __clear_user __clear_user
++static inline __must_check unsigned long
++__clear_user(void __user *to, unsigned long n)
++{
++	if (lkl_user_write_prepare(to, n))
++		return n;
++	memset((void __force *)to, 0, n);
++	return 0;
++}
++
++/* The accessors above take the place of asm-generic's memcpy ones. */
++#undef CONFIG_UACCESS_MEMCPY
++#include <asm-generic/uaccess.h>
++
++#endif
+diff --git a/arch/lkl/mm/client_mm.c b/arch/lkl/mm/client_mm.c
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/mm/client_mm.c
+@@ -0,0 +1,451 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The address space of one client process of the host (asm/client_mm.h).
++ */
++#include <linux/kref.h>
++#include <linux/ktime.h>
++#include <linux/mm.h>
++#include <linux/mmu_context.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/slab.h>
++#include <linux/wait.h>
++#include <asm/client_mm.h>
++#include <asm/export.h>
++
++/*
++ * Revocations a task made and has not waited for yet. A task waits at the end of
++ * unmap_mapping_pages() and at the end of each system call (lkl_syscall), so an
++ * entry lives only while its task is inside that call: one per client for each
++ * task that can revoke its pages, that is its managed task, the GPU's fault
++ * service threads and UVM's own workers (8 is more than the driver has), for the
++ * most clients an owner serves (RK_PEERS, 64). Never too small without a trace:
++ * a client whose revocation finds no room is treated as late.
++ */
++#define PENDING (64 * 8)
++
++struct lkl_held {
++	struct list_head list;
++	struct page *page;
++	u32 sequence;
++};
++
++struct lkl_client_mm {
++	struct kref ref;
++	struct list_head node;
++	spinlock_t lock;
++	wait_queue_head_t acks;
++	struct list_head held;	/* pages in custody, oldest first */
++	struct page *lending;	/* held while the host lends it (LKL_SYSCALL_CLIENT_PAGE) */
++	void *cookie;		/* the host's, until it detaches */
++	unsigned long id;
++	u32 scope, posted, acked;
++	bool dead;		/* nobody waits for this client any more */
++	u64 waits, longest_us, slow_us, late, custody, leaked, full;
++};
++
++void (*lkl_client_revoke)(void *cookie, unsigned long address, unsigned int sequence);
++void (*lkl_client_late)(void *cookie, unsigned int sequence);
++
++static LIST_HEAD(clients);
++static DEFINE_SPINLOCK(clients_lock);
++static unsigned long next_id;
++/* What a task revoked and has not waited for yet (lkl_client_mm_sync). */
++static struct {
++	struct task_struct *task;
++	struct lkl_client_mm *client;
++	u32 sequence;
++} pending[PENDING];
++static atomic_t pending_count;	/* entries in use: a task with none returns at once */
++
++static void client_release(struct kref *ref)
++{
++	struct lkl_client_mm *c = container_of(ref, struct lkl_client_mm, ref);
++	struct lkl_held *held, *next;
++
++	list_for_each_entry_safe(held, next, &c->held, list) {
++		put_page(held->page);
++		kfree(held);
++	}
++	if (c->lending)
++		put_page(c->lending);
++	kfree(c);
++}
++
++unsigned int lkl_mm_export_scope(struct mm_struct *mm)
++{
++	return mm && mm->context.client ? mm->context.client->scope : 0;
++}
++EXPORT_SYMBOL(lkl_mm_export_scope);
++
++/* The PTE of a client's page goes away. The host never mapped it. */
++void lkl_client_mm_zap(struct mm_struct *mm, unsigned long address, pte_t pte)
++{
++	struct lkl_client_mm *c = mm->context.client;
++	unsigned long pfn = pte_pfn(pte), flags;
++	struct page *page = pfn_valid(pfn) ? pfn_to_page(pfn) : NULL;
++	struct lkl_held *held = page ? kmalloc(sizeof(*held), GFP_ATOMIC | __GFP_NOWARN) : NULL;
++	int i, slot = -1;
++	u32 sequence;
++
++	if (page)
++		get_page(page);
++	spin_lock_irqsave(&c->lock, flags);
++	sequence = ++c->posted;
++	if (held) {
++		held->page = page;
++		held->sequence = sequence;
++		list_add_tail(&held->list, &c->held);
++		c->custody++;
++	} else if (page) {
++		c->leaked++;	/* never given back, so never reused */
++	}
++	if (c->cookie && lkl_client_revoke)
++		lkl_client_revoke(c->cookie, address & PAGE_MASK, sequence);
++	spin_unlock_irqrestore(&c->lock, flags);
++
++	spin_lock_irqsave(&clients_lock, flags);
++	for (i = 0; i < PENDING; i++) {
++		if (pending[i].task == current && pending[i].client == c) {
++			pending[i].sequence = sequence;
++			break;
++		}
++		if (!pending[i].task && slot < 0)
++			slot = i;
++	}
++	if (i == PENDING && slot >= 0) {
++		kref_get(&c->ref);
++		pending[slot].task = current;
++		pending[slot].client = c;
++		pending[slot].sequence = sequence;
++		atomic_inc(&pending_count);
++	}
++	spin_unlock_irqrestore(&clients_lock, flags);
++	/*
++	 * No room: nobody would wait for this revocation, and the caller would go
++	 * on while the client may still write through its view. The page stays in
++	 * custody and the client is ended, as one that does not answer in time.
++	 */
++	if (i == PENDING && slot < 0) {
++		spin_lock_irqsave(&c->lock, flags);
++		if (!c->dead) {
++			c->dead = true;
++			c->late++;
++			c->full++;
++			if (c->cookie && lkl_client_late)
++				lkl_client_late(c->cookie, sequence);
++		}
++		spin_unlock_irqrestore(&c->lock, flags);
++		wake_up_all(&c->acks);
++	}
++}
++
++static bool acknowledged(struct lkl_client_mm *c, u32 sequence)
++{
++	return READ_ONCE(c->dead) || (s32)(READ_ONCE(c->acked) - sequence) >= 0;
++}
++
++static void client_wait(struct lkl_client_mm *c, u32 sequence)
++{
++	ktime_t start = ktime_get();
++	long left = wait_event_timeout(c->acks, acknowledged(c, sequence),
++				       msecs_to_jiffies(LKL_CLIENT_ACK_MS));
++	u64 us = ktime_us_delta(ktime_get(), start);
++	unsigned long flags;
++	bool late = false;
++
++	spin_lock_irqsave(&c->lock, flags);
++	c->waits++;
++	if (us > c->longest_us)
++		c->longest_us = us;
++	if (!c->dead) {
++		if (!left && !acknowledged(c, sequence)) {
++			late = true;
++		} else if (us > LKL_CLIENT_SLOW_MS * USEC_PER_MSEC) {
++			c->slow_us += us - LKL_CLIENT_SLOW_MS * USEC_PER_MSEC;
++			late = c->slow_us > LKL_CLIENT_BUDGET_MS * USEC_PER_MSEC;
++		}
++	}
++	if (late) {
++		c->dead = true;
++		c->late++;
++		if (c->cookie && lkl_client_late)
++			lkl_client_late(c->cookie, sequence);
++	}
++	spin_unlock_irqrestore(&c->lock, flags);
++	if (late)
++		wake_up_all(&c->acks);
++}
++
++void lkl_client_mm_sync(void)
++{
++	if (!atomic_read(&pending_count))
++		return;
++	for (;;) {
++		struct lkl_client_mm *c = NULL;
++		unsigned long flags;
++		u32 sequence = 0;
++		int i;
++
++		spin_lock_irqsave(&clients_lock, flags);
++		for (i = 0; i < PENDING && !c; i++) {
++			if (pending[i].task != current)
++				continue;
++			c = pending[i].client;
++			sequence = pending[i].sequence;
++			pending[i].task = NULL;
++			pending[i].client = NULL;
++			atomic_dec(&pending_count);
++		}
++		spin_unlock_irqrestore(&clients_lock, flags);
++		if (!c)
++			return;
++		client_wait(c, sequence);
++		kref_put(&c->ref, client_release);
++	}
++}
++
++static struct lkl_client_mm *client_get(unsigned long id)
++{
++	struct lkl_client_mm *c, *found = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&clients_lock, flags);
++	list_for_each_entry(c, &clients, node)
++		if (c->id == id) {
++			kref_get(&c->ref);
++			found = c;
++			break;
++		}
++	spin_unlock_irqrestore(&clients_lock, flags);
++	return found;
++}
++
++/* Called by __mmdrop(): every PTE is gone. What is still in custody goes back:
++ * the scope is never used again, and its chunks get a new memory object before
++ * they serve another one (export.c), so a view the client kept sees nothing new. */
++void destroy_context(struct mm_struct *mm)
++{
++	struct lkl_client_mm *c = mm->context.client;
++	unsigned long flags;
++	int i, waited = 0;
++
++	if (!c)
++		return;
++	mm->context.client = NULL;
++	spin_lock_irqsave(&clients_lock, flags);
++	list_del(&c->node);
++	/* exit_mmap() revoked without waiting: nobody will. */
++	for (i = 0; i < PENDING; i++)
++		if (pending[i].client == c) {
++			pending[i].task = NULL;
++			pending[i].client = NULL;
++			atomic_dec(&pending_count);
++			waited++;
++		}
++	spin_unlock_irqrestore(&clients_lock, flags);
++	while (waited--)
++		kref_put(&c->ref, client_release);
++	spin_lock_irqsave(&c->lock, flags);
++	c->dead = true;
++	c->cookie = NULL;
++	spin_unlock_irqrestore(&c->lock, flags);
++	wake_up_all(&c->acks);
++	lkl_export_unlimit(c->scope);
++	kref_put(&c->ref, client_release);
++}
++
++/* The calling task leaves the address space it shares with every other task
++ * for a new, empty one that stands for one client (exec_mmap() without exec). */
++static long client_enter(unsigned long scope, unsigned long cookie, unsigned long limit)
++{
++	struct task_struct *task = current;
++	struct mm_struct *mm, *old = task->mm, *active;
++	struct lkl_client_mm *c;
++	unsigned long flags;
++
++	if (!old || old->context.client || !scope || scope > U32_MAX || !cookie ||
++	    !thread_group_leader(task) || !thread_group_empty(task))
++		return -EINVAL;
++	c = kzalloc(sizeof(*c), GFP_KERNEL);
++	mm = c ? mm_alloc() : NULL;
++	if (!mm) {
++		kfree(c);
++		return -ENOMEM;
++	}
++	kref_init(&c->ref);
++	spin_lock_init(&c->lock);
++	init_waitqueue_head(&c->acks);
++	INIT_LIST_HEAD(&c->held);
++	c->scope = scope;
++	c->cookie = (void *)cookie;
++	/*
++	 * pgd_alloc() gave it a copy of swapper_pg_dir: the kernel's own tables
++	 * (vmalloc, module text), shared with every mm, in the same top-level
++	 * slot as the user addresses of a Mac process. This mm must own every
++	 * table below its pgd, or its PTEs would land in the kernel's tables and
++	 * its exit would free them under everybody. The kernel never looks up
++	 * its own addresses through a user mm, so it keeps none here.
++	 */
++	memset(mm->pgd, 0, PTRS_PER_PGD * sizeof(pgd_t));
++	mm->mmap_base = old->mmap_base;
++	mm->mmap_legacy_base = old->mmap_legacy_base;
++	mm->task_size = old->task_size;
++	if (limit) {
++		long rc = lkl_export_limit(scope, limit);
++
++		if (rc) {	/* not a client mm yet: destroy_context() leaves it alone */
++			mmput(mm);
++			kfree(c);
++			return rc;
++		}
++	}
++	mm->context.client = c;
++	spin_lock_irqsave(&clients_lock, flags);
++	c->id = ++next_id;
++	list_add(&c->node, &clients);
++	spin_unlock_irqrestore(&clients_lock, flags);
++
++	task_lock(task);
++	active = task->active_mm;
++	task->active_mm = mm;
++	task->mm = mm;
++	mm_init_cid(mm);
++	activate_mm(active, mm);
++	task_unlock(task);
++	mm_update_next_owner(old);
++	mmput(old);
++	return c->id;
++}
++
++/* The page at @address of the caller's client mm, held until the next call:
++ * the host lends exactly that page, and it cannot change hands meanwhile. */
++static long client_page(unsigned long address, long *out)
++{
++	struct mm_struct *mm = current->mm;
++	struct lkl_client_mm *c = mm ? mm->context.client : NULL;
++	struct page *page = NULL, *previous;
++	unsigned long flags;
++	spinlock_t *ptl;
++	pgd_t *pgd;
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++	pte_t *ptep;
++	long rc = -EFAULT;
++
++	if (!c)
++		return -EINVAL;
++	spin_lock_irqsave(&c->lock, flags);
++	previous = c->lending;
++	c->lending = NULL;
++	spin_unlock_irqrestore(&c->lock, flags);
++	if (previous)
++		put_page(previous);
++	if (!address)
++		return 0;
++	mmap_read_lock(mm);
++	pgd = pgd_offset(mm, address);
++	p4d = pgd_none(*pgd) ? NULL : p4d_offset(pgd, address);
++	pud = !p4d || p4d_none(*p4d) ? NULL : pud_offset(p4d, address);
++	pmd = !pud || pud_none(*pud) ? NULL : pmd_offset(pud, address);
++	ptep = !pmd || pmd_none(*pmd) ? NULL : pte_offset_map_lock(mm, pmd, address, &ptl);
++	if (ptep) {
++		pte_t pte = ptep_get(ptep);
++
++		if (pte_present(pte) && pfn_valid(pte_pfn(pte))) {
++			page = pte_page(pte);
++			/* Only a page of this client's own reserve is ever lent. */
++			if (lkl_export_scope_of(page) != c->scope) {
++				page = NULL;
++				rc = -EACCES;
++			} else {
++				get_page(page);
++				out[1] = (long)page_address(page);
++				out[2] = pte_write(pte) ? 1 : 0;
++				spin_lock_irqsave(&c->lock, flags);
++				out[3] = c->posted;
++				c->lending = page;
++				spin_unlock_irqrestore(&c->lock, flags);
++				rc = 0;
++			}
++		}
++		pte_unmap_unlock(ptep, ptl);
++	}
++	mmap_read_unlock(mm);
++	return rc;
++}
++
++static long client_ack(unsigned long id, unsigned long sequence)
++{
++	struct lkl_client_mm *c = client_get(id);
++	struct lkl_held *held, *next;
++	unsigned long flags;
++	LIST_HEAD(back);
++
++	if (!c)
++		return -ESRCH;
++	spin_lock_irqsave(&c->lock, flags);
++	/* Nobody acknowledges what was not asked yet. */
++	if ((s32)((u32)sequence - c->posted) > 0)
++		sequence = c->posted;
++	if ((s32)((u32)sequence - c->acked) > 0)
++		c->acked = sequence;
++	list_for_each_entry_safe(held, next, &c->held, list) {
++		if ((s32)(held->sequence - c->acked) > 0)
++			break;
++		list_move_tail(&held->list, &back);
++		c->custody--;
++	}
++	spin_unlock_irqrestore(&c->lock, flags);
++	list_for_each_entry_safe(held, next, &back, list) {
++		put_page(held->page);
++		kfree(held);
++	}
++	wake_up_all(&c->acks);
++	kref_put(&c->ref, client_release);
++	return 0;
++}
++
++/* Counters, and with @detach the end of the host's interest: no more calls
++ * with its cookie, nobody waits. Custody stays until the mm goes. */
++static long client_state(unsigned long id, unsigned long detach, long *out)
++{
++	struct lkl_client_mm *c = client_get(id);
++	unsigned long flags;
++
++	if (!c)
++		return -ESRCH;
++	spin_lock_irqsave(&c->lock, flags);
++	if (detach) {
++		c->cookie = NULL;
++		c->dead = true;
++	}
++	out[2] = c->posted;
++	out[3] = c->acked;
++	out[4] = c->custody;
++	out[5] = c->late;
++	out[6] = c->longest_us;
++	out[7] = c->slow_us;
++	spin_unlock_irqrestore(&c->lock, flags);
++	out[8] = lkl_export_scope_bytes(c->scope);
++	wake_up_all(&c->acks);
++	kref_put(&c->ref, client_release);
++	return 0;
++}
++
++long lkl_client_syscall(long no, long *params)
++{
++	switch (no) {
++	case LKL_SYSCALL_CLIENT_MM:
++		return client_enter(params[0], params[1], params[2]);
++	case LKL_SYSCALL_CLIENT_PAGE:
++		return client_page(params[0], params);
++	case LKL_SYSCALL_CLIENT_ACK:
++		return client_ack(params[0], params[1]);
++	case LKL_SYSCALL_CLIENT_STATE:
++		return client_state(params[0], params[1], params);
++	default:
++		return -ENOSYS;
++	}
++}
+diff --git a/arch/lkl/include/asm/export.h b/arch/lkl/include/asm/export.h
+--- a/arch/lkl/include/asm/export.h
++++ b/arch/lkl/include/asm/export.h
+@@ -22,6 +22,24 @@
+ #define LKL_EXPORT_STRICT 0x80000000u
+ bool lkl_export_refuse(gfp_t gfp);
+ void lkl_export_free(struct page *page, unsigned int order);
++/*
++ * Managed memory of one client (nvidia-uvm): while the calling task has this
++ * flag, every page it allocates comes from the reserve of its scope, whatever
++ * the flags, and never from common RAM. The address space a page belongs to
++ * names the scope (asm/client_mm.h), not the task that happens to need it: a
++ * fault of the client, the GPU's fault service or an eviction for somebody
++ * else. lkl_export_enter() returns what lkl_export_leave() puts back.
++ */
++#define LKL_EXPORT_MANAGED 0x40000000u
++unsigned int lkl_export_enter(unsigned int scope);
++void lkl_export_leave(unsigned int saved);
++/* At most this many bytes of chunks for a scope that takes managed memory. */
++int lkl_export_limit(unsigned int scope, unsigned long bytes); /* -ENOSPC: no room for one more */
++void lkl_export_unlimit(unsigned int scope);
++/* The scope that holds the chunk of an allocated page of the reserve, or 0. */
++unsigned int lkl_export_scope_of(const struct page *page);
++/* Bytes of the chunks a scope holds now. */
++unsigned long lkl_export_scope_bytes(unsigned int scope);
+ 
+ static inline bool lkl_export_page(const struct page *page)
+ {
+diff --git a/arch/lkl/include/asm/pgalloc.h b/arch/lkl/include/asm/pgalloc.h
+--- a/arch/lkl/include/asm/pgalloc.h
++++ b/arch/lkl/include/asm/pgalloc.h
+@@ -25,7 +25,17 @@
+ 
+ extern pgd_t *pgd_alloc(struct mm_struct *mm);
+ 
+-#define __pte_free_tlb(tlb, pte, address) tlb_remove_page((tlb), (pte))
++/*
++ * As pte_free(): the table stops being one before it goes back. Without the
++ * destructor the page keeps its page-table type and count, and the next user
++ * of the page gets a page that vm_insert_page() refuses. Page tables of an
++ * mm are only freed when an mm goes or shrinks: a client mm (asm/client_mm.h).
++ */
++#define __pte_free_tlb(tlb, pte, address)			\
++do {								\
++	pagetable_pte_dtor(page_ptdesc(pte));			\
++	tlb_remove_page_ptdesc((tlb), page_ptdesc(pte));	\
++} while (0)
+ 
+ #define __pmd_free_tlb(tlb, pmd, address)			\
+ do {								\
+diff --git a/arch/lkl/include/asm/mmu_context.h b/arch/lkl/include/asm/mmu_context.h
+--- a/arch/lkl/include/asm/mmu_context.h
++++ b/arch/lkl/include/asm/mmu_context.h
+@@ -10,6 +10,17 @@
+ 
+ /*  Generic hooks for arch_dup_mmap and arch_exit_mmap  */
+ #include <asm-generic/mm_hooks.h>
++
++/* asm/client_mm.h: a new mm is nobody's client until client_enter() says so. */
++#define init_new_context init_new_context
++static inline int init_new_context(struct task_struct *tsk, struct mm_struct *mm)
++{
++	mm->context.client = NULL;
++	return 0;
++}
++#define destroy_context destroy_context
++void destroy_context(struct mm_struct *mm);
++
+ #include <asm-generic/mmu_context.h>
+ 
+ #else
+diff --git a/arch/lkl/include/asm/pgtable-mmu-3level.h b/arch/lkl/include/asm/pgtable-mmu-3level.h
+--- a/arch/lkl/include/asm/pgtable-mmu-3level.h
++++ b/arch/lkl/include/asm/pgtable-mmu-3level.h
+@@ -186,11 +186,14 @@
+ 
+ void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte);
+ void munmap_page_for_pte(unsigned long addr, pte_t *xp);
++/* mmu_mem.c: the host mapping of a user page, or for a client mm (asm/client_mm.h) none. */
++void lkl_set_ptes_host(struct mm_struct *mm, unsigned long addr, unsigned int nr, pte_t pte);
++void lkl_clear_pte_host(struct mm_struct *mm, unsigned long addr, pte_t *xp);
+ 
+ static inline void pte_clear(struct mm_struct *mm, unsigned long addr, pte_t *xp)
+ {
+ 	if (pte_present(*xp))
+-		munmap_page_for_pte(addr, xp);
++		lkl_clear_pte_host(mm, addr, xp);
+ 
+ 	pte_set_val(*(xp), 0, __pgprot(_PAGE_NEWPAGE));
+ }
+@@ -377,7 +380,7 @@
+ 		pte_t *ptep, pte_t pte, unsigned int nr)
+ {
+ 	if (pte_present(pte))
+-		mmap_pages_for_ptes(addr, nr, pte);
++		lkl_set_ptes_host(mm, addr, nr, pte);
+ 
+ 	for (;;) {
+ 		__set_pte(ptep, pte);
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -126,6 +126,7 @@
+  * Returns 0 when the address is now mapped, -EFAULT otherwise.
+  */
+ #include <linux/mm.h>
++#include <asm/client_mm.h>
+ #define LKL_SYSCALL_USER_FAULT (-0x4c4b46)
+ void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte);
+ 
+@@ -220,7 +221,8 @@
+ 		if (pte) {
+ 			value = ptep_get(pte);
+ 			present = pte_present(value);
+-			if (present && before)
++			/* A client mm (asm/client_mm.h) has no host mirror to restore. */
++			if (present && before && !mm->context.client)
+ 				mmap_pages_for_ptes(address & PAGE_MASK, 1, value);
+ 		}
+ 		mmap_read_unlock(mm);
+@@ -261,8 +263,13 @@
+ 
+ 	if (no == LKL_SYSCALL_USER_FAULT)
+ 		ret = lkl_user_fault(params[0], params[1]);
++	else if (no <= LKL_SYSCALL_CLIENT_MM && no >= LKL_SYSCALL_CLIENT_STATE)
++		ret = lkl_client_syscall(no, params);
+ 	else
+ 		ret = run_syscall(no, params);
++	/* A revocation this call made outside unmap_mapping_pages() (munmap, mprotect,
++	 * madvise): the call returns once the client has answered (asm/client_mm.h). */
++	lkl_client_mm_sync();
+ 
+ 	if (no == __NR_reboot) {
+ 		thread_sched_jb();
+diff --git a/arch/lkl/mm/Makefile b/arch/lkl/mm/Makefile
+--- a/arch/lkl/mm/Makefile
++++ b/arch/lkl/mm/Makefile
+@@ -3,5 +3,5 @@
+ 
+ obj-y = bootmem.o
+ obj-$(CONFIG_KASAN) += kasan.o
+-obj-$(CONFIG_MMU) += mmu_mem.o export.o
++obj-$(CONFIG_MMU) += mmu_mem.o export.o client_mm.o
+ obj-$(CONFIG_LKL_MMU_KUNIT_TEST) += mmu_test.o
+\ No newline at end of file
+diff --git a/arch/lkl/mm/export.c b/arch/lkl/mm/export.c
+--- a/arch/lkl/mm/export.c
++++ b/arch/lkl/mm/export.c
+@@ -20,6 +20,10 @@
+ unsigned long lkl_export_start, lkl_export_end;
+ int (*lkl_export_renew)(unsigned long address, unsigned long size);
+ 
++/* Scopes with managed memory and their caps, in chunks. */
++#define LIMITS		64
++static struct { u32 scope; unsigned long chunks; } limits[LIMITS];
++
+ static unsigned long export_bytes __initdata;
+ static struct export_chunk *chunks;
+ static unsigned long chunk_count, renewed, held, missed;
+@@ -87,20 +91,41 @@
+ 	return (gfp & __GFP_RETRY_MAYFAIL) && (gfp & (__GFP_ACCOUNT | __GFP_HARDWALL));
+ }
+ 
+-/* No common RAM for a buffer of a strict scope: TTM tries a smaller order. */
++/* No common RAM for a buffer of a strict scope: TTM tries a smaller order.
++ * None for managed memory either, with or without a reserve. */
+ bool lkl_export_refuse(gfp_t gfp)
+ {
+-	return lkl_export_end && (current_thread_info()->export_scope & LKL_EXPORT_STRICT) &&
+-	       export_buffer(gfp) && in_task();
++	u32 word = current_thread_info()->export_scope;
++
++	if (word & LKL_EXPORT_MANAGED)
++		return true;
++	return lkl_export_end && (word & LKL_EXPORT_STRICT) && export_buffer(gfp) && in_task();
+ }
+ 
++/* Under export_lock. Whether the scope may take one more chunk. */
++static bool below_limit(u32 scope)
++{
++	unsigned long i, owned = 0, most = ULONG_MAX;
++
++	for (i = 0; i < LIMITS; i++)
++		if (limits[i].scope == scope)
++			most = limits[i].chunks;
++	if (most == ULONG_MAX)
++		return true;
++	for (i = 0; i < chunk_count; i++)
++		owned += chunks[i].scope == scope;
++	return owned < most;
++}
++
+ struct page *lkl_export_alloc(gfp_t gfp, unsigned int order)
+ {
+-	u32 scope = current_thread_info()->export_scope;
++	u32 word = current_thread_info()->export_scope;
++	bool managed = word & LKL_EXPORT_MANAGED;
++	u32 scope = word & ~LKL_EXPORT_MANAGED;
+ 	struct page *page = NULL;
+ 	unsigned long flags, i;
+ 
+-	if (!lkl_export_end || !scope || !export_buffer(gfp) || !in_task() ||
++	if (!lkl_export_end || !scope || (!managed && !export_buffer(gfp)) || !in_task() ||
+ 	    (1UL << order) > CHUNK_PAGES)
+ 		return NULL;
+ 	spin_lock_irqsave(&export_lock, flags);
+@@ -114,7 +139,7 @@
+ 			page = take(&chunks[i], order);
+ 		}
+ 	for (i = 0; i < chunk_count && !page; i++) {
+-		if (chunks[i].scope)
++		if (chunks[i].scope || (managed && !below_limit(scope)))
+ 			continue;
+ 		/* The host may call the PCI driver here, like a DMA unmap. */
+ 		chunks[i].scope = BUSY;
+@@ -150,6 +175,76 @@
+ 	spin_unlock_irqrestore(&export_lock, flags);
+ }
+ 
++unsigned int lkl_export_enter(unsigned int scope)
++{
++	u32 saved = current_thread_info()->export_scope;
++
++	current_thread_info()->export_scope = scope ? scope | LKL_EXPORT_MANAGED : 0;
++	return saved;
++}
++EXPORT_SYMBOL(lkl_export_enter);
++
++void lkl_export_leave(unsigned int saved)
++{
++	current_thread_info()->export_scope = saved;
++}
++EXPORT_SYMBOL(lkl_export_leave);
++
++int lkl_export_limit(unsigned int scope, unsigned long bytes)
++{
++	unsigned long flags, i, free_slot = LIMITS;
++
++	spin_lock_irqsave(&export_lock, flags);
++	for (i = 0; i < LIMITS; i++) {
++		if (limits[i].scope == scope)
++			free_slot = i;
++		else if (!limits[i].scope && free_slot == LIMITS)
++			free_slot = i;
++	}
++	if (free_slot < LIMITS)
++		limits[free_slot].scope = scope, limits[free_slot].chunks = bytes / SZ_2M;
++	spin_unlock_irqrestore(&export_lock, flags);
++	/* No room: no cap, and the caller says no (a scope without one would have none). */
++	return free_slot < LIMITS ? 0 : -ENOSPC;
++}
++
++void lkl_export_unlimit(unsigned int scope)
++{
++	unsigned long flags, i;
++
++	spin_lock_irqsave(&export_lock, flags);
++	for (i = 0; i < LIMITS; i++)
++		if (limits[i].scope == scope)
++			limits[i].scope = 0;
++	spin_unlock_irqrestore(&export_lock, flags);
++}
++
++unsigned long lkl_export_scope_bytes(unsigned int scope)
++{
++	unsigned long flags, i, owned = 0;
++
++	spin_lock_irqsave(&export_lock, flags);
++	for (i = 0; i < chunk_count; i++)
++		owned += chunks[i].scope == scope;
++	spin_unlock_irqrestore(&export_lock, flags);
++	return owned * SZ_2M;
++}
++
++unsigned int lkl_export_scope_of(const struct page *page)
++{
++	unsigned long offset, flags;
++	u32 scope = 0;
++
++	if (!lkl_export_page(page))
++		return 0;
++	offset = (unsigned long)page_address(page) - lkl_export_start;
++	spin_lock_irqsave(&export_lock, flags);
++	if (test_bit(offset % SZ_2M / PAGE_SIZE, chunks[offset / SZ_2M].used))
++		scope = chunks[offset / SZ_2M].scope;
++	spin_unlock_irqrestore(&export_lock, flags);
++	return scope == BUSY ? 0 : scope;
++}
++
+ #undef MODULE_PARAM_PREFIX
+ #define MODULE_PARAM_PREFIX "lkl_export."
+ 
+diff --git a/arch/lkl/mm/mmu_mem.c b/arch/lkl/mm/mmu_mem.c
+--- a/arch/lkl/mm/mmu_mem.c
++++ b/arch/lkl/mm/mmu_mem.c
+@@ -3,6 +3,9 @@
+ #include <linux/pgtable.h>
+ #include <asm/host_ops.h>
+ #include <asm/page.h>
++#include <asm/client_mm.h>
++#include <linux/uaccess.h>
++#include <linux/export.h>
+ 
+ pgd_t swapper_pg_dir[PTRS_PER_PGD];
+ 
+@@ -40,13 +43,21 @@
+ 
+ void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte)
+ {
+-	// TODO: At the moment we mmap memory as RWX. However, we should mmap pages
+-	// with proper access flags (read-only, read-write, etc)
++	/*
++	 * A user page that Linux maps read-only stays read-only on the host, so
++	 * that the first write faults into Linux (LKL_SYSCALL_USER_FAULT):
++	 * copy-on-write, page_mkwrite and nvidia-uvm's read duplicates depend on
++	 * it. The kernel's own writes to user memory fault in Linux first
++	 * (lkl_user_write_prepare, asm/uaccess.h). Everything else stays RWX.
++	 */
++	const bool user_read_only = pte_get_bits(pte, _PAGE_USER) && !pte_write(pte);
+ 	enum lkl_prot prot = LKL_PROT_READ | LKL_PROT_WRITE | LKL_PROT_EXEC;
+ 	unsigned long pa = pte.pte & PAGE_MASK;
+ 	unsigned long size = PAGE_SIZE * nr;
+ 	void *res;
+ 
++	if (user_read_only)
++		prot &= ~LKL_PROT_WRITE;
+ 	if (pa >= memory_start && pa < memory_end) {
+ 		unsigned long pg_off = pa - (ARCH_PFN_OFFSET << PAGE_SHIFT);
+ 
+@@ -57,7 +68,7 @@
+ 		 * remap_pfn_range() of a device resource: the host gave Linux the
+ 		 * resource's CPU address, so alias that host range at @va.
+ 		 */
+-		prot = LKL_PROT_READ | LKL_PROT_WRITE;
++		prot = LKL_PROT_READ | (user_read_only ? 0 : LKL_PROT_WRITE);
+ 		res = lkl_ops->iomem_mmap ?
+ 			lkl_ops->iomem_mmap((void *)va, pa, size, prot) : NULL;
+ 		if (res != (void *)va)
+@@ -72,3 +83,89 @@
+ {
+ 	BUG_ON(lkl_ops->munmap((void *)addr, PAGE_SIZE) != 0);
+ }
++
++void lkl_set_ptes_host(struct mm_struct *mm, unsigned long addr, unsigned int nr, pte_t pte)
++{
++	if (!mm || !mm->context.client)
++		mmap_pages_for_ptes(addr, nr, pte);
++}
++
++void lkl_clear_pte_host(struct mm_struct *mm, unsigned long addr, pte_t *xp)
++{
++	if (mm && mm->context.client)
++		lkl_client_mm_zap(mm, addr, *xp);
++	else
++		munmap_page_for_pte(addr, xp);
++}
++
++/* The host writes this user page directly now: its PTE is there, and writable. */
++static bool user_page_writable(struct mm_struct *mm, unsigned long address)
++{
++	pgd_t *pgd = pgd_offset(mm, address);
++	p4d_t *p4d = pgd_none(*pgd) ? NULL : p4d_offset(pgd, address);
++	pud_t *pud = !p4d || p4d_none(*p4d) ? NULL : pud_offset(p4d, address);
++	pmd_t *pmd = !pud || pud_none(*pud) ? NULL : pmd_offset(pud, address);
++	pte_t *ptep = !pmd || pmd_none(*pmd) ? NULL : pte_offset_map(pmd, address);
++	pte_t pte = ptep ? ptep_get(ptep) : __pte(0);
++
++	if (ptep)
++		pte_unmap(ptep);
++	return pte_present(pte) && (!pte_get_bits(pte, _PAGE_USER) || pte_write(pte));
++}
++
++/*
++ * Before the kernel writes to user memory (copy_to_user, put_user, clear_user).
++ * A page Linux maps read-only (copy-on-write, page_mkwrite, nvidia-uvm's read
++ * duplicates) is read-only on the host too, and LKL has no fixup for a fault
++ * inside the kernel: the write fault is taken here first, in Linux, as a CPU's
++ * fault in copy_to_user takes it. Like that fault it waits for the mmap lock:
++ * every task but those of a client mm shares one mm, so another task may hold
++ * it. It does not wait where nothing may sleep: page faults disabled, interrupt
++ * or softirq context (in_atomic(): with PREEMPT_NONE and no preempt count it
++ * sees nothing else, a spinlock included, as on any such kernel), interrupts
++ * disabled. There a page that is not writable now fails the copy, as a fault
++ * would with page faults disabled; LKL has one CPU and no preemption, so nobody
++ * changes the tables meanwhile. A page of a VMA that is not writable fails too,
++ * as on Linux. Returns 0, or -EFAULT when the host must not write there.
++ * Memory that is no user mapping (the host's own) is written as before.
++ */
++int lkl_user_write_prepare(void __user *to, unsigned long n)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned long first = (unsigned long)to & PAGE_MASK, address, end = (unsigned long)to + n;
++	bool sleeps, locked;
++	int rc = 0;
++
++	/* No PF_KTHREAD test: LKL's host tasks are made by kernel_thread() and carry it. */
++	if (!mm || mm->context.client || !n || end < first)
++		return 0;
++	sleeps = !pagefault_disabled() && !in_atomic() && !irqs_disabled();
++	locked = mmap_read_trylock(mm);
++	if (!locked && sleeps) {
++		mmap_read_lock(mm);
++		locked = true;
++	}
++	if (!locked)
++		rcu_read_lock();
++	for (address = first; address < end && !rc; address += PAGE_SIZE) {
++		struct vm_area_struct *vma = vma_lookup(mm, address);
++
++		if (!vma) {
++			if (address == first)
++				break;	/* the host's own memory, not a user mapping */
++			continue;
++		}
++		if (user_page_writable(mm, address))
++			continue;
++		if (!(vma->vm_flags & VM_WRITE) || !locked || !sleeps ||
++		    fixup_user_fault(mm, address, FAULT_FLAG_WRITE, NULL) ||
++		    !user_page_writable(mm, address))
++			rc = -EFAULT;
++	}
++	if (locked)
++		mmap_read_unlock(mm);
++	else
++		rcu_read_unlock();
++	return rc;
++}
++EXPORT_SYMBOL(lkl_user_write_prepare);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -89,6 +89,9 @@
+ #include <asm/tlbflush.h>
+ 
+ #include "pgalloc-track.h"
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++#include <asm/client_mm.h>
++#endif
+ #include "internal.h"
+ #include "swap.h"
+ 
+@@ -3835,6 +3838,10 @@
+ 		unmap_mapping_range_tree(&mapping->i_mmap, first_index,
+ 					 last_index, &details);
+ 	i_mmap_unlock_read(mapping);
++#if defined(CONFIG_LKL) && defined(CONFIG_MMU)
++	/* The pages of a client process are gone once it has said so. */
++	lkl_client_mm_sync();
++#endif
+ }
+ EXPORT_SYMBOL_GPL(unmap_mapping_pages);
+ 

@@ -1,0 +1,1298 @@
+Ready changes to DXVK v3.2.1 (83247ae03db742faee609d31619a86dcdbfe0a3e)
+SPDX-License-Identifier: Zlib
+Keep DXVK's LICENSE and upstream attribution with these modified sources.
+Copy eligible D3D8-11 dynamic input buffers to private device memory.
+
+diff --git a/dxvk.conf b/dxvk.conf
+index 2d40162..95d1aeb 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -462,6 +462,13 @@
+ # dxvk.enableDescriptorBuffer = Auto
+ 
+ 
++# Ready can copy dynamic buffers to private device memory on discrete
++# NVIDIA and RADV adapters with a small coherent system heap. Disable this
++# independently of descriptor uploads to keep the original mapping path.
++
++# dxvk.enableDynamicBufferUploads = True
++
++
+ # Controls descriptor heap location
+ #
+ # If enabled, descriptor heaps and descriptor buffers are placed in device memory
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 1bee53e..302f76f 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -101,6 +101,29 @@ namespace dxvk {
+       m_mapPtr = m_buffer->mapPtr(0);
+       m_mapMode = DetermineMapMode(m_buffer->memFlags());
+     } else if (!(pDesc->MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL)) {
++      constexpr UINT inputs = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER
++                            | D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_SHADER_RESOURCE;
++      constexpr UINT misc = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED
++                          | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS
++                          | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
++
++      // No UAV, render target, stream output, imported, shared, tiled,
++      // CPU-readable or staging resource may become a stream.
++      // Tiny per-draw constants hit cache and cost more CPU to stage
++      // than they save on the external link.
++      m_streamCandidate = pDevice->GetDXVKDevice()->perfHints().useDynamicBufferUploads
++        && (!(pDesc->BindFlags & D3D11_BIND_CONSTANT_BUFFER)
++         || pDesc->ByteWidth >= DxvkLocalAllocationCache::MinSize)
++        && pDesc->ByteWidth <= stream::MaxBufferSize
++        && !(pDesc->BindFlags & ~inputs) && !(pDesc->MiscFlags & ~misc)
++        && ((pDesc->Usage == D3D11_USAGE_DYNAMIC
++          && pDesc->CPUAccessFlags == D3D11_CPU_ACCESS_WRITE
++          && (pDesc->BindFlags || (pDesc->MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS)))
++         || (pDesc->Usage == D3D11_USAGE_DEFAULT && !pDesc->CPUAccessFlags
++          && pDesc->BindFlags == D3D11_BIND_CONSTANT_BUFFER));
++
++      m_stream = m_streamCandidate;
++
+       VkMemoryPropertyFlags memoryFlags = GetMemoryFlags();
+       m_mapMode = DetermineMapMode(memoryFlags);
+ 
+diff --git a/src/d3d11/d3d11_buffer.h b/src/d3d11/d3d11_buffer.h
+index 232ac22..71d8ad6 100644
+--- a/src/d3d11/d3d11_buffer.h
++++ b/src/d3d11/d3d11_buffer.h
+@@ -74,6 +74,9 @@ namespace dxvk {
+ 
+ 
+   class D3D11Buffer : public D3D11DeviceChild<ID3D11Buffer> {
++    friend class D3D11CommandList;
++    friend class D3D11DeferredContext;
++    friend class D3D11ImmediateContext;
+     static constexpr VkDeviceSize BufferSliceAlignment = 64;
+   public:
+     
+@@ -232,6 +235,14 @@ namespace dxvk {
+     Rc<DxvkSparsePageAllocator>   m_sparseAllocator;
+     uint64_t                      m_seq = 0ull;
+ 
++    bool                          m_streamCandidate = false;
++
++    // Owned by the immediate context. Deferred maps are separate
++    // allocations captured in their replayable command lists.
++    bool                          m_stream = false;
++    bool                          m_streamed = false;
++    Rc<DxvkResourceAllocation>    m_streamMap;
++
+     void*                         m_mapPtr = nullptr;
+ 
+     D3D11DXGIResource             m_resource;
+diff --git a/src/d3d11/d3d11_cmdlist.cpp b/src/d3d11/d3d11_cmdlist.cpp
+index a75fad7..c510aaf 100644
+--- a/src/d3d11/d3d11_cmdlist.cpp
++++ b/src/d3d11/d3d11_cmdlist.cpp
+@@ -72,6 +72,9 @@ namespace dxvk {
+     for (const auto& query : pCommandList->m_queries)
+       m_queries.push_back(query);
+ 
++    for (const auto& stream : pCommandList->m_streams)
++      m_streams.push_back(stream);
++
+     for (const auto& resource : pCommandList->m_resources) {
+       TrackedResource entry = resource;
+       entry.chunkId += baseChunkId;
+@@ -87,6 +90,13 @@ namespace dxvk {
+ 
+   void D3D11CommandList::EmitToCsThread(
+     const D3D11ChunkDispatchProc& DispatchProc) {
++    // ExecuteCommandList holds the immediate context lock. Only now
++    // can a deferred map replace the immediate context's CPU pointer.
++    for (const auto& stream : m_streams) {
++      stream->m_streamed = true;
++      stream->m_mapPtr = nullptr;
++    }
++
+     for (const auto& query : m_queries)
+       query->DoDeferredEnd();
+ 
+diff --git a/src/d3d11/d3d11_cmdlist.h b/src/d3d11/d3d11_cmdlist.h
+index 83456e1..fc7bfd7 100644
+--- a/src/d3d11/d3d11_cmdlist.h
++++ b/src/d3d11/d3d11_cmdlist.h
+@@ -37,6 +37,11 @@ namespace dxvk {
+     void EmitToCsThread(
+       const D3D11ChunkDispatchProc& DispatchProc);
+ 
++    void TrackStream(D3D11Buffer* buffer) {
++      if (m_streams.empty() || m_streams.back().ptr() != buffer)
++        m_streams.emplace_back(buffer);
++    }
++
+     void TrackResourceUsage(
+             ID3D11Resource*     pResource,
+             D3D11_RESOURCE_DIMENSION ResourceType,
+@@ -62,6 +67,7 @@ namespace dxvk {
+ 
+     std::vector<ChunkEntry>             m_chunks;
+     std::vector<Com<D3D11Query, false>> m_queries;
++    std::vector<Com<D3D11Buffer, false>> m_streams;
+     std::vector<TrackedResource>        m_resources;
+ 
+     D3DDestructionNotifier              m_destructionNotifier;
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index d58774c..4e8e2b2 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -286,11 +286,21 @@ namespace dxvk {
+     pMappedResource->RowPitch     = pBuffer->Desc()->ByteWidth;
+     pMappedResource->DepthPitch   = pBuffer->Desc()->ByteWidth;
+ 
++    // The entire command list is immutable when it is executed. Each
++    // replay gets fresh private storage, including any NO_OVERWRITE
++    // bytes appended before FinishCommandList.
++    if (pBuffer->m_streamCandidate)
++      m_commandList->TrackStream(pBuffer);
++
+     EmitCs([
+       cDstBuffer = pBuffer->GetBuffer(),
+-      cDstSlice  = std::move(bufferSlice)
++      cDstSlice  = std::move(bufferSlice),
++      cStream    = pBuffer->m_streamCandidate
+     ] (DxvkContext* ctx) {
+-      ctx->invalidateBuffer(cDstBuffer, Rc<DxvkResourceAllocation>(cDstSlice));
++      if (cStream)
++        ctx->streamBuffer(cDstBuffer, cDstSlice);
++      else
++        ctx->invalidateBuffer(cDstBuffer, Rc<DxvkResourceAllocation>(cDstSlice));
+     });
+ 
+     AddMapEntry(pBuffer->GetCookie(), *pMappedResource);
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 303eacd..1c33afc 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -311,18 +311,107 @@ namespace dxvk {
+   void STDMETHODCALLTYPE D3D11ImmediateContext::Unmap(
+           ID3D11Resource*             pResource,
+           UINT                        Subresource) {
+-    // Since it is very uncommon for images to be mapped compared
+-    // to buffers, we count the currently mapped images in order
+-    // to avoid a virtual method call in the common case.
+-    if (unlikely(m_mappedImageCount > 0)) {
+-      D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+-      pResource->GetType(&resourceDim);
+-
+-      if (resourceDim != D3D11_RESOURCE_DIMENSION_BUFFER) {
+-        D3D10DeviceLock lock = LockContext();
+-        UnmapImage(GetCommonTexture(pResource), Subresource);
++    D3D10DeviceLock lock = LockContext();
++
++    if (!m_mappedImageCount && !m_mappedStreamCount)
++      return;
++
++    D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++    pResource->GetType(&resourceDim);
++
++    if (resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER) {
++      auto buffer = static_cast<D3D11Buffer*>(pResource);
++      if (buffer->m_streamMap) {
++        m_mappedStreamCount--;
++        PublishStream(buffer, std::move(buffer->m_streamMap));
+       }
++    } else if (m_mappedImageCount) {
++      UnmapImage(GetCommonTexture(pResource), Subresource);
++    }
++  }
++
++
++  void D3D11ImmediateContext::PublishStream(
++          D3D11Buffer*                buffer,
++          Rc<DxvkResourceAllocation>  slice) {
++    // Publishing in Map would let an implicit Flush submit the copy
++    // before the application has finished writing the mapped bytes.
++    buffer->m_streamed = true;
++    buffer->m_mapPtr = nullptr;
++    EmitCs([
++      cBuffer = buffer->GetBuffer(),
++      cSlice = std::move(slice)
++    ] (DxvkContext* ctx) mutable {
++      ctx->streamBuffer(cBuffer, std::move(cSlice));
++    });
++
++    ThrottleDiscard(align(VkDeviceSize(buffer->Desc()->ByteWidth), 256u));
++  }
++
++
++  bool D3D11ImmediateContext::StopStreaming(D3D11Buffer* buffer, UINT flags) {
++    // NO_OVERWRITE gives no byte range. A buffer that appends data
++    // should stay on DXVK's direct path from now on. Do this once,
++    // without re-uploading the entire buffer at each partial map.
++    buffer->m_stream = false;
++
++    if (!buffer->m_streamed)
++      return true;
++
++    auto resource = buffer->GetBuffer();
++    Rc<DxvkResourceAllocation> source;
++    bool mapped = false;
++
++    // Acquire the snapshot on the CS thread. A high-priority resource
++    // initializer can flush and drop it even after a regular CS sync.
++    EmitCs([resource, &source, &mapped] (DxvkContext*) {
++      source = resource->streamSource();
++      mapped = resource->mapPtr(0u) != nullptr;
++    });
++    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++
++    if (mapped) {
++      // On budget fallback a deferred command list may still own the
++      // mapped allocation. Never modify data needed for its next replay.
++      if (!WaitForResource(*resource, DxvkCsThread::SynchronizeAll, D3D11_MAP_READ, flags))
++        return false;
++
++      source = resource->storage();
++    }
++
++    if (source) {
++      // A transfer can still be reading any byte of the old slice.
++      // Give the caller a fresh CPU copy. No GPU wait is necessary.
++      auto storage = buffer->DiscardSlice(&m_allocationCache);
++      std::memcpy(storage->mapPtr(), source->mapPtr(), buffer->Desc()->ByteWidth);
++
++      EmitCs([
++        cBuffer = std::move(resource),
++        cStorage = std::move(storage)
++      ] (DxvkContext* ctx) mutable {
++        ctx->invalidateBuffer(cBuffer, std::move(cStorage));
++      });
++    } else {
++      // The upload was already submitted or a GPU write superseded it.
++      // Recover the authoritative contents once before returning to
++      // direct mapping. A normal CopyResource readback never takes this
++      // path, since it maps a separate staging buffer.
++      auto info = resource->info();
++      info.stages |= VK_PIPELINE_STAGE_HOST_BIT;
++      info.access |= VK_ACCESS_HOST_READ_BIT;
++      auto host = m_device->createBuffer(info, resource->memFlags());
++      EmitCs([resource, host] (DxvkContext* ctx) {
++        ctx->restoreStream(resource, host);
++      });
++
++      if (!WaitForResource(*resource, DxvkCsThread::SynchronizeAll, D3D11_MAP_READ, flags))
++        return false;
++
++      buffer->m_mapPtr = host->mapPtr(0u);
+     }
++
++    buffer->m_streamed = false;
++    return true;
+   }
+ 
+ 
+@@ -340,6 +429,12 @@ namespace dxvk {
+       return E_INVALIDARG;
+     }
+ 
++    if (unlikely(MapType != D3D11_MAP_WRITE_DISCARD) && (pResource->m_stream || pResource->m_streamed)
++     && !StopStreaming(pResource, MapFlags)) {
++      pMappedResource->pData = nullptr;
++      return DXGI_ERROR_WAS_STILL_DRAWING;
++    }
++
+     VkDeviceSize bufferSize = pResource->Desc()->ByteWidth;
+ 
+     if (likely(MapType == D3D11_MAP_WRITE_DISCARD)) {
+@@ -350,7 +445,14 @@ namespace dxvk {
+       pMappedResource->pData      = bufferSlice->mapPtr();
+       pMappedResource->RowPitch   = bufferSize;
+       pMappedResource->DepthPitch = bufferSize;
+-      
++
++      pResource->m_streamed = false;
++      if (pResource->m_stream) {
++        m_mappedStreamCount++;
++        pResource->m_streamMap = std::move(bufferSlice);
++        return S_OK;
++      }
++
+       EmitCs([
+         cBuffer      = pResource->GetBuffer(),
+         cBufferSlice = std::move(bufferSlice)
+@@ -747,6 +849,13 @@ namespace dxvk {
+ 
+     if (likely(CopyFlags != D3D11_COPY_NO_OVERWRITE)) {
+       auto bufferSlice = pDstBuffer->DiscardSlice(&m_allocationCache);
++      pDstBuffer->m_streamed = false;
++      if (pDstBuffer->m_stream) {
++        std::memcpy(reinterpret_cast<char*>(bufferSlice->mapPtr()) + Offset, pSrcData, Length);
++        PublishStream(pDstBuffer, std::move(bufferSlice));
++        return;
++      }
++
+       mapPtr = bufferSlice->mapPtr();
+ 
+       EmitCs([
+@@ -756,6 +865,9 @@ namespace dxvk {
+         ctx->invalidateBuffer(cBuffer, std::move(cBufferSlice));
+       });
+     } else {
++      if (pDstBuffer->m_stream || pDstBuffer->m_streamed)
++        StopStreaming(pDstBuffer, 0u);
++
+       mapPtr = pDstBuffer->GetMapPtr();
+     }
+ 
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 15286b2..81523c9 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -122,6 +122,7 @@ namespace dxvk {
+     DxvkCsThread            m_csThread;
+     uint64_t                m_csSeqNum = 0ull;
+ 
++    uint32_t                m_mappedStreamCount = 0u;
+     uint32_t                m_mappedImageCount = 0u;
+ 
+     Rc<sync::CallbackFence> m_submissionFence;
+@@ -146,6 +147,10 @@ namespace dxvk {
+ 
+     bool                    m_hasPendingUnresolvedPass = false;
+ 
++    void PublishStream(D3D11Buffer* buffer, Rc<DxvkResourceAllocation> slice);
++
++    bool StopStreaming(D3D11Buffer* buffer, UINT flags);
++
+     HRESULT MapBuffer(
+             D3D11Buffer*                pResource,
+             D3D11_MAP                   MapType,
+diff --git a/src/d3d9/d3d9_common_buffer.cpp b/src/d3d9/d3d9_common_buffer.cpp
+index 36690eb..3147b55 100644
+--- a/src/d3d9/d3d9_common_buffer.cpp
++++ b/src/d3d9/d3d9_common_buffer.cpp
+@@ -10,6 +10,11 @@ namespace dxvk {
+     const D3D9_BUFFER_DESC*  pDesc)
+     : m_parent ( pDevice ), m_desc ( *pDesc ),
+       m_mapMode(DetermineMapMode(pDevice->GetOptions())) {
++    m_stream = m_mapMode == D3D9_COMMON_BUFFER_MAP_MODE_DIRECT
++      && pDevice->GetDXVKDevice()->perfHints().useDynamicBufferUploads
++      && m_desc.Size <= stream::MaxBufferSize && (m_desc.Usage & D3DUSAGE_WRITEONLY)
++      && !pDevice->CanOnlySWVP() && !pDevice->GetOptions()->ignoreDefaultBufferLockRange;
++
+     m_buffer = CreateBuffer();
+     if (m_mapMode == D3D9_COMMON_BUFFER_MAP_MODE_BUFFER)
+       m_stagingBuffer = CreateStagingBuffer();
+@@ -121,6 +126,9 @@ namespace dxvk {
+     }
+ 
+     if (m_mapMode == D3D9_COMMON_BUFFER_MAP_MODE_DIRECT) {
++      if (m_stream)
++        info.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++
+       info.stages |= VK_PIPELINE_STAGE_HOST_BIT;
+       info.access |= VK_ACCESS_HOST_WRITE_BIT;
+ 
+diff --git a/src/d3d9/d3d9_common_buffer.h b/src/d3d9/d3d9_common_buffer.h
+index aab28cb..2edca91 100644
+--- a/src/d3d9/d3d9_common_buffer.h
++++ b/src/d3d9/d3d9_common_buffer.h
+@@ -142,6 +142,9 @@ namespace dxvk {
+       return m_allocation;
+     }
+ 
++    bool IsStream() const { return m_stream; }
++    stream::Locks& StreamLocks() { return m_streamLocks; }
++
+     inline DWORD GetMapFlags() const      { return m_mapFlags; }
+     inline void SetMapFlags(DWORD Flags)  { m_mapFlags = Flags; }
+ 
+@@ -239,6 +242,9 @@ namespace dxvk {
+ 
+     Rc<DxvkResourceAllocation>  m_allocation;
+ 
++    bool                        m_stream = false;
++    stream::Locks               m_streamLocks;
++
+     D3D9Range                   m_dirtyRange;
+ 
+     uint32_t                    m_lockCount = 0;
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 6de0072..7bb1f63 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -3201,6 +3201,7 @@ namespace dxvk {
+ 
+     auto upSlice = AllocUPBuffer(bufferSize);
+     FillUPVertexBuffer(upSlice.mapPtr, pVertexStreamZeroData, dataSize, bufferSize);
++    UploadUPBuffer(upSlice.slice);
+ 
+     EmitCs([this,
+       cBufferSlice  = std::move(upSlice.slice),
+@@ -3262,6 +3263,7 @@ namespace dxvk {
+     uint8_t* data = reinterpret_cast<uint8_t*>(upSlice.mapPtr);
+     FillUPVertexBuffer(data, pVertexStreamZeroData, vertexDataSize, vertexBufferSize);
+     std::memcpy(data + vertexBufferSize, pIndexData, indicesSize);
++    UploadUPBuffer(upSlice.slice);
+ 
+     EmitCs([this,
+       cVertexSize   = vertexBufferSize,
+@@ -3330,6 +3332,11 @@ namespace dxvk {
+       return D3D_OK;
+ 
+     D3D9CommonBuffer* dst  = static_cast<D3D9VertexBuffer*>(pDestBuffer)->GetCommonBuffer();
++    // ProcessVertices can write to a dynamic vertex buffer. Restore
++    // its CPU-visible backing before binding the output view.
++    if (dst->StreamLocks().end)
++      RestoreDirectBuffer(dst);
++
+     D3D9VertexDecl*   decl = static_cast<D3D9VertexDecl*>  (pVertexDecl);
+ 
+     bool dynamicSysmemVBOs;
+@@ -4829,6 +4836,8 @@ namespace dxvk {
+       info.access = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT
+                   | VK_ACCESS_INDEX_READ_BIT;
+       info.stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++      if (m_dxvkDevice->perfHints().useDynamicBufferUploads)
++        info.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+       info.debugName = "UP buffer";
+ 
+       Rc<DxvkBuffer> buffer = m_dxvkDevice->createBuffer(info, memoryFlags);
+@@ -4871,6 +4880,18 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::UploadUPBuffer(const DxvkBufferSlice& slice) {
++    if (!m_dxvkDevice->perfHints().useDynamicBufferUploads || !slice.length())
++      return;
++
++    // The existing UP ring is append-only. The first upload after a
++    // wrap uses the new allocation queued by AllocUPBuffer.
++    EmitCs([slice] (DxvkContext* ctx) {
++      ctx->streamRange(slice, !slice.offset());
++    });
++  }
++
++
+   D3D9BufferSlice D3D9DeviceEx::AllocStagingBuffer(VkDeviceSize size) {
+     D3D9BufferSlice result;
+     result.slice = m_stagingBuffer.alloc(size);
+@@ -5468,6 +5489,28 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9DeviceEx::RestoreDirectBuffer(D3D9CommonBuffer* resource) {
++    auto buffer = resource->GetBuffer<D3D9_COMMON_BUFFER_TYPE_MAPPING>();
++    auto slice = resource->GetMappedSlice();
++
++    if (resource->GetLockCount()) {
++      // Preserve pointers handed to the caller by the outer lock.
++      WaitForResource(*buffer, resource->GetMappingBufferSequenceNumber(), 0u);
++    } else {
++      auto fresh = resource->DiscardMapSlice();
++      std::memcpy(fresh->mapPtr(), slice->mapPtr(), resource->Desc()->Size);
++      slice = std::move(fresh);
++      m_discardMemoryCounter += resource->Desc()->Size;
++      ThrottleAllocation();
++    }
++
++    resource->StreamLocks() = { };
++    EmitCs([buffer, slice = std::move(slice)] (DxvkContext* ctx) mutable {
++      ctx->invalidateBuffer(buffer, std::move(slice));
++    });
++  }
++
++
+   HRESULT D3D9DeviceEx::LockBuffer(
+           D3D9CommonBuffer*       pResource,
+           UINT                    OffsetToLock,
+@@ -5509,6 +5552,15 @@ namespace dxvk {
+     if (unlikely(CanOnlySWVP() && !pResource->NeedsReadback()))
+       Flags |= D3DLOCK_NOOVERWRITE;
+ 
++    if (pResource->IsStream()) {
++      bool discard = Flags & D3DLOCK_DISCARD;
++      bool append = (Flags & D3DLOCK_NOOVERWRITE) && !(Flags & D3DLOCK_READONLY);
++
++      if (pResource->StreamLocks().lock(desc.Size, OffsetToLock, SizeToLock,
++            discard, append, pResource->GetLockCount() != 0u))
++        RestoreDirectBuffer(pResource);
++    }
++
+     // READONLY is ignored for non-managed pools
+     if ((Flags & D3DLOCK_READONLY) && !IsPoolManaged(desc.Pool))
+       Flags &= ~D3DLOCK_READONLY;
+@@ -5659,6 +5711,19 @@ namespace dxvk {
+     if (pResource->DecrementLockCount() != 0)
+       return D3D_OK;
+ 
++    if (pResource->IsStream()) {
++      auto range = pResource->StreamLocks().unlock();
++      if (range.size) {
++        EmitCs([
++          cSlice = pResource->GetBufferSlice<D3D9_COMMON_BUFFER_TYPE_REAL>(range.offset, range.size),
++          cStart = range.start
++        ] (DxvkContext* ctx) {
++          ctx->streamRange(cSlice, cStart);
++        });
++      }
++      return D3D_OK;
++    }
++
+     // Nothing else to do for directly mapped buffers. Those were already written.
+     if (pResource->GetMapMode() != D3D9_COMMON_BUFFER_MAP_MODE_BUFFER)
+       return D3D_OK;
+@@ -5877,6 +5942,8 @@ namespace dxvk {
+       // Change the draw call parameters to reflect the changed index buffer
+       FirstIndex = 0;
+     }
++
++    UploadUPBuffer(upSlice.slice);
+   }
+ 
+ 
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index ce62183..b4319f4 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -1284,6 +1284,10 @@ namespace dxvk {
+ 
+     void DetermineConstantLayouts(bool canSWVP);
+ 
++    void RestoreDirectBuffer(D3D9CommonBuffer* resource);
++
++    void UploadUPBuffer(const DxvkBufferSlice& slice);
++
+     /**
+      * \brief Allocates buffer memory for DrawPrimitiveUp draws
+      */
+diff --git a/src/dxvk/dxvk_buffer.cpp b/src/dxvk/dxvk_buffer.cpp
+index f514465..2f9cf20 100644
+--- a/src/dxvk/dxvk_buffer.cpp
++++ b/src/dxvk/dxvk_buffer.cpp
+@@ -71,6 +71,7 @@ namespace dxvk {
+   Rc<DxvkResourceAllocation> DxvkBuffer::assignStorage(Rc<DxvkResourceAllocation>&& slice) {
+     Rc<DxvkResourceAllocation> old = std::move(m_storage);
+ 
++    m_streamSource = nullptr;
+     m_storage = std::move(slice);
+ 
+     if (likely(m_storage != old)) {
+@@ -101,7 +102,8 @@ namespace dxvk {
+ 
+ 
+   bool DxvkBuffer::canRelocate() const {
+-    return !m_bufferInfo.mapPtr && !m_stableAddress
++    return !(m_properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++        && !m_bufferInfo.mapPtr && !m_stableAddress
+         && !(m_info.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT);
+   }
+ 
+diff --git a/src/dxvk/dxvk_buffer.h b/src/dxvk/dxvk_buffer.h
+index 4e33715..3fdd92d 100644
+--- a/src/dxvk/dxvk_buffer.h
++++ b/src/dxvk/dxvk_buffer.h
+@@ -310,6 +310,16 @@ namespace dxvk {
+       return m_storage;
+     }
+ 
++    // Retain the immutable CPU bytes for a one-time return to direct
++    // mapping. A GPU write or replacement invalidates this snapshot.
++    void setStreamSource(Rc<DxvkResourceAllocation> source) {
++      m_streamSource = std::move(source);
++    }
++
++    const Rc<DxvkResourceAllocation>& streamSource() const {
++      return m_streamSource;
++    }
++
+     /**
+      * \brief Retrieves resource ID for barrier tracking
+      * \returns Unique resource ID
+@@ -392,6 +402,7 @@ namespace dxvk {
+ 
+     DxvkResourceBufferInfo      m_bufferInfo    = { };
+ 
++    Rc<DxvkResourceAllocation>  m_streamSource;
+     Rc<DxvkResourceAllocation>  m_storage;
+ 
+     dxvk::mutex                 m_viewMutex;
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index a7f401d..b589736 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -253,11 +253,11 @@ namespace dxvk {
+ 
+     // Copy descriptors to device memory as necessary. Doing this late ensures that
+     // we find all samplers that any command list submitted up to this point can use.
+-    VkCommandBuffer descriptorUploadCmd = VK_NULL_HANDLE;
++    VkCommandBuffer uploadCmd = VK_NULL_HANDLE;
+ 
+-    if (m_device->perfHints().useDescriptorHeapUploads) {
++    if (m_device->perfHints().useDescriptorHeapUploads || !m_streamCopies.empty()) {
+       try {
+-        descriptorUploadCmd = recordDescriptorUploads();
++        uploadCmd = recordPendingUploads();
+       } catch (const DxvkError& e) {
+         Logger::err(e.message());
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -310,9 +310,9 @@ namespace dxvk {
+           timelines.graphics, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+       }
+ 
+-      // Upload descriptors before anything that may access them
+-      if (isFirst && descriptorUploadCmd)
+-        m_commandSubmission.executeCommandBuffer(descriptorUploadCmd);
++      // Upload descriptors and streams before any commands can access them
++      if (isFirst && uploadCmd)
++        m_commandSubmission.executeCommandBuffer(uploadCmd);
+ 
+       // Execute transfer command buffer, if any
+       for (auto cmdBuffer : SdmaCmdBuffers) {
+@@ -331,7 +331,7 @@ namespace dxvk {
+ 
+         // Descriptors in the heap are only visible to the stages of this wait
+         m_commandSubmission.waitSemaphore(semaphores.transfer,
+-          timelines.transfer, isFirst && descriptorUploadCmd
++          timelines.transfer, isFirst && uploadCmd
+             ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+             : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+       }
+@@ -507,6 +507,8 @@ namespace dxvk {
+     m_cmdSubmissions.clear();
+     m_cmdSparseBinds.clear();
+ 
++    m_streamCopies.clear();
++    m_streamBudget = { };
+     m_descriptorUploads.clear();
+ 
+     m_wsiSemaphores = PresenterSync();
+@@ -1095,10 +1097,11 @@ namespace dxvk {
+   }
+ 
+ 
+-  VkCommandBuffer DxvkCommandList::recordDescriptorUploads() {
+-    m_device->takeSamplerDescriptorUploads(m_descriptorUploads);
++  VkCommandBuffer DxvkCommandList::recordPendingUploads() {
++    if (m_device->perfHints().useDescriptorHeapUploads)
++      m_device->takeSamplerDescriptorUploads(m_descriptorUploads);
+ 
+-    if (m_descriptorUploads.empty())
++    if (m_descriptorUploads.empty() && m_streamCopies.empty())
+       return VK_NULL_HANDLE;
+ 
+     // If there is a dedicated transfer queue, this executes there, and
+@@ -1123,19 +1126,31 @@ namespace dxvk {
+       vk->vkCmdCopyBuffer2(cmdBuffer, &copyInfo);
+     }
+ 
++    if (!m_streamCopies.empty()) {
++      stream::record(m_streamCopies.data(), m_streamBudget.copies, [&] (const VkCopyBufferInfo2& info) {
++        vk->vkCmdCopyBuffer2(cmdBuffer, &info);
++      });
++    }
++
+     // Subsequent submissions may write the same sampler or range again
+     VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+     barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+     barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+ 
++    // Include subsequent copies (including readback), all shaders,
++    // input assembly and indirect argument fetch. A separate graphics
++    // queue waits on the transfer semaphore at ALL_COMMANDS above.
+     if (!m_device->hasDedicatedTransferQueue()) {
+       barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-      barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
+-      barrier.dstAccessMask |= m_device->canUseDescriptorHeap()
+-        ? VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT | VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT
+-        : VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
++      barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++
++      if (m_device->perfHints().useDescriptorHeapUploads) {
++        barrier.dstAccessMask |= m_device->canUseDescriptorHeap()
++          ? VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT | VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT
++          : VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
++      }
+     }
+ 
+     VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 297b0f6..fc8f017 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -17,6 +17,7 @@
+ #include "dxvk_presenter.h"
+ #include "dxvk_signal.h"
+ #include "dxvk_sparse.h"
++#include "dxvk_stream.h"
+ #include "dxvk_stats.h"
+ 
+ namespace dxvk {
+@@ -318,6 +319,16 @@ namespace dxvk {
+       m_objectTracker.track<DxvkObjectRef<T>>(std::move(object));
+     }
+ 
++    bool canStream(VkDeviceSize size) const {
++      return m_streamBudget.fits(size);
++    }
++
++    void addStreamCopy(const stream::Copy& copy, VkDeviceSize charge) {
++      m_streamCopies.push_back(copy);
++      m_streamBudget.bytes += charge;
++      m_streamBudget.copies++;
++    }
++
+     /**
+      * \brief Tracks a sampler object
+      *
+@@ -1415,6 +1426,8 @@ namespace dxvk {
+     Rc<DxvkResourceDescriptorRange> m_reusableRange;
+     VkDeviceSize                    m_reusableOffset = 0u;
+ 
++    std::vector<stream::Copy> m_streamCopies;
++    stream::Budget m_streamBudget;
+     std::vector<DxvkDescriptorHeapUpload> m_descriptorUploads;
+ 
+     std::vector<DxvkGraphicsPipeline*> m_pipelines;
+@@ -1498,7 +1511,7 @@ namespace dxvk {
+             Rc<DxvkResourceDescriptorRange> range,
+             VkDeviceSize                  baseOffset);
+ 
+-    VkCommandBuffer recordDescriptorUploads();
++    VkCommandBuffer recordPendingUploads();
+ 
+     void countDescriptorStats(
+       const Rc<DxvkResourceDescriptorRange>& range,
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index a735bcc..b28944d 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -21,6 +21,9 @@ namespace dxvk {
+     m_queryManager(m_common->queryPool()),
+     m_descriptorWorker(device),
+     m_implicitResolves(device) {
++    if (device->perfHints().useDynamicBufferUploads)
++      m_streamCache = m_common->memoryManager().createStreamCache();
++
+     // Create descriptor heap or legacy pool object,
+     // depending on feature support.
+     if (device->canUseDescriptorHeap()) {
+@@ -114,6 +117,13 @@ namespace dxvk {
+     this->endCurrentCommands();
+     this->relocateQueuedResources();
+ 
++    // Once the CPU has finished recording, the command list is the
++    // sole owner of each D3D11 upload slice. Completing it returns the
++    // mapped storage to the allocator even if the buffer is kept alive.
++    for (auto buffer : m_expiringStreams)
++      buffer->setStreamSource(nullptr);
++    m_expiringStreams.clear();
++
+     m_implicitResolves.cleanup(m_trackingId);
+ 
+     if (unlikely(m_features.test(DxvkContextFeature::DebugUtils))) {
+@@ -1304,6 +1314,96 @@ namespace dxvk {
+   }
+   
+   
++  void DxvkContext::streamBuffer(
++    const Rc<DxvkBuffer>&             buffer,
++          Rc<DxvkResourceAllocation>  source,
++          VkDeviceSize                offset,
++          VkDeviceSize                length) {
++    auto size = buffer->info().size;
++    // Charge for the entire allocation even for a short DISCARD lock.
++    // Small cache entries are rounded up to a power of two.
++    auto charge = size <= DxvkLocalAllocationCache::MaxSize
++      ? DxvkLocalAllocationCache::computeAllocationSize(DxvkLocalAllocationCache::computePoolIndex(size))
++      : align(size, DxvkPageAllocator::PageSize);
++    Rc<DxvkResourceAllocation> dst;
++
++    if (m_cmd->canStream(charge)) {
++      dst = m_common->memoryManager().allocateStream(
++        m_streamCache, buffer->info().usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, size);
++    }
++
++    if (unlikely(!dst)) {
++      invalidateBuffer(buffer, std::move(source));
++      return;
++    }
++
++    if (unlikely(!m_streamLogged)) {
++      Logger::info("Streaming dynamic buffers to private VRAM");
++      m_streamLogged = true;
++    }
++
++    // Only the CS thread changes the backing store. This dirties
++    // descriptors, IA bindings and indirect arguments together.
++    auto s = source->getBufferInfo();
++    auto d = dst->getBufferInfo();
++    invalidateBuffer(buffer, std::move(dst));
++    m_cmd->addStreamCopy({ s.buffer, d.buffer, s.offset + offset, d.offset + offset,
++      length ? length : size }, charge);
++
++    // A resource may be discarded, updated, or released without ever
++    // being drawn. Both sides must survive the queued copy regardless.
++    m_cmd->track(buffer, DxvkAccess::Read);
++    m_cmd->track(source);
++    // D3D9 uses an explicit range and can continue appending to its
++    // own mapped ring in a later command list. D3D11 uses whole slices.
++    if (!length)
++      m_expiringStreams.push_back(buffer.ptr());
++    buffer->setStreamSource(std::move(source));
++  }
++
++
++  void DxvkContext::restoreStream(
++    const Rc<DxvkBuffer>&     buffer,
++    const Rc<DxvkBuffer>&     host) {
++    copyBuffer(host, 0u, buffer, 0u, buffer->info().size);
++    invalidateBuffer(buffer, host->storage());
++
++    // copyBuffer tracked the temporary destination. The application
++    // waits for a write on the logical resource, including on a later
++    // retry after a DO_NOT_WAIT map.
++    m_cmd->track(buffer, DxvkAccess::Write);
++  }
++
++
++  void DxvkContext::streamRange(
++    const DxvkBufferSlice&    slice,
++          bool                start) {
++    const auto& buffer = slice.buffer();
++
++    if (start) {
++      streamBuffer(buffer, buffer->storage(), slice.offset(), slice.length());
++      return;
++    }
++
++    auto source = buffer->streamSource();
++    if (!source)
++      return;
++
++    // The host representation contains every byte of the stream, so
++    // it remains a valid binding if the list's upload budget runs out.
++    if (!m_cmd->canStream(slice.length())) {
++      invalidateBuffer(buffer, std::move(source));
++      return;
++    }
++
++    auto s = source->getBufferInfo();
++    auto d = slice.getSliceInfo();
++    m_cmd->addStreamCopy({ s.buffer, d.buffer, s.offset + slice.offset(), d.offset, d.size }, d.size);
++    m_cmd->track(buffer, DxvkAccess::Read);
++    m_cmd->track(std::move(source));
++  }
++
++
+   void DxvkContext::invalidateBuffer(
+     const Rc<DxvkBuffer>&           buffer,
+           Rc<DxvkResourceAllocation>&& slice) {
+@@ -9832,6 +9932,9 @@ namespace dxvk {
+           dstAccess |= e.access;
+         }
+ 
++        if (access == DxvkAccess::Write && e.buffer->streamSource())
++          e.buffer->setStreamSource(nullptr);
++
+         m_cmd->track(e.buffer, access);
+       } else if (e.image) {
+         if (!needsFlush) {
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index df247b9..1a6e6d1 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -854,6 +854,22 @@ namespace dxvk {
+     void initSparseImage(
+       const Rc<DxvkImage>&            image);
+ 
++    // Immutable CPU slice. On pressure the original mapped slice is
++    // still valid and can simply become the backing allocation.
++    void streamBuffer(
++      const Rc<DxvkBuffer>&             buffer,
++            Rc<DxvkResourceAllocation>  source,
++            VkDeviceSize                offset = 0u,
++            VkDeviceSize                length = 0u);
++
++    void restoreStream(
++      const Rc<DxvkBuffer>&             buffer,
++      const Rc<DxvkBuffer>&             host);
++
++    void streamRange(
++      const DxvkBufferSlice&            slice,
++            bool                        start);
++
+     /**
+      * \brief Invalidates a buffer's contents
+      * 
+@@ -1329,6 +1345,12 @@ namespace dxvk {
+     Rc<DxvkBuffer>          m_zeroBuffer;
+     Rc<DxvkBuffer>          m_specBuffer;
+ 
++    // Held alive by the current list's resource tracker. Cleared on
++    // the CS thread before a list is handed to the submit thread.
++    std::vector<DxvkBuffer*> m_expiringStreams;
++    DxvkLocalAllocationCache m_streamCache;
++    bool                    m_streamLogged = false;
++
+     Rc<DxvkBuffer>          m_scratchBuffer;
+     VkDeviceSize            m_scratchOffset = 0u;
+ 
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 5179e4f..7b32d82 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -1,4 +1,5 @@
+ #include "dxvk_device.h"
++#include "dxvk_stream.h"
+ #include "dxvk_instance.h"
+ #include "dxvk_shader_cache.h"
+ #include "dxvk_shader_ir.h"
+@@ -725,6 +726,10 @@ namespace dxvk {
+                                      || m_adapter->matchesDriver(VK_DRIVER_ID_AMD_OPEN_SOURCE)
+                                      || m_adapter->matchesDriver(VK_DRIVER_ID_AMD_PROPRIETARY);
+ 
++    hints.useDynamicBufferUploads = m_options.enableDynamicBufferUploads
++      && stream::supported(m_adapter->memoryProperties(),
++        m_properties.core.properties.deviceType, m_properties.vk12.driverID);
++
+     // If the CPU cannot write to device memory, descriptor heaps would end up in
+     // system memory, and any descriptor that is not in one of the GPU's caches
+     // needs a round trip over the bus. This is especially slow if the GPU is on
+@@ -920,6 +925,9 @@ namespace dxvk {
+     else if (canUseDescriptorBuffer())
+       descriptorModel = "Descriptor buffer";
+ 
++    if (m_perfHints.useDynamicBufferUploads)
++      Logger::info("Dynamic buffer uploads to private VRAM enabled");
++
+     Logger::info(str::format("Binding model: ", descriptorModel,
+       m_perfHints.useDescriptorHeapUploads ? " (with uploads)" : ""));
+   }
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index 6f390fa..2d11133 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -45,6 +45,7 @@ namespace dxvk {
+     VkBool32 preferComputeMipGen        : 1;
+     VkBool32 preferDescriptorByteOffsets: 1;
+     VkBool32 preferCachedMemory         : 1;
++    VkBool32 useDynamicBufferUploads    : 1;
+     VkBool32 useDescriptorHeapUploads   : 1;
+     VkBool32 reuseDescriptorSets        : 1;
+   };
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 2c290a4..8a0bb83 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1345,6 +1345,75 @@ namespace dxvk {
+   }
+ 
+ 
++  DxvkLocalAllocationCache DxvkMemoryAllocator::createStreamCache() {
++    uint32_t types = 0u;
++
++    for (auto i : bit::BitMask(m_globalBufferMemoryTypes)) {
++      const auto& t = m_memTypes[i];
++
++      if ((t.properties.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++       && !(t.properties.propertyFlags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
++                                      | VK_MEMORY_PROPERTY_PROTECTED_BIT
++                                      | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
++       && (t.heap->properties.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT))
++        types |= 1u << i;
++    }
++
++    // One type per cache, so slices reused for a different usage are
++    // still guaranteed to support all the required flags.
++    return DxvkLocalAllocationCache(this, types & -types);
++  }
++
++
++  Rc<DxvkResourceAllocation> DxvkMemoryAllocator::allocateStream(
++          DxvkLocalAllocationCache& cache,
++          VkBufferUsageFlags        usage,
++          VkDeviceSize              size) {
++    if (unlikely(!cache.m_memoryTypes
++     || (usage & ~m_memTypes[bit::tzcnt(cache.m_memoryTypes)].bufferUsage)))
++      return nullptr;
++
++    const auto& type = m_memTypes[bit::tzcnt(cache.m_memoryTypes)];
++    auto limit = std::min<VkDeviceSize>(256ull << 20u, type.heap->properties.size / 16u);
++
++    if (unlikely(m_streamBytes.load(std::memory_order_relaxed) + size > limit))
++      return nullptr;
++
++    VkMemoryRequirements requirements = { std::max(size, GlobalBufferAlignment),
++      GlobalBufferAlignment, cache.m_memoryTypes };
++    DxvkAllocationInfo info = { };
++    info.properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++    info.mode = DxvkAllocationMode::NoFallback;
++
++    Rc<DxvkResourceAllocation> allocation;
++
++    if (size <= DxvkLocalAllocationCache::MaxSize) {
++      allocation = cache.allocateFromCache(size);
++
++      if (unlikely(!allocation) && refillAllocationCache(&cache, requirements, info.properties))
++        allocation = cache.allocateFromCache(size);
++    }
++
++    if (unlikely(!allocation))
++      allocation = allocateMemory(requirements, info);
++
++    // Failed global buffer creation is recoverable. Do not retry with a
++    // system heap, or with an unmapped allocation on a shared heap.
++    if (unlikely(!allocation || !allocation->m_buffer || !allocation->m_bufferAddress))
++      return nullptr;
++
++    // Include all live generations, even across contexts, and charge
++    // the actual rounded size. The normal heap budget still applies.
++    auto bytes = m_streamBytes.fetch_add(allocation->m_size, std::memory_order_relaxed);
++    allocation->m_streamAllocation = true;
++
++    if (unlikely(bytes + allocation->m_size > limit))
++      return nullptr;
++
++    return allocation;
++  }
++
++
+   DxvkLocalAllocationCache DxvkMemoryAllocator::createAllocationCache(
+           VkBufferUsageFlags          bufferUsage,
+           VkMemoryPropertyFlags       properties) {
+@@ -1707,6 +1776,11 @@ namespace dxvk {
+ 
+   void DxvkMemoryAllocator::freeAllocation(
+           DxvkResourceAllocation* allocation) {
++    if (allocation->m_streamAllocation) {
++      allocation->m_streamAllocation = false;
++      m_streamBytes.fetch_sub(allocation->m_size, std::memory_order_relaxed);
++    }
++
+     if (allocation->m_flags.test(DxvkAllocationFlag::ClearOnFree)) {
+       if (allocation->m_mapPtr)
+         bit::bclear(allocation->m_mapPtr, allocation->m_size);
+@@ -1782,6 +1856,11 @@ namespace dxvk {
+         ? allocation->m_type->mappedPool
+         : allocation->m_type->devicePool;
+ 
++      if (!allocation->m_mapPtr) {
++        uint32_t chunk = allocation->m_address >> DxvkPageAllocator::ChunkAddressBits;
++        pool.chunks[chunk].allocations.remove(allocation);
++      }
++
+       // Cached allocations may have a reference count of 0, but they
+       // still own the memory, so make sure to release it here.
+       allocation->m_type->stats.memoryUsed -= allocation->m_size;
+@@ -2007,7 +2086,8 @@ namespace dxvk {
+       DxvkResourceAllocation* tail = nullptr;
+ 
+       std::unique_lock lock(m_mutex);
+-      auto& memoryPool = memoryType.mappedPool;
++      auto& memoryPool = (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++        ? memoryType.mappedPool : memoryType.devicePool;
+ 
+       while (allocationCount) {
+         // Try to suballocate from existing chunks, but do not create
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a71a77f..eee9579 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -769,6 +769,10 @@ namespace dxvk {
+     DxvkMemoryAllocator*        m_allocator = nullptr;
+     DxvkMemoryType*             m_type = nullptr;
+ 
++    // Separate from m_flags. Background eviction observes CanMove even
++    // while the allocation is entering or leaving a context's cache.
++    bool                        m_streamAllocation = false;
++
+     DxvkResourceAllocation*     m_nextCached = nullptr;
+ 
+     DxvkResourceAllocation*     m_prevInChunk = nullptr;
+@@ -1298,6 +1302,15 @@ namespace dxvk {
+       const DxvkAllocationInfo&               allocationInfo,
+       const void*                             next);
+ 
++    // A stream needs a genuine device-only allocation with a global
++    // buffer. Unsupported usage and pressure must leave the host slice intact.
++    DxvkLocalAllocationCache createStreamCache();
++
++    Rc<DxvkResourceAllocation> allocateStream(
++            DxvkLocalAllocationCache& cache,
++            VkBufferUsageFlags        usage,
++            VkDeviceSize              size);
++
+     /**
+      * \brief Creates buffer resource
+      *
+@@ -1482,6 +1495,8 @@ namespace dxvk {
+ 
+     dxvk::mutex               m_mutex;
+ 
++    std::atomic<VkDeviceSize> m_streamBytes = { 0u };
++
+     uint32_t m_memTypeCount = 0u;
+     uint32_t m_memHeapCount = 0u;
+ 
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index 2a2d239..e7bcbae 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -9,6 +9,7 @@ namespace dxvk {
+     enableGraphicsPipelineLibrary = config.getOption<Tristate>("dxvk.enableGraphicsPipelineLibrary", Tristate::Auto);
+     enableDescriptorHeap  = config.getOption<Tristate>("dxvk.enableDescriptorHeap",   Tristate::Auto);
+     enableDescriptorBuffer = config.getOption<Tristate>("dxvk.enableDescriptorBuffer", Tristate::Auto);
++    enableDynamicBufferUploads = config.getOption<bool>("dxvk.enableDynamicBufferUploads", true);
+     enableDescriptorHeapUploads = config.getOption<Tristate>("dxvk.enableDescriptorHeapUploads", Tristate::Auto);
+     reuseDescriptorSets   = config.getOption<Tristate>("dxvk.reuseDescriptorSets",    Tristate::Auto);
+     enableDescriptorUpdateTemplates = config.getOption<bool>("dxvk.enableDescriptorUpdateTemplates", false);
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index 26cdf7a..19af12e 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -30,6 +30,9 @@ namespace dxvk {
+     /// Enable descriptor buffer
+     Tristate enableDescriptorBuffer = Tristate::Auto;
+ 
++    /// Ready: copy dynamic input buffers to private video memory
++    bool enableDynamicBufferUploads = true;
++
+     /// Enable descriptor heaps in device-only memory
+     Tristate enableDescriptorHeapUploads = Tristate::Auto;
+ 
+diff --git a/src/dxvk/dxvk_stream.h b/src/dxvk/dxvk_stream.h
+new file mode 100644
+index 0000000..4b76291
+--- /dev/null
++++ b/src/dxvk/dxvk_stream.h
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: Zlib
++// Ready additions to DXVK. See the upstream LICENSE.
++#pragma once
++
++#include <vulkan/vulkan.h>
++
++namespace dxvk {
++
++  namespace stream {
++
++    constexpr VkDeviceSize MaxBufferSize = 4ull << 20;
++    constexpr VkDeviceSize MaxSubmissionSize = 16ull << 20;
++    constexpr uint32_t MaxSubmissionCopies = 32768u;
++
++    // Ready presents device memory as private. Never redirect a CPU
++    // mapping into BAR space, even if a driver advertises both types.
++    inline bool supported(
++      const VkPhysicalDeviceMemoryProperties& memory,
++            VkPhysicalDeviceType              type,
++            VkDriverId                        driver) {
++      if (type != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
++       || (driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY && driver != VK_DRIVER_ID_MESA_RADV))
++        return false;
++
++      bool local = false, host = false;
++
++      for (uint32_t i = 0u; i < memory.memoryTypeCount; i++) {
++        const auto& t = memory.memoryTypes[i];
++        const auto& h = memory.memoryHeaps[t.heapIndex];
++
++        if (t.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
++          if (t.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++            return false;
++
++          local |= (h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && h.size;
++        } else if ((t.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++                && (t.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
++          host |= !(h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && h.size && h.size <= (2ull << 30);
++        }
++      }
++
++      return local && host;
++    }
++
++    struct Copy {
++      VkBuffer srcBuffer;
++      VkBuffer dstBuffer;
++      VkDeviceSize srcOffset;
++      VkDeviceSize dstOffset;
++      VkDeviceSize size;
++    };
++
++    // Each copy owns a fresh destination or a disjoint append range.
++    // Batch consecutive pairs, but never read padding or cross a slice.
++    template<typename Emit>
++    void record(const Copy* copies, uint32_t count, Emit emit) {
++      constexpr uint32_t MaxRegions = 256u;
++      VkBufferCopy2 regions[MaxRegions];
++
++      while (count) {
++        VkCopyBufferInfo2 info = { };
++        info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
++        info.srcBuffer = copies->srcBuffer;
++        info.dstBuffer = copies->dstBuffer;
++        info.pRegions = regions;
++
++        do {
++          const auto& c = *copies++;
++          auto& r = regions[info.regionCount++];
++          r.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++          r.pNext = nullptr;
++          r.srcOffset = c.srcOffset;
++          r.dstOffset = c.dstOffset;
++          r.size = c.size;
++        } while (--count && info.regionCount < MaxRegions
++              && copies->srcBuffer == info.srcBuffer && copies->dstBuffer == info.dstBuffer);
++
++        emit(info);
++      }
++    }
++
++    // A D3D9 lock names its bytes. Only move disjoint, forward
++    // appends into the command list's upload pass. A nested lock or
++    // overlapping update must return to the original mapping first.
++    struct Range {
++      uint32_t offset = 0u;
++      uint32_t size = 0u;
++      bool start = false;
++    };
++
++    struct Locks {
++      uint32_t end = 0u;
++      Range pending;
++
++      bool lock(uint32_t capacity, uint32_t offset, uint32_t size,
++                bool discard, bool append, bool nested) {
++        pending = { };
++
++        if (discard)
++          end = 0u;
++
++        if (nested || offset >= capacity || size > capacity - offset
++         || (!discard && (!append || !end || offset < end)))
++          return end != 0u;
++
++        pending = { offset, size ? size : capacity - offset, discard };
++        return false;
++      }
++
++      Range unlock() {
++        auto result = pending;
++        if (result.size)
++          end = result.offset + result.size;
++        pending = { };
++        return result;
++      }
++    };
++
++    struct Budget {
++      VkDeviceSize bytes = 0u;
++      uint32_t copies = 0u;
++
++      bool fits(VkDeviceSize size) const {
++        return size && size <= MaxBufferSize && bytes <= MaxSubmissionSize - size
++            && copies < MaxSubmissionCopies;
++      }
++    };
++
++  }
++
++}

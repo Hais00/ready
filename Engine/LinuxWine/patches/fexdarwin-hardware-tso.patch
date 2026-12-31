@@ -1,0 +1,156 @@
+SPDX-License-Identifier: MIT
+fexdarwin, Copyright (c) Zagrios and the Voile-LKD contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810
+
+Ready: the Mac's own x86 memory order for the threads that run translated code. Apply after fexdarwin-resident.patch.
+
+diff --git a/fex/FEXCore/Source/Interface/Context/Context.h b/fex/FEXCore/Source/Interface/Context/Context.h
+index afbcb55..1599d2b 100644
+--- a/fex/FEXCore/Source/Interface/Context/Context.h
++++ b/fex/FEXCore/Source/Interface/Context/Context.h
+@@ -227,6 +227,7 @@ public:
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+   void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
++  void ForgetTranslations(FEXCore::Core::InternalThreadState* Thread) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   void StopDecodeAtNonExecutable(FEXCore::Core::InternalThreadState* Thread) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+diff --git a/fex/FEXCore/Source/Interface/Core/Core.cpp b/fex/FEXCore/Source/Interface/Core/Core.cpp
+index f46a5fa..4779b8f 100644
+--- a/fex/FEXCore/Source/Interface/Core/Core.cpp
++++ b/fex/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1359,6 +1359,19 @@ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length
+   }
+ }
+ 
++void ContextImpl::ForgetTranslations(FEXCore::Core::InternalThreadState* Thread) {
++  // By range, not ClearCodeCache: this also undoes the direct jumps from block to block, which would stay in old code.
++  InvalidateCodeBuffersCodeRange(0, UINT64_MAX);
++  InvalidateThreadCachedCodeRange(Thread, 0, UINT64_MAX);
++  std::scoped_lock lk {CodeBufferListLock};
++  for (auto& Buffer : CodeBufferList) {
++    if (auto Strong = Buffer.lock()) {
++      auto Write = Strong->LookupCache->AcquireWriteLock();
++      Strong->LookupCache->Units.clear(); // ReviveTranslations
++    }
++  }
++}
++
+ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+ 
+diff --git a/fex/FEXCore/include/FEXCore/Core/Context.h b/fex/FEXCore/include/FEXCore/Core/Context.h
+index 7b56983..6f48936 100644
+--- a/fex/FEXCore/include/FEXCore/Core/Context.h
++++ b/fex/FEXCore/include/FEXCore/Core/Context.h
+@@ -162,6 +162,9 @@ public:
+ 
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
++  // Ready: forgets every translation, those kept for reuse too, in a process that has only this thread. It may run
++  // inside a system call of translated code, which goes on until its block ends. Hold the code invalidation mutex.
++  FEX_DEFAULT_VISIBILITY virtual void ForgetTranslations(FEXCore::Core::InternalThreadState* Thread) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void
+   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+   // From a fault handler interrupting the decoder of Thread: the guest code it reads lost its execute permission since
+diff --git a/fexdarwin/include/Host.h b/fexdarwin/include/Host.h
+index f144d83..1a5b4b9 100644
+--- a/fexdarwin/include/Host.h
++++ b/fexdarwin/include/Host.h
+@@ -100,10 +100,14 @@ struct Host {
+ 
+   uint64_t StackTop {};
+   uint64_t StackSize {};
++  bool HardwareTSO {}; // the translations count on it: every thread that runs them needs EnterHardwareTSO
+ };
+ 
+ extern Host* G;
+ 
++// Puts the calling thread in the memory model of x86 (total store ordering). False where macOS does not allow it.
++bool EnterHardwareTSO();
++
+ // The guest's RFLAGS as the Linux kernel shows them (ptrace registers, signal frames): the defined bits of x86-64
+ // RFLAGS, with reserved bit 1 set. ReconstructCompactedEFLAGS also ORs in the bytes where FEXCore keeps its NZCV copy
+ // (flags[24..27]), so bits 24-31 can come out set (bit 31 in tracers and signal handlers), which no x86 CPU does.
+diff --git a/fexdarwin/src/GuestThread.cpp b/fexdarwin/src/GuestThread.cpp
+index 1f2296d..70c779c 100644
+--- a/fexdarwin/src/GuestThread.cpp
++++ b/fexdarwin/src/GuestThread.cpp
+@@ -10,11 +10,23 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <dlfcn.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+ Host* G = nullptr;
+ 
++// The mode of Rosetta's threads: a Mach trap for the calling thread, open to programs with the entitlement
++// com.apple.developer.cross-architecture-support. Without it FEXCore orders each access by itself, which costs more
++// and leaves vector moves and block copies unordered. READY_FEX_HARDWARE_TSO=0 keeps that, for comparisons.
++bool EnterHardwareTSO() {
++  static const auto Enter = [] {
++    const char* Choice = getenv("READY_FEX_HARDWARE_TSO");
++    return Choice && *Choice == '0' ? nullptr : reinterpret_cast<int (*)(int)>(dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat"));
++  }();
++  return Enter && Enter(1) == 0;
++}
++
+ GuestThread* CreateGuestThread(GuestThread* Parent) {
+   using FEXCore::Core::CPUState;
+   // Each thread reserves about 280 MiB of host address space (FEXCore's lookup cache, call-ret stack, host stack). When
+@@ -109,6 +121,10 @@ void ForEachThread(void (*Fn)(GuestThread*, void*), void* Arg) {
+ void ReadyEnableKicks();
+ void RunGuestThread(GuestThread* T) {
+   namespace X = FEXCore::X86State;
++  if (G->HardwareTSO && !EnterHardwareTSO()) {
++    fprintf(stderr, "[fexdarwin] a new thread cannot have the memory model of x86\n");
++    abort(); // wrong results otherwise
++  }
+   G->Signals->RegisterThread(T);
+   ReadyEnableKicks();
+   auto& St = T->State->CurrentFrame->State;
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+index 4cbc741..fa718ac 100644
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -15,6 +15,7 @@
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/Utils/GuestBase.h>
+ #include <FEXCore/Utils/JITWriteScope.h>
++#include <FEXCore/Utils/SignalScopeGuards.h>
+ 
+ #include <cerrno>
+ #include <csignal>
+@@ -709,6 +710,15 @@ void ForkChild(lkd_task* t) {
+   T->PThread = pthread_self();
+   T->KickRequested.store(false);
+   G->Threads.assign(1, T);
++  if (G->HardwareTSO && !EnterHardwareTSO()) {
++    // The mode belongs to the thread, and macOS refuses it to a process that has not executed its program since the
++    // fork, whatever its parent may do (error 5, macOS 27). Such a process, wineserver above all, orders each access
++    // by itself, as every process does without the entitlement. After execve the host starts again and asks again.
++    G->HardwareTSO = false;
++    G->CTX->SetHardwareTSOSupport(false);
++    auto Lk = FEXCore::GuardSignalDeferringSectionWithFallback(G->CTX->GetCodeInvalidationMutex(), T->State);
++    G->CTX->ForgetTranslations(T->State);
++  }
+   G->ThreadsLock.unlock();
+   {
+     // The parent's dead threads have no host thread in this process: drop the list without joining (leaked here).
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+index a09a161..454acb1 100644
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -342,6 +342,9 @@ int RunWithLkd(const Args& A, const HostOptions& Opt) {
+   if (Opt.Trace) fprintf(stderr, "[fexdarwin] LKD mode, guest root %s, guest base %#llx\n", Cfg.guest_root, (unsigned long long)lkd_guest_base);
+ 
+   G->CTX = FEXCore::Context::Context::CreateNewContext(G->Features);
++  G->HardwareTSO = EnterHardwareTSO();
++  G->CTX->SetHardwareTSOSupport(G->HardwareTSO); // before anything is translated
++  fprintf(stderr, "READY_LINUX_TSO hardware=%d\n", G->HardwareTSO);
+   G->Syscalls = std::make_unique<DarwinSyscallHandler>();
+   G->Signals = std::make_unique<DarwinSignalDelegator>();
+   G->CTX->SetSignalDelegator(G->Signals.get());

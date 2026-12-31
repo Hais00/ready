@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// The picture on the monitor (BGRA8 with sRGB-encoded values) as NV12: BT.709, limited
+// range, chroma at the left of each pair and between two rows, as H.264 and HEVC assume.
+// It is scaled into `rect` with a Catmull-Rom filter, widened by the ratio when it gets
+// smaller, or copied one to one. The rest is black. One invocation writes 4x2 luma
+// samples and their two chroma pairs.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D picture;
+layout(set = 0, binding = 1, std430) writeonly buffer Planes { uint words[]; };
+layout(push_constant) uniform Job {
+    ivec2 from;    // size of the picture
+    ivec2 at, size; // where it goes, all even
+    ivec2 shown;   // size of the file
+    ivec2 coded;   // with the encoder's padding, multiples of 4 and 2
+    int pitch;     // in words
+    int chroma;    // first word of the chroma plane
+} job;
+
+vec3 texel(ivec2 p) { return texelFetch(picture, clamp(p, ivec2(0), job.from - 1), 0).rgb; }
+
+float weight(float x)
+{
+    x = abs(x);
+    return x < 1.0 ? 1.0 + x * x * (1.5 * x - 2.5) : x < 2.0 ? 2.0 + x * (-4.0 + x * (2.5 - 0.5 * x)) : 0.0;
+}
+
+vec3 scaled(ivec2 p)
+{
+    const vec2 ratio = vec2(job.from) / vec2(job.size), wide = max(ratio, vec2(1.0));
+    const vec2 centre = (vec2(p) + 0.5) * ratio - 0.5;
+    const ivec2 first = ivec2(ceil(centre - 2.0 * wide)), last = ivec2(floor(centre + 2.0 * wide));
+    vec3 sum = vec3(0.0);
+    vec2 total = vec2(0.0);
+    for (int x = first.x; x <= last.x; ++x) total.x += weight((float(x) - centre.x) / wide.x);
+    for (int y = first.y; y <= last.y; ++y) {
+        const float row = weight((float(y) - centre.y) / wide.y);
+        total.y += row;
+        if (row == 0.0) continue;
+        vec3 line = vec3(0.0);
+        for (int x = first.x; x <= last.x; ++x) line += weight((float(x) - centre.x) / wide.x) * texel(ivec2(x, y));
+        sum += row * line;
+    }
+    return clamp(sum / (total.x * total.y), 0.0, 1.0);
+}
+
+// Of the file, inside the picture's part of it.
+vec3 colour(ivec2 p)
+{
+    p = clamp(p - job.at, ivec2(0), job.size - 1);
+    return job.size == job.from ? texel(p) : scaled(p);
+}
+bool inside(ivec2 p) { return all(greaterThanEqual(p, job.at)) && all(lessThan(p, job.at + job.size)); }
+
+const vec3 toY = vec3(0.2126, 0.7152, 0.0722);
+uint level(float value) { return uint(floor(value + 0.5)); }
+
+void main()
+{
+    const ivec2 corner = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 2);
+    if (any(greaterThanEqual(corner, job.coded))) return;
+    // The padding repeats the last sample.
+    const ivec2 end = job.shown - 1;
+    vec3 c[2][5];
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 5; ++x) c[y][x] = colour(min(corner + ivec2(x - 1, y), end));
+    for (int y = 0; y < 2; ++y) {
+        uint four = 0u;
+        for (int x = 0; x < 4; ++x) {
+            const bool drawn = inside(min(corner + ivec2(x, y), end));
+            four |= (drawn ? level(16.0 + 219.0 * dot(c[y][x + 1], toY)) : 16u) << (8 * x);
+        }
+        words[(corner.y + y) * job.pitch + corner.x / 4] = four;
+    }
+    uint pairs = 0u;
+    for (int x = 0; x < 2; ++x) {
+        uint pair = 0x8080u;
+        if (inside(min(corner + ivec2(2 * x, 0), end))) {
+            const vec3 one = 0.125 * (c[0][2 * x] + c[1][2 * x] + 2.0 * (c[0][2 * x + 1] + c[1][2 * x + 1]) + c[0][2 * x + 2] + c[1][2 * x + 2]);
+            const float y = dot(one, toY);
+            pair = level(128.0 + 224.0 / 1.8556 * (one.b - y)) | level(128.0 + 224.0 / 1.5748 * (one.r - y)) << 8;
+        }
+        pairs |= pair << (16 * x);
+    }
+    words[job.chroma + corner.y / 2 * job.pitch + corner.x / 4] = pairs;
+}

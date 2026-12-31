@@ -1,0 +1,757 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -31,6 +31,7 @@
+ use crate::over::{self, Outside, Overs, Reached, Through};
+ use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
+ use crate::queue::QueueInner;
++use crate::ready_marks::{ReadyMark, ReadyQueries, ReadyResults};
+ use crate::record::{self, Reach, Recorder};
+ use crate::render::RenderPipelineState;
+ use crate::render_encoder::{Chosen, InlineBarriers};
+@@ -284,6 +285,7 @@
+     /// ends it with this error, behind its queue's work held or in flight.
+     ended: Option<CommandBufferError>,
+     times: Times,
++    ready_results: Option<Box<ReadyResults>>,
+     /// An encoder holds `building`.
+     encoding: bool,
+     /// Its commands are ended ([`Building::finish`]) by a commit that failed after their end, at
+@@ -748,6 +750,7 @@
+ #[derive(Default)]
+ pub(crate) struct Gpu {
+     pub(crate) recorder: Option<Recorder>,
++    ready: Option<Box<ReadyQueries>>,
+     pub(crate) segments: Vec<Segment>,
+     /// The buffers, textures, sampler states and pipeline states the encoders bound, declared or
+     /// copied, the blocks of the heaps they use and what their passes began through, once each,
+@@ -875,8 +878,10 @@
+     /// Empties the record for its queue's next command buffer: releases what it keeps, each list
+     /// keeping its room within a bound, and answers what goes back to the device.
+     fn clear(&mut self) -> Used {
++        debug_assert!(self.ready.is_none());
+         let Gpu {
+             recorder,
++            ready: _,
+             segments,
+             kept,
+             dynamic: _,
+@@ -1248,6 +1253,7 @@
+                     })),
+                     ended: None,
+                     times: Times::default(),
++                    ready_results: None,
+                     encoding: false,
+                     sealed: false,
+                     schedule_waiters: 0,
+@@ -2279,8 +2285,70 @@
+     /// time for one that writes no timestamp.
+     pub fn gpu_end_time(&self) -> u64 {
+         self.state().times.gpu_end
++    }
++
++    /// Arm diagnostics before the first primary begins. That existing primary records the
++    /// first sample; this call records nothing. False if a primary is already started, the
++    /// command buffer is unavailable, or no diagnostic query pool can be leased.
++    pub fn ready_arm(&self) -> bool {
++        let mut state = self.state();
++        let Ok(building) = state.open() else {
++            return false;
++        };
++        if building.started || building.gpu.ready.is_some() {
++            return false;
++        }
++        building.gpu.ready = ReadyQueries::new(building.device.core(), true).map(Box::new);
++        building.gpu.ready.is_some()
+     }
+ 
++    /// Insert one diagnostic timestamp into an existing primary, without ending a rendering
++    /// or recording a deferred blit. False means no new mark; the caller must coalesce any
++    /// interval it wanted to end here. Up to 64 marks, including the optional armed baseline.
++    pub fn ready_mark(&self) -> bool {
++        self.state().open().is_ok_and(Building::ready_mark_existing)
++    }
++
++    /// Reserve one diagnostic mark for the natural close of the existing last primary at
++    /// commit, after deferred blits and renderings settle and before the segment-end barrier.
++    /// Call after the last encoder has ended. False means no mark was armed. As with other
++    /// marks, unsuccessful recording, submission, or query readback can omit the sample.
++    pub fn ready_tail(&self) -> bool {
++        let mut state = self.state();
++        let Ok(building) = state.open() else {
++            return false;
++        };
++        if building.end_error.is_some()
++            || building.gpu.late.is_some()
++            || building.last().command.is_none()
++        {
++            return false;
++        }
++        if building.gpu.ready.is_none() {
++            building.gpu.ready = ReadyQueries::new(building.device.core(), false).map(Box::new);
++        }
++        building
++            .gpu
++            .ready
++            .as_mut()
++            .is_some_and(|ready| ready.arm_tail())
++    }
++
++    /// Read accepted diagnostic marks after successful completion, with no GPU waits. Empty
++    /// if a query was unavailable or submit-thread deferred recording prevents attribution.
++    pub fn ready_marks(&self) -> Vec<ReadyMark> {
++        self.state()
++            .ready_results
++            .as_ref()
++            .map_or_else(Vec::new, |r| r.marks.clone())
++    }
++
++    /// The adjacent timestamp control interval and bracket around one existing dispatch
++    /// hazard barrier, in nanoseconds. Neither interval measures a stall a later consumer pays.
++    pub fn ready_barrier_sample(&self) -> Option<(u64, u64)> {
++        self.state().ready_results.as_ref()?.barrier
++    }
++
+     /// For the device tests: how many of its pair of timestamp queries its retirement reset
+     /// (`times::recycle`); `None` before it retires, or where it took no pair.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -2558,6 +2626,38 @@
+         }
+     }
+ 
++    pub(crate) fn ready_mark_existing(&mut self) -> bool {
++        let Some(segment) = self.gpu.segments.last() else {
++            return false;
++        };
++        let Some(command) = segment.command else {
++            return false;
++        };
++        if self.end_error.is_some()
++            || self.blit_run.is_some()
++            || self.gpu.late.is_some()
++            || !segment.signals.is_empty()
++        {
++            return false;
++        }
++        // Open dynamic passes here are inline (the secondary path uses render pass objects)
++        // and have viewMask zero. Be conservative for layered and render-pass-object cases.
++        if self.open_pass.as_ref().is_some_and(|open| {
++            open.command != command || open.pass.layers != 1 || open.pass.objects.is_some()
++        }) {
++            return false;
++        }
++        let core = self.device.core();
++        if self.gpu.ready.is_none() {
++            self.gpu.ready = ReadyQueries::new(core, false).map(Box::new);
++        }
++        // SAFETY: this is the current recording primary; an open rendering passed the checks above.
++        self.gpu
++            .ready
++            .as_mut()
++            .is_some_and(|ready| unsafe { ready.mark(&core.device, command, &self.tally) })
++    }
++
+     pub(crate) fn last(&mut self) -> &mut Segment {
+         let segments = &mut self.gpu.segments;
+         let last = segments.len() - 1;
+@@ -2615,7 +2715,7 @@
+         }
+         if self.last().command.is_none() {
+             if self.started && self.stamps.is_none() && self.presents.is_empty() {
+-                return self.close(&[], None);
++                return self.close(&[], None, true);
+             }
+             self.begin()?;
+         }
+@@ -2625,7 +2725,7 @@
+         let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready, _)| ready).collect();
+         self.last().binary = ready;
+         let end = self.stamps;
+-        self.close(&moves, end)
++        self.close(&moves, end, true)
+     }
+ 
+     /// Err: the first failed end of a command buffer of it ([`end_error`](Self::end_error)).
+@@ -2668,6 +2768,12 @@
+     /// `command`, begun, is the last segment's command buffer: nothing is owed or bound in it yet.
+     fn start_primary(&mut self, command: vk::CommandBuffer) {
+         self.last().command = Some(command);
++        if let Some(ready) = self.gpu.ready.as_mut() {
++            if std::mem::take(&mut ready.armed) {
++                // SAFETY: the primary is newly begun, before any rendering or its commands.
++                unsafe { ready.mark(&self.device.core().device, command, &self.tally) };
++            }
++        }
+         // The barrier that ended the command buffer before it ordered every earlier command.
+         self.unordered.begin();
+         self.forget_bindings();
+@@ -2793,6 +2899,7 @@
+         &mut self,
+         moves: &[vk::ImageMemoryBarrier2<'static>],
+         end: Option<Pair>,
++        at_commit: bool,
+     ) -> Result<(), Error> {
+         // The images left in the feedback layout go home in the end barrier. None is a drawable's,
+         // whose move it may hold too: a swapchain's image is never in that layout.
+@@ -2866,6 +2973,13 @@
+                     false if host => (Some(Reach::Host), moves),
+                     false => (Some(Reach::Commands), moves),
+                 };
++                if at_commit {
++                    if let Some(ready) = self.gpu.ready.as_mut() {
++                        // SAFETY: the existing primary is outside rendering and its deferred
++                        // blits and copy-backs have recorded. A late segment returned above.
++                        unsafe { ready.mark_tail(&core.device, command, &self.tally) };
++                    }
++                }
+                 let ended = record::end(&core.device, command, reach, images, end, &core.counters);
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 let ended = {
+@@ -2907,7 +3021,7 @@
+         if self.loops.passing() {
+             self.loops_home();
+         }
+-        self.close(&[], None)?;
++        self.close(&[], None, false)?;
+         self.advance_segment();
+         Ok(())
+     }
+@@ -2949,7 +3063,7 @@
+         next: vk::CommandBuffer,
+     ) -> Result<(), Error> {
+         let overs = self.last().overs.resume_pass(pass);
+-        let ended = self.close(&[], None);
++        let ended = self.close(&[], None, false);
+         // A command buffer whose end failed is unusable too, so the rendering goes on in `next`.
+         self.advance_segment();
+         self.last().continues = true;
+@@ -3016,7 +3130,7 @@
+         ran: Result<(), Error>,
+     ) -> Result<(), Error> {
+         let ended = match ran {
+-            Ok(()) => self.close(&[], None),
++            Ok(()) => self.close(&[], None, false),
+             Err(error) => {
+                 *self.last() = Segment {
+                     continues: true,
+@@ -3388,7 +3502,18 @@
+                 self.order(command, &[], cause);
+             }
+             reach => {
+-                record::barrier(&self.device.core().device, command, reach);
++                let device = &self.device.core().device;
++                let barrier = || record::barrier(device, command, reach);
++                if let Some(ready) = self.gpu.ready.as_mut().filter(|_| {
++                    matches!(reach, Reach::Dispatches { indirect: false })
++                        && cause == Metric::DispatchAfterWriteBarriers
++                }) {
++                    // SAFETY: this dispatch barrier records into the current primary outside
++                    // rendering and keeps the recording open.
++                    unsafe { ready.bracket(device, command, barrier) };
++                } else {
++                    barrier();
++                }
+                 self.tally.count(cause);
+             }
+         }
+@@ -5684,8 +5809,23 @@
+         }
+     }
+     core.pool.ended();
++    let diagnostics = gpu.ready.take().and_then(|ready| {
++        // The successful retirement observed all the GPU work. A lost or partially withdrawn
++        // command buffer leaves the dedicated pool in the device's teardown list without read,
++        // reset, or reuse. An ambiguous recording order only discards the resulting sample.
++        if error.is_some() {
++            return None;
++        }
++        let result = ready.complete(core);
++        // Ahead copies run in a separate primary, before any mark in the primary they lead.
++        // Their physical time is outside a same-primary interval, although the local tally can
++        // count them inside the logical interval (`ReadyMark::copies_ahead`).
++        (gpu.parts.is_empty() && (!result.marks.is_empty() || result.barrier.is_some()))
++            .then(|| Box::new(result))
++    });
+     let stages = {
+         let mut state = lock(&inner.state);
++        state.ready_results = diagnostics;
+         // One whose timestamps were read has the times they place, as Metal reports the run of a
+         // command buffer that ended with an error after the GPU ran it as well as one that
+         // completed. One with nothing for the GPU that completed, or that ended
+@@ -5852,6 +5992,9 @@
+             if gpu.recorder.is_some() && core.submit_calls.dropped() {
+                 core.pool.nudge();
+             }
++            if let Some(ready) = gpu.ready.take() {
++                ready.unsubmitted(core);
++            }
+             gpu.clear().give_back(core);
+             if let Some(pair) = stamps {
+                 core.stamps.give_back(pair);
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -484,6 +484,10 @@
+ }
+ 
+ impl Tally {
++    pub(crate) fn get(&self, metric: Metric) -> u64 {
++        self.counts[metric as usize]
++    }
++
+     /// Counts one more of `metric`.
+     pub(crate) fn count(&mut self, metric: Metric) {
+         self.count_by(metric, 1);
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -421,6 +421,7 @@
+     pub(crate) cache_thread: CacheThread,
+     /// The timestamp pools every command buffer takes its pair of queries from.
+     pub(crate) stamps: StampPools,
++    pub(crate) ready_pools: crate::ready_marks::ReadyPools,
+     /// The occlusion query pools command buffers take their visibility results' queries from.
+     pub(crate) occlusion: OcclusionPools,
+     /// The pools command buffers take their sets of set 0 from (`crate::bound`).
+@@ -1271,6 +1272,7 @@
+             reaper,
+             cache_thread: CacheThread::default(),
+             stamps: StampPools::new(),
++            ready_pools: Default::default(),
+             occlusion: OcclusionPools::new(),
+             buffer_sets: crate::bound::SetPools::new(crate::bound::Kind::Buffers),
+             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
+@@ -3078,6 +3080,7 @@
+             early.release();
+             early.destroy(&self.device);
+         }
++        self.ready_pools.destroy(&self.device);
+         self.stamps.destroy(&self.device, &self.counters);
+         self.occlusion.destroy(&self.device, &self.counters);
+         self.buffer_sets.destroy(&self.device, &self.counters);
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1657,6 +1657,14 @@
+             self.table().bound() + self.past.slots().map_or(0, Slots::len),
+             std::ptr::from_ref(tables) as usize,
+         )
++    }
++
++    /// A sparse diagnostic timestamp after already recorded dispatches, without issuing or
++    /// splitting a dispatch. See [`CommandBuffer::ready_mark`] for skipped boundaries.
++    pub fn ready_mark(&mut self) -> bool {
++        self.building
++            .as_deref_mut()
++            .is_some_and(|building| building.open_pass.is_none() && building.ready_mark_existing())
+     }
+ 
+     /// `endEncoding`: an encoder that wrote anything owes one barrier, which the next command or
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -87,6 +87,7 @@
+ mod reaching;
+ mod read_ahead;
+ mod readback;
++mod ready_marks;
+ mod reaper;
+ mod record;
+ #[cfg(any(all(test, any(m2v_gpu, m2v_cpu_icd)), m2v_draws_checked))]
+@@ -228,6 +229,7 @@
+ pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
+ pub use positions::SamplePosition;
+ pub use queue::CommandQueue;
++pub use ready_marks::ReadyMark;
+ pub use render::RenderPipelineState;
+ pub use render_encoder::{
+     IndexBuffer, KeptWhole, PassCut, PatchIndexBuffers, ProvokingVertexMode, RenderCommandEncoder,
+diff --git a/crates/metal2vulkan-runtime/src/ready_marks.rs b/crates/metal2vulkan-runtime/src/ready_marks.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/ready_marks.rs
+@@ -0,0 +1,384 @@
++//! Opt-in timestamps interleaved with commands already being recorded. Each sampled command
++//! buffer borrows a dedicated query pool, with no reset command and no wait on readback.
++use crate::counters::{Metric, Tally};
++use crate::device::Core;
++use crate::times::{self, Ticks};
++use ash::vk;
++use std::sync::{Mutex, PoisonError};
++
++const MARKS: usize = 64;
++const BARRIER_FIRST: u32 = MARKS as u32;
++const QUERIES: u32 = BARRIER_FIRST + 3;
++const POOLS: usize = 16;
++
++/// One diagnostic mark of a completed [`crate::CommandBuffer`]. Counts are cumulative local
++/// recording counts, excluding work inserted by the submit thread. `ns` is relative to the
++/// first retained mark. Only subtract marks in the same `segment`: a different recording
++/// buffer can include a queue wait or other work. Equal timestamps are possible. Where
++/// `copies_ahead` advances, copies ran before the marked primary. Do not attribute that
++/// interval to the logical blit or use its barrier-cause deltas.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ReadyMark {
++    /// GPU nanoseconds since the first retained mark.
++    pub ns: u64,
++    /// Zero-based index of the marked primary in the order the marks first reach each primary.
++    pub segment: u32,
++    /// Total barriers in the command buffer's local recording tally at this mark.
++    pub barriers: u64,
++    /// Of [`Self::barriers`], the barriers recorded for dispatch hazards.
++    pub dispatch_hazard_barriers: u64,
++    /// Of [`Self::barriers`], the barriers that return render attachments to their home layouts.
++    pub pass_home_barriers: u64,
++    /// Of [`Self::barriers`], the barriers recorded at render pass starts.
++    pub pass_start_barriers: u64,
++    /// Of [`Self::barriers`], the barriers attributed to blit commands.
++    pub blit_barriers: u64,
++    /// Copies recorded so far into primaries submitted ahead of their corresponding work.
++    pub copies_ahead: u64,
++}
++
++#[derive(Default)]
++pub(crate) struct ReadyPools(Mutex<Pools>);
++
++#[derive(Default)]
++struct Pools {
++    created: Vec<vk::QueryPool>,
++    free: Vec<vk::QueryPool>,
++    refused: bool,
++}
++
++impl ReadyPools {
++    fn take(&self, device: &ash::Device) -> Option<vk::QueryPool> {
++        let mut pools = self.0.lock().unwrap_or_else(PoisonError::into_inner);
++        if let Some(pool) = pools.free.pop() {
++            return Some(pool);
++        }
++        if pools.created.len() == POOLS || pools.refused {
++            return None;
++        }
++        let info = vk::QueryPoolCreateInfo::default()
++            .query_type(vk::QueryType::TIMESTAMP)
++            .query_count(QUERIES);
++        // SAFETY: the device is live, and this initializes a new, unreferenced pool.
++        let Ok(pool) = (unsafe { device.create_query_pool(&info, None) }) else {
++            pools.refused = true;
++            return None;
++        };
++        times::reset(device, pool, 0, QUERIES);
++        pools.created.push(pool);
++        Some(pool)
++    }
++
++    fn give_back(&self, pool: vk::QueryPool) {
++        self.0
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .free
++            .push(pool);
++    }
++
++    pub(crate) fn destroy(&mut self, device: &ash::Device) {
++        let pools = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
++        for pool in pools.created.drain(..) {
++            // SAFETY: as for the normal timestamp pools, no calls or GPU work use the pool
++            // at device teardown. Uncertain queries from loss are held here until this point.
++            unsafe { device.destroy_query_pool(pool, None) };
++        }
++        pools.free.clear();
++    }
++}
++
++pub(crate) struct ReadyQueries {
++    pool: vk::QueryPool,
++    pub(crate) armed: bool,
++    tail: bool,
++    marks: Vec<ReadyMark>,
++    primary: vk::CommandBuffer,
++    segment: u32,
++    sampled: bool,
++}
++
++#[derive(Default)]
++pub(crate) struct ReadyResults {
++    pub(crate) marks: Vec<ReadyMark>,
++    pub(crate) barrier: Option<(u64, u64)>,
++}
++
++impl ReadyQueries {
++    pub(crate) fn new(core: &Core, armed: bool) -> Option<Self> {
++        Some(Self {
++            pool: core.ready_pools.take(&core.device)?,
++            armed,
++            tail: false,
++            marks: Vec::new(),
++            primary: vk::CommandBuffer::null(),
++            segment: 0,
++            sampled: false,
++        })
++    }
++
++    pub(crate) fn arm_tail(&mut self) -> bool {
++        if self.tail || self.marks.len() == MARKS {
++            return false;
++        }
++        self.tail = true;
++        true
++    }
++
++    /// # Safety
++    /// `command` is the existing final primary, recording outside rendering.
++    pub(crate) unsafe fn mark_tail(
++        &mut self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        tally: &Tally,
++    ) {
++        if std::mem::take(&mut self.tail) {
++            // SAFETY: the caller's contract. The arm held one free query for this mark.
++            let marked = unsafe { self.mark(device, command, tally) };
++            debug_assert!(marked);
++        }
++    }
++
++    /// # Safety
++    /// `command` is a recording primary on this device. If a render pass is open it is inline
++    /// and has no multiview. Every accepted mark gets a fresh reset query.
++    pub(crate) unsafe fn mark(
++        &mut self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        tally: &Tally,
++    ) -> bool {
++        if self.marks.len() + usize::from(self.tail) >= MARKS {
++            return false;
++        }
++        if !self.marks.is_empty() && self.primary != command {
++            self.segment += 1;
++        }
++        self.primary = command;
++        let dispatch = [
++            Metric::DispatchAfterWriteBarriers,
++            Metric::DispatchWriteAfterReadBarriers,
++            Metric::DispatchEncoderEndBarriers,
++            Metric::DispatchPassEndBarriers,
++            Metric::DispatchIndirectBarriers,
++            Metric::DispatchUnboundBarriers,
++            Metric::DispatchArenaPieceBarriers,
++            Metric::DispatchHeapBarriers,
++            Metric::DispatchOtherBarriers,
++        ];
++        let dispatch_hazard_barriers = dispatch.into_iter().map(|m| tally.get(m)).sum();
++        let pass_home_barriers = tally.get(Metric::PassHomeBarriers);
++        let pass_start_barriers = tally.get(Metric::PassStartBarriers);
++        let blit_barriers = tally.get(Metric::BlitBarriers);
++        let barriers = dispatch_hazard_barriers
++            + pass_home_barriers
++            + pass_start_barriers
++            + blit_barriers
++            + tally.get(Metric::SegmentEndBarriers)
++            + tally.get(Metric::UploadBarriers)
++            + tally.get(Metric::OtherBarriers);
++        // SAFETY: the caller's contract. This pool has one query per boundary.
++        unsafe { self.write(device, command, self.marks.len() as u32) };
++        self.marks.push(ReadyMark {
++            ns: 0,
++            segment: self.segment,
++            barriers,
++            dispatch_hazard_barriers,
++            pass_home_barriers,
++            pass_start_barriers,
++            blit_barriers,
++            copies_ahead: tally.get(Metric::CopiesAhead),
++        });
++        true
++    }
++
++    /// Surround at most one existing barrier with a back-to-back control and a bracket pair.
++    /// A bottom timestamp has no dependency on the barrier's destination access scope, so a
++    /// dependent consumer can pay a cost this bracket does not measure.
++    ///
++    /// # Safety
++    /// `command` records outside rendering on `device`; `barrier` records exactly that barrier
++    /// into `command` and does not change or end it.
++    pub(crate) unsafe fn bracket(
++        &mut self,
++        device: &ash::Device,
++        command: vk::CommandBuffer,
++        barrier: impl FnOnce(),
++    ) {
++        if self.sampled {
++            barrier();
++            return;
++        }
++        self.sampled = true;
++        // SAFETY: the caller's contract and a reserved three-query range, still reset.
++        unsafe {
++            self.write(device, command, BARRIER_FIRST);
++            self.write(device, command, BARRIER_FIRST + 1);
++        }
++        barrier();
++        // SAFETY: same command and range.
++        unsafe { self.write(device, command, BARRIER_FIRST + 2) };
++    }
++
++    unsafe fn write(&self, device: &ash::Device, command: vk::CommandBuffer, query: u32) {
++        // SAFETY: each caller ensures the query and recording state are valid.
++        unsafe {
++            device.cmd_write_timestamp2(
++                command,
++                vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
++                self.pool,
++                query,
++            )
++        };
++    }
++
++    pub(crate) fn unsubmitted(self, core: &Core) {
++        // No recorded query ran, so all of them are still reset.
++        core.ready_pools.give_back(self.pool);
++    }
++
++    /// Reads without WAIT after the completion thread observed successful retirement. A
++    /// refused read is omitted and its pool is quarantined, just as on unknown progress.
++    pub(crate) fn complete(mut self, core: &Core) -> ReadyResults {
++        let read = |first, values: &mut [u64]| {
++            if values.is_empty() {
++                return true;
++            }
++            // SAFETY: the caller observed successful retirement and this query pool is exclusively
++            // leased to the retired command buffer. No thread can reset it while it is read.
++            (unsafe {
++                core.device.get_query_pool_results(
++                    self.pool,
++                    first,
++                    values,
++                    vk::QueryResultFlags::TYPE_64,
++                )
++            })
++            .is_ok()
++        };
++        let (result, complete) = read_results(
++            core.ticks,
++            std::mem::take(&mut self.marks),
++            self.sampled,
++            read,
++        );
++        if complete {
++            times::reset(&core.device, self.pool, 0, QUERIES);
++            core.ready_pools.give_back(self.pool);
++        }
++        result
++    }
++}
++
++fn read_results(
++    ticks: Ticks,
++    mut marks: Vec<ReadyMark>,
++    sampled: bool,
++    mut read: impl FnMut(u32, &mut [u64]) -> bool,
++) -> (ReadyResults, bool) {
++    let mut raw = [0; MARKS];
++    let raw = &mut raw[..marks.len()];
++    let have_marks = read(0, raw);
++    let mut barrier = [0; 3];
++    let have_barrier = !sampled || read(BARRIER_FIRST, &mut barrier);
++    if !have_marks || !apply_times(ticks, &mut marks, raw) {
++        marks.clear();
++    }
++    let barrier = (sampled && have_barrier)
++        .then(|| barrier_pair(ticks, barrier))
++        .flatten();
++    (ReadyResults { marks, barrier }, have_marks && have_barrier)
++}
++
++fn forward(ticks: Ticks, a: u64, b: u64) -> Option<f64> {
++    let ns = ticks.nanos(a, b);
++    (ns.is_finite() && ns >= 0.0).then_some(ns)
++}
++
++fn apply_times(ticks: Ticks, marks: &mut [ReadyMark], raw: &[u64]) -> bool {
++    let mut total = 0.0;
++    for (mark, pair) in marks.iter_mut().skip(1).zip(raw.windows(2)) {
++        let Some(ns) = forward(ticks, pair[0], pair[1]) else {
++            return false;
++        };
++        total += ns;
++        mark.ns = total.round() as u64;
++    }
++    true
++}
++
++fn barrier_pair(ticks: Ticks, [a, b, c]: [u64; 3]) -> Option<(u64, u64)> {
++    Some((
++        forward(ticks, a, b)?.round() as u64,
++        forward(ticks, b, c)?.round() as u64,
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn diagnostic_times_keep_equal_marks_and_wrap_the_valid_timestamp_bits() {
++        let ticks = Ticks::new(1.0, 8);
++        let mut marks = [ReadyMark::default(); 4];
++        assert!(apply_times(
++            ticks,
++            &mut marks,
++            &[0x1fe, 0x2fe, 0x300, 0x301]
++        ));
++        assert_eq!(marks.map(|mark| mark.ns), [0, 0, 2, 3]);
++        assert!(!apply_times(ticks, &mut marks[..2], &[4, 3]));
++        assert_eq!(barrier_pair(ticks, [254, 0, 3]), Some((2, 3)));
++        assert_eq!(barrier_pair(ticks, [2, 2, 1]), None);
++    }
++
++    #[test]
++    fn an_unavailable_query_does_not_publish_a_partial_mark_list_or_recycle_the_pool() {
++        let ticks = Ticks::new(1.0, 64);
++        let marks = vec![ReadyMark::default(); 2];
++        let (results, reset) = read_results(ticks, marks, true, |first, words| match first {
++            0 => {
++                words[0] = 15;
++                false
++            }
++            BARRIER_FIRST => {
++                words.copy_from_slice(&[21, 22, 24]);
++                true
++            }
++            _ => panic!("a foreign query range"),
++        });
++        assert!(results.marks.is_empty());
++        assert_eq!(results.barrier, Some((1, 2)));
++        assert!(!reset);
++    }
++
++    #[cfg(any(m2v_gpu, m2v_cpu_icd))]
++    #[test]
++    fn dropping_a_command_buffer_returns_its_unsubmitted_query_pool() {
++        crate::tests::command::on_device::each_device(|name, _, device| {
++            let queue = device.new_command_queue(4).expect("queue");
++            let pools = &device.core().ready_pools;
++            let sizes = || {
++                let pools = pools.0.lock().unwrap_or_else(PoisonError::into_inner);
++                (pools.created.len(), pools.free.len())
++            };
++            let cb = queue.command_buffer().expect("command buffer");
++            assert!(cb.ready_arm(), "{name}: arm before the primary");
++            cb.record_for_test(&[], |_, _| {}).expect("primary");
++            assert!(cb.ready_mark(), "{name}: mark an existing primary");
++            assert!(cb.ready_marks().is_empty(), "{name}: before completion");
++            let (made, free) = sizes();
++            drop(cb);
++            assert_eq!(
++                sizes(),
++                (made, free + 1),
++                "{name}: unsubmitted queries returned"
++            );
++            let next = queue.command_buffer().expect("command buffer");
++            assert!(next.ready_arm(), "{name}: reused pool");
++            assert_eq!(sizes(), (made, free), "{name}: no extra pool");
++        });
++    }
++}

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>app.ready.sensors</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/ReadySensorsHelper</string>
+	<key>MachServices</key>
+	<dict>
+		<key>app.ready.sensors</key>
+		<true/>
+	</dict>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>app.ready.launcher</string>
+		<string>app.ready.inprocess</string>
+	</array>
+	<!-- Interactive, not Background: Background is darwinbg (CPU and I/O throttled, thread
+	     QoS clamped to background, timers coalesced), which would put the 1 ms input
+	     completions of a captured pad behind everything else. Adaptive lifts that only
+	     while an XPC message is in flight, but input goes through shared memory and a
+	     pipe. The helper is idle otherwise (1 Hz sampling at utility QoS while Ready asks). -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+</dict>
+</plist>

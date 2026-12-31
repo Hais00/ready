@@ -1,0 +1,84 @@
+{
+  "archives": {
+    "mesa": {
+      "version": "26.3.1",
+      "file": "mesa.tar.xz",
+      "url": "https://archive.mesa3d.org/mesa-26.3.1.tar.xz",
+      "sha256": "4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
+    },
+    "libdrm": {
+      "version": "2.4.134",
+      "file": "libdrm.tar.xz",
+      "url": "https://dri.freedesktop.org/libdrm/libdrm-2.4.134.tar.xz",
+      "sha256": "ac5e74d157830eb8bee44c6a6bf3ad49774ef0dd2a72bdad74a8f20308b52a95"
+    },
+    "libva": {
+      "version": "2.24.1",
+      "file": "libva.tar.gz",
+      "url": "https://github.com/intel/libva/archive/refs/tags/2.24.1.tar.gz",
+      "sha256": "0b4a3649ee8d683b9cce2ef094df4fb039d276c0cef7e49337c43d3b297b9f42"
+    },
+    "zlib": {
+      "version": "1.3.1",
+      "file": "zlib.tar.gz",
+      "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+      "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
+    }
+  },
+  "debian": {
+    "libc6": {
+      "version": "2.41-12+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u5_arm64.deb",
+      "sha256": "0966fc3da1a26cc57647c68b5736f791b6e7eb498173a7993f63b6c89b4ed4f5",
+      "size": 2488872
+    },
+    "libc6-dev": {
+      "version": "2.41-12+deb13u5",
+      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6-dev_2.41-12+deb13u5_arm64.deb",
+      "sha256": "ff13ef61799ef4a9526a9e9568a8b91311f25f4211ea2ab1dd63028c000b0451",
+      "size": 1626676
+    },
+    "linux-libc-dev": {
+      "version": "6.12.117-1",
+      "url": "https://deb.debian.org/debian/pool/main/l/linux/linux-libc-dev_6.12.117-1_all.deb",
+      "sha256": "8b4848725a2705e5b1612f2135c44300716690ba762368ab87df127e9a5ed416",
+      "size": 3085840
+    },
+    "libgcc-s1": {
+      "version": "14.2.0-19",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_arm64.deb",
+      "sha256": "1108bc87879833d6d9a145f22a4a15cddb34e065b4b5f4b97bee586adbac2851",
+      "size": 54104
+    },
+    "libgcc-14-dev": {
+      "version": "14.2.0-19",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-14-dev_14.2.0-19_arm64.deb",
+      "sha256": "64b8ebc7182a69aa9525df6eab5e7eb849b947e350d821549f8a8a3e9b19e5ba",
+      "size": 2358568
+    },
+    "libstdc++6": {
+      "version": "14.2.0-19",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libstdc++6_14.2.0-19_arm64.deb",
+      "sha256": "6669b0c52a2e7c6af9adfdabce3ff6e286065cdfbc7b85280862b5f799daebee",
+      "size": 637536
+    },
+    "libstdc++-14-dev": {
+      "version": "14.2.0-19",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libstdc++-14-dev_14.2.0-19_arm64.deb",
+      "sha256": "8760122d044cd8eb8c69426311d6b5ce7bb8f0f76e9cda1944d153ae878138f8",
+      "size": 2294728
+    },
+    "libelf-dev": {
+      "version": "0.192-4",
+      "url": "https://deb.debian.org/debian/pool/main/e/elfutils/libelf-dev_0.192-4_arm64.deb",
+      "sha256": "cc8a4f93ef8addf167b1a011a4b2ccb00060be51c6bffb2205f8438fa8c7527e",
+      "size": 94852
+    },
+    "libzstd-dev": {
+      "version": "1.5.7+dfsg-1",
+      "url": "https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1_arm64.deb",
+      "sha256": "05cf42de5c9fdf17f49f663b47bfe736f10fbc7080fcc3a86ac43d5d670de149",
+      "size": 335104
+    }
+  }
+}

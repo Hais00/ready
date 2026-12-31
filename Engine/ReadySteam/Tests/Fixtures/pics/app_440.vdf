@@ -1,0 +1,178 @@
+"appinfo"
+{
+	"appid"		"440"
+	"common"
+	{
+		"name"		"Team Fortress 2"
+		"type"		"Game"
+		"oslist"		"windows,macos,linux"
+		"icon"		"e3f595a92552da3d664ad00277fad2107345f743"
+		"FreeToDownload"		"1"
+		"steam_release_date"		"1191974400"
+		"short_description"		"Nine distinct classes provide a broad range of tactical abilities."
+		"library_assets_full"
+		{
+			"library_capsule"
+			{
+				"image"
+				{
+					"english"		"library_600x900.jpg"
+				}
+			}
+			"header"
+			{
+				"english"		"header.jpg"
+			}
+		}
+		"associations"
+		{
+			"0"
+			{
+				"type"		"developer"
+				"name"		"Valve"
+			}
+			"1"
+			{
+				"type"		"publisher"
+				"name"		"Valve"
+			}
+		}
+	}
+	"extended"
+	{
+		"developer"		"Valve"
+		"publisher"		"Valve"
+		"validoslist"		"windows,macos"
+	}
+	"config"
+	{
+		"launch"
+		{
+			"0"
+			{
+				"executable"		"tf_win64.exe"
+				"arguments"		"-steam -game tf"
+				"workingdir"		""
+				"type"		"default"
+				"description"		"Play Team Fortress 2 (64-bit)"
+				"config"
+				{
+					"oslist"		"windows"
+					"osarch"		"64"
+				}
+			}
+			"1"
+			{
+				"executable"		"tf.sh"
+				"arguments"		"-game tf"
+				"workingdir"		""
+				"type"		"default"
+				"description"		"Play Team Fortress 2 (macOS)"
+				"config"
+				{
+					"oslist"		"macos"
+					"osarch"		"64"
+				}
+			}
+		}
+	}
+	"depots"
+	{
+		"441"
+		{
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"111111111111111111"
+					"size"		"2048000000"
+					"download"		"1024000000"
+				}
+			}
+		}
+		"442"
+		{
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"32"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"222222222222222222"
+					"size"		"512000000"
+					"download"		"256000000"
+				}
+			}
+		}
+		"443"
+		{
+			"config"
+			{
+				"oslist"		"macos"
+				"osarch"		"64"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"333333333333333333"
+					"size"		"3072000000"
+					"download"		"1536000000"
+				}
+			}
+		}
+		"444"
+		{
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+				"language"		"german"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"444444444444444444"
+					"size"		"100000000"
+					"download"		"50000000"
+				}
+			}
+		}
+		"445"
+		{
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+				"lowviolence"		"1"
+			}
+			"manifests"
+			{
+				"public"
+				{
+					"gid"		"555555555555555555"
+					"size"		"20000000"
+					"download"		"10000000"
+				}
+			}
+		}
+		"228981"
+		{
+			"depotfromapp"		"220"
+			"config"
+			{
+				"oslist"		"windows"
+				"osarch"		"64"
+			}
+		}
+	}
+}

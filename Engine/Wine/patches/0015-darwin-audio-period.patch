@@ -1,0 +1,167 @@
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+index f7b76e0..d0ef753 100644
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -107,7 +107,7 @@ struct SpatialAudioStreamImpl {
+     IAudioClient *client;
+     IAudioRenderClient *render;
+ 
+-    UINT32 period_frames, update_frames;
++    UINT32 period_frames, capacity_frames, update_frames;
+     WAVEFORMATEXTENSIBLE stream_fmtex;
+ 
+     float *buf;
+@@ -392,7 +392,7 @@ static HRESULT WINAPI SAORS_Reset(ISpatialAudioObjectRenderStream *iface)
+ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface,
+         UINT32 *dyn_count, UINT32 *frames)
+ {
+-    static BOOL fixme_once = FALSE;
++    UINT32 padding;
+     SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+     SpatialAudioObjectImpl *object;
+     HRESULT hr;
+@@ -406,7 +406,16 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
+         return SPTLAUDCLNT_E_OUT_OF_ORDER;
+     }
+ 
+-    This->update_frames = This->period_frames;
++    /* The event timer can wake before a complete period has drained.
++     * Reserve only the space available for this update. */
++    hr = IAudioClient_GetCurrentPadding(This->client, &padding);
++    if (FAILED(hr))
++    {
++        LeaveCriticalSection(&This->lock);
++        return hr;
++    }
++    This->update_frames = padding < This->capacity_frames
++            ? min(This->period_frames, This->capacity_frames - padding) : 0;
+ 
+     if(This->update_frames > 0){
+         hr = IAudioRenderClient_GetBuffer(This->render, This->update_frames, (BYTE **)&This->buf);
+@@ -420,9 +429,6 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
+         LIST_FOR_EACH_ENTRY(object, &This->objects, SpatialAudioObjectImpl, entry){
+             memset(object->buf, 0, This->update_frames * This->sa_client->object_fmtex.Format.nBlockAlign);
+         }
+-    }else if (!fixme_once){
+-        fixme_once = TRUE;
+-        FIXME("Zero frame update.\n");
+     }
+ 
+     *dyn_count = 0;
+@@ -763,6 +769,13 @@ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
+         return hr;
+     }
+ 
++    hr = IAudioClient_GetBufferSize(stream->client, &stream->capacity_frames);
++    if (FAILED(hr))
++    {
++        IAudioClient_Release(stream->client);
++        return hr;
++    }
++
+     hr = IAudioClient_SetEventHandle(stream->client, stream->params.EventHandle);
+     if(FAILED(hr)){
+         WARN("SetEventHandle failed: %08lx\n", hr);
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 163faff..f124c18 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -93,6 +93,8 @@ struct coreaudio_stream
+ 
+     BOOL playing, please_quit;
+     REFERENCE_TIME period;
++    REFERENCE_TIME output_period;
++    UINT32 output_rate;
+     UINT32 period_frames;
+     UINT32 bufsize_frames, resamp_bufsize_frames;
+     UINT32 lcl_offs_frames, held_frames, wri_offs_frames, tmp_buffer_frames;
+@@ -1239,10 +1241,47 @@ static HRESULT get_device_sample_rate(AudioDeviceID dev_id, EDataFlow flow,
+     return S_OK;
+ }
+ 
++/* Keep the device quantum in the hardware clock. An output client can use
++ * another rate through HALOutput. Writing its frame count back to the device
++ * alters every other stream and compounds that error on each reopen. */
++static HRESULT setup_stream_period(struct coreaudio_stream *stream)
++{
++    unsigned int min_period_frames, max_period_frames;
++    HRESULT hr;
++
++    if (stream->flow == eRender && stream->share == AUDCLNT_SHAREMODE_SHARED)
++    {
++        unsigned int device_frames, device_rate;
++        UINT64 capacity;
++
++        if (FAILED(hr = get_device_sample_rate(stream->dev_id, eRender, &device_rate))) return hr;
++        if (FAILED(hr = get_device_period_frame_size(stream->dev_id, eRender, &device_frames))) return hr;
++        if (!device_rate || !device_frames) return AUDCLNT_E_DEVICE_INVALIDATED;
++
++        /* One complete hardware pull plus a client period for the producer.
++         * IAudioClient3 can ask for a period shorter than the device buffer. */
++        capacity = ((UINT64)device_frames * stream->fmt->nSamplesPerSec + device_rate - 1) / device_rate;
++        capacity += stream->period_frames;
++        if (!stream->fmt->nBlockAlign || capacity > UINT_MAX / stream->fmt->nBlockAlign)
++            return AUDCLNT_E_BUFFER_SIZE_ERROR;
++        if (stream->bufsize_frames < capacity) stream->bufsize_frames = capacity;
++        stream->output_rate = device_rate;
++        stream->output_period = muldiv(device_frames, 10000000, device_rate);
++    }
++    else
++    {
++        if (FAILED(hr = get_device_period_frame_range(stream->dev_id, stream->flow,
++                                                      &min_period_frames, &max_period_frames))) return hr;
++        stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
++        if (FAILED(hr = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames))) return hr;
++    }
++    stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
++    return S_OK;
++}
++
+ static NTSTATUS unix_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+-    unsigned int min_period_frames, max_period_frames;
+     struct coreaudio_stream *stream;
+     AURenderCallbackStruct input;
+     OSStatus sc;
+@@ -1273,17 +1312,8 @@ static NTSTATUS unix_create_stream(void *args)
+     stream->flags = params->flags;
+     stream->share = params->share;
+ 
+-    if (FAILED(params->result = get_device_period_frame_range(stream->dev_id, stream->flow,
+-                                                              &min_period_frames,
+-                                                              &max_period_frames)))
+-        goto end;
+-
+-    stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
+-    stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
+-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+-        goto end;
+-
+     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
++    if (FAILED(params->result = setup_stream_period(stream))) goto end;
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
+ 
+@@ -1651,6 +1681,7 @@ static NTSTATUS unix_get_latency(void *args)
+     struct get_latency_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     UInt32 latency, stream_latency, size;
++    const UINT32 rate = stream->output_rate ? stream->output_rate : stream->fmt->nSamplesPerSec;
+     AudioObjectPropertyAddress addr;
+     OSStatus sc;
+ 
+@@ -1675,10 +1706,10 @@ static NTSTATUS unix_get_latency(void *args)
+         return STATUS_SUCCESS;
+     }
+ 
++    /* The hardware properties use device frames. Allow a full pull even
++     * when the client asks for a shorter notification period. */
+     latency += stream_latency;
+-    /* pretend we process audio in Period chunks, so max latency includes
+-     * the period time */
+-    *params->latency = muldiv(latency, 10000000, stream->fmt->nSamplesPerSec) + stream->period;
++    *params->latency = muldiv(latency, 10000000, rate) + max(stream->period, stream->output_period);
+ 
+     os_unfair_lock_unlock(&stream->lock);
+     params->result = S_OK;

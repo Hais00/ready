@@ -1,0 +1,1098 @@
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index e712fdd..9121d8d 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -58,7 +58,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2726;
++pub const SEMANTICS_VERSION: u32 = 2727;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/access/dynamic.rs b/crates/metal2vulkan/src/lower/access/dynamic.rs
+index 17ec629..d4a06fe 100644
+--- a/crates/metal2vulkan/src/lower/access/dynamic.rs
++++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
+@@ -55,8 +55,9 @@
+ //! `memmove` that may alias compares the endpoints' Metal addresses: a wide pointer's address, and
+ //! a static-root pointer's (`pointer::static_address`).
+ //!
+-//! **Joined loads** (`access::joined`): loads of one block at neighbouring offsets of one `constant`
+-//! pointer are read from one address, under the null floor once.
++//! **Joined loads** (`access::joined`): loads of one block at neighbouring offsets of one pointer
++//! are read from one address, under the null floor once; through a `device` pointer only where
++//! nothing between them writes or orders memory.
+ //!
+ //! A volatile access (a leaf, or a pointer's guest address) is the same access whose words carry
+ //! `Volatile` (`access::volatile_form`).
+diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
+index 07b7c29..12f9688 100644
+--- a/crates/metal2vulkan/src/lower/access/emit.rs
++++ b/crates/metal2vulkan/src/lower/access/emit.rs
+@@ -16,7 +16,7 @@ use crate::spirv::ir::{
+     AtomicOp, BinOp, ConstKind, Constant, MemAccess, Scope, Semantics, Type, UnOp, ValueOrigin,
+ };
+ 
+-use super::dynamic::DynStrategy;
++use super::dynamic::{DynStrategy, Source};
+ use super::psb::{self, PsbMem};
+ use super::{
+     Access, AccessStrategy, Gep, IndexForm, PtrOp, PtrSide, SlotLowering, Target, BLOB_ROOT,
+@@ -697,9 +697,16 @@ pub fn emit(
+         AccessStrategy::Memory(m) => super::copy::emit(cx, fb, vid, m),
+         AccessStrategy::Table(t) => super::buffer_table::emit(cx, fb, vid, t),
+         AccessStrategy::Dynamic(d) => {
+-            let group = cx.plan.families.access.joined.of(at);
+-            if let (DynStrategy::Load(a), Some(group)) = (d, group) {
+-                let v = super::joined::emit_wide(cx, fb, a, group)?;
++            if let Some(group) = cx.plan.families.access.joined.of(at) {
++                let v = match d {
++                    DynStrategy::Load(a) | DynStrategy::LoadPointer(Source::Wide(a)) => {
++                        super::joined::emit_wide(cx, fb, a, group)?
++                    }
++                    DynStrategy::LoadPointer(Source::Static(a)) => {
++                        super::joined::emit(cx, fb, a, group)?
++                    }
++                    _ => return Err(cx.fail("a joined load of no load")),
++                };
+                 cx.define(vid, v);
+                 return Ok(());
+             }
+diff --git a/crates/metal2vulkan/src/lower/access/joined.rs b/crates/metal2vulkan/src/lower/access/joined.rs
+index 346e8fe..69f389c 100644
+--- a/crates/metal2vulkan/src/lower/access/joined.rs
++++ b/crates/metal2vulkan/src/lower/access/joined.rs
+@@ -1,22 +1,29 @@
+-//! Loads of one block at neighbouring offsets of one memory that nothing writes, read from one
+-//! pointer: a slot at constant offsets, or what a loaded `constant` pointer names.
++//! Loads of one block at neighbouring offsets of one memory, read from one pointer: a slot at
++//! constant offsets, or what a loaded pointer names.
+ //!
+ //! **A group** ([`plan`]) is up to four neighbouring 16-byte units of one base ([`Base`]), each at
+ //! a multiple of 16 bytes from it, that two or more loads of a block reach, or one load of more
+-//! than a unit.
++//! than a unit. A load of data and a load of a stored pointer join alike.
++//!
++//! **What may join.** No load is volatile, coherent or speculative. A load of memory nothing
++//! writes (a slot the module does not write, `AccessPlan::unwritten`, or what a `constant`
++//! pointer names, `WideAccess::unwritten`) reads the same anywhere in the block. Any other load,
++//! through a `device` pointer or of a written slot, joins only loads of its own **stretch**: the
++//! instructions between two that may write memory or order it ([`may_write`]). The group's later
++//! loads move up to its first; a write by another thread between them would be a data race, which
++//! Metal does not define.
+ //!
+ //! **A slot's** base is its bind address. The slot is reached by its device address held to a
+-//! multiple of 4 (`AccessPlan::aligned`) and nothing in the module writes it
+-//! (`AccessPlan::unwritten`); each load has that one candidate, an offset known at translation time
+-//! and not before the bind address, and is neither volatile, coherent nor speculative. So no store,
+-//! atomic or barrier is ordered with any of them, and each reads what it would read anywhere in the
+-//! block.
++//! multiple of 4 (`AccessPlan::aligned`); each load has that one candidate and an offset known at
++//! translation time and not before the bind address. A written slot is one no atomic, volatile or
++//! coherent access reaches (`AccessPlan::ordered`).
+ //!
+ //! **A wide pointer's** base is the address its loads share: the pointer that no `getelementptr` or
+ //! cast of the function made, plus the same indices at the same strides, so the fields of
+-//! `materials[i]` join as the fields of `*material` do. Each load goes through a `constant` pointer
+-//! (`WideAccess::unwritten`), is neither volatile nor coherent, and lies at a constant offset from
+-//! the base, not before it.
++//! `materials[i]` join as the fields of `*material` do. Two indices are the same where the same
++//! pure operations make them from the same values, and a constant added to one, where its
++//! extension to 64 bits keeps the sum ([`Indices::split`]), is part of the offset: `v[4 * i]` and
++//! `v[4 * i | 1]` share a base. Each load lies at a constant offset from the base, not before it.
+ //!
+ //! **What it reads.** The first of its loads in the block emits the group: the bytes from the first
+ //! word its loads read to the last. Loads of the same block read both, so the words between them
+@@ -40,22 +47,27 @@
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ 
+-use crate::air::ir::{Body, InstId, ValueId};
++use crate::air::intrinsics::{AirIntrinsic, LlvmIntrinsic, TexOp};
++use crate::air::ir::{
++    AddrSpace, BinOp as IntOp, Body, Callee, CastOp, Inst, InstId, InstKind, IntFlags, Type,
++    TypeId as AirTypeId, Value, ValueId,
++};
+ use crate::budget::Meter;
+ use crate::error::{Error, InternalError, InternalKind};
+ use crate::lower::emit::{EmitCx, SlotMemo};
+ use crate::lower::select::SelectCx;
+ use crate::lower::strategy::Strategy;
+ use crate::memory::leaf::{self, u32_op, Leaf, Path};
++use crate::memory::provenance::low_zeros;
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+ use crate::spirv::ids::{TypeId, Value as SValue};
+ use crate::spirv::ir::{BinOp, LayoutRule, StructLayout, Type as SType};
+ 
+-use super::dynamic::{wide_base, wide_memory, DynStrategy, WideAccess};
++use super::dynamic::{wide_base, wide_memory, DynStrategy, Source, WideAccess};
+ use super::emit::{prepare, Mem};
+ use super::psb::{PsbMem, ZERO_RANGE_READ};
+-use super::{Access, AccessPlan, AccessStrategy, SlotLowering, WideGepTerms};
++use super::{Access, AccessPlan, AccessStrategy, IndexForm, SlotLowering};
+ 
+ /// The words of a unit.
+ const UNIT: u32 = 4;
+@@ -66,16 +78,235 @@ const _: () = assert!(4 * UNIT as u64 * UNITS as u64 <= ZERO_RANGE_READ);
+ /// The most `getelementptr`s and casts read back from a load to its base: one past them starts at
+ /// the pointer it has reached, which joins less and reads the same.
+ const STEPS: usize = 32;
++/// The most operations read back from an index ([`Indices`]).
++const DEPTH: u32 = 16;
+ 
+ /// What a group's offsets are from.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+ enum Base {
+-    /// The bind address of a memory-plan slot.
+-    Slot(usize),
++    /// The bind address of a memory-plan slot, and the stretch of the loads where the module may
++    /// write it: 0 where nothing does.
++    Slot(usize, u32),
+     /// The address several wide pointers of one block share, numbered in the function.
+     Pointer(usize),
+ }
+ 
++/// How an index is extended to the 64 bits of an address.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum Extension {
++    /// A sign-extended `i32`.
++    Signed,
++    /// A zero-extended `i32`.
++    Unsigned,
++    /// An `i64`.
++    Full,
++    /// Any other form, its value read as it is.
++    Other(IndexForm),
++}
++
++/// A pure integer expression, by the numbers of its operands.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum Expression {
++    /// A value no expression below makes: itself.
++    Value(Value),
++    /// With its flags, a bit for each.
++    Binary(IntOp, u8, u32, u32),
++    Cast(CastOp, AirTypeId, u32),
++}
++
++/// An index of an address: its extension, its number and its stride, the constant it adds taken
++/// out.
++type Term = (Extension, u32, u64);
++
++/// The indices of the function's addresses, equal ones under one number.
++struct Indices<'a, 'b> {
++    cx: &'a SelectCx<'b>,
++    body: &'a Body,
++    numbers: BTreeMap<Expression, u32>,
++}
++
++impl Indices<'_, '_> {
++    fn inst(&self, v: Value) -> Option<&Inst> {
++        match v {
++            Value::Inst(i) => self.body.insts.get(i),
++            _ => None,
++        }
++    }
++
++    fn bits(&self, v: Value) -> Option<u32> {
++        let module = &self.cx.entry.module;
++        match module.types().get(module.value_ty(self.cx.entry.func, v)?)? {
++            Type::Int(bits) => Some(u32::from(*bits)),
++            _ => None,
++        }
++    }
++
++    /// The number of `v`: the same for two values the same operations make from the same values.
++    fn number(&mut self, v: Value, depth: u32) -> u32 {
++        let made = self.inst(v).filter(|_| depth > 0).map(|i| (i.ty, &i.kind));
++        let expression = match made {
++            Some((_, &InstKind::BinOp { op, flags, a, b, .. })) => {
++                let a = self.number(a, depth - 1);
++                let b = self.number(b, depth - 1);
++                let flags = [IntFlags::NUW, IntFlags::NSW, IntFlags::EXACT, IntFlags::DISJOINT]
++                    .iter()
++                    .fold(0, |bits, f| bits << 1 | u8::from(flags.contains(*f)));
++                Expression::Binary(op, flags, a, b)
++            }
++            Some((ty, &InstKind::Cast { op, v: x })) => {
++                Expression::Cast(op, ty, self.number(x, depth - 1))
++            }
++            _ => Expression::Value(v),
++        };
++        let next = self.numbers.len() as u32;
++        *self.numbers.entry(expression).or_insert(next)
++    }
++
++    /// `v`, extended by `e`, as another value's extension plus a constant, wrapping at 64 bits:
++    /// the constants of an `add` that cannot wrap in `v`'s width under `e`, and of an `or` with
++    /// bits the other operand cannot have set.
++    fn split(&mut self, v: Value, e: Extension, depth: u32) -> (Extension, u32, u64) {
++        let module = &self.cx.entry.module;
++        let found = match self.inst(v).map(|i| &i.kind) {
++            _ if depth == 0 || matches!(e, Extension::Other(_)) => None,
++            Some(&InstKind::BinOp { op, flags, a, b, .. }) => {
++                let (a, k) = match module.int(a) {
++                    Some(_) => (b, a),
++                    None => (a, b),
++                };
++                let constant = match e {
++                    Extension::Unsigned => module.int(k),
++                    _ => module.signed_int(k).map(|k| k as u64),
++                };
++                let kept = match op {
++                    IntOp::Add => match e {
++                        Extension::Full => true,
++                        Extension::Signed => flags.contains(IntFlags::NSW),
++                        _ => flags.contains(IntFlags::NUW),
++                    },
++                    // Bits none of which `a` can have set carry nothing; under a sign extension
++                    // they must also leave the sign.
++                    IntOp::Or => module.int(k).is_some_and(|bits| {
++                        let zeros = low_zeros(self.cx.entry, a, DEPTH, 64);
++                        bits.checked_shr(u32::from(zeros)).unwrap_or(0) == 0
++                            && (e != Extension::Signed
++                                || module.signed_int(k).is_some_and(|k| k >= 0))
++                    }),
++                    _ => false,
++                };
++                constant.filter(|_| kept).map(|k| (a, e, k))
++            }
++            Some(&InstKind::Cast { op, v: x })
++                if e == Extension::Full && self.bits(x) == Some(32) =>
++            {
++                match op {
++                    CastOp::SExt => Some((x, Extension::Signed, 0)),
++                    CastOp::ZExt => Some((x, Extension::Unsigned, 0)),
++                    _ => None,
++                }
++            }
++            _ => None,
++        };
++        match found {
++            Some((x, e, k)) => {
++                let (e, n, more) = self.split(x, e, depth - 1);
++                (e, n, more.wrapping_add(k))
++            }
++            None => (e, self.number(v, DEPTH), 0),
++        }
++    }
++
++    /// The term of an address that adds `stride * v`, `v` of form `form`, and the bytes it adds
++    /// apart.
++    fn term(&mut self, v: ValueId, stride: u64, form: IndexForm) -> (Term, u64) {
++        let value = self.cx.values.value(v);
++        let e = match (form, value.and_then(|v| self.bits(v))) {
++            (IndexForm::Word, Some(32)) => Extension::Signed,
++            (IndexForm::WordZero, Some(32)) => Extension::Unsigned,
++            (IndexForm::Wide, Some(64)) => Extension::Full,
++            _ => Extension::Other(form),
++        };
++        match value {
++            Some(value) => {
++                let (e, n, k) = self.split(value, e, DEPTH);
++                ((e, n, stride), k.wrapping_mul(stride))
++            }
++            // Not an AIR value: a number of its own, past every expression's.
++            None => ((e, u32::MAX - v.index() as u32, stride), 0),
++        }
++    }
++}
++
++/// Whether `inst` may write memory another load reads, or order one: every instruction but those
++/// known not to, so one of an unknown kind does. A store to thread or threadgroup memory writes
++/// no buffer.
++fn may_write(cx: &SelectCx<'_>, inst: &Inst) -> bool {
++    let module = &cx.entry.module;
++    let space = |v: Value| match module.types().get(module.value_ty(cx.entry.func, v)?)? {
++        Type::Ptr { space } => Some(*space),
++        _ => None,
++    };
++    match &inst.kind {
++        InstKind::Load {
++            volatile, atomic, ..
++        } => *volatile || atomic.is_some(),
++        InstKind::Store {
++            ptr,
++            volatile,
++            atomic,
++            ..
++        } => {
++            let private = matches!(
++                space(*ptr),
++                Some(AddrSpace::Thread | AddrSpace::Threadgroup)
++            );
++            *volatile || atomic.is_some() || !private
++        }
++        InstKind::Call(call) => {
++            // A routine that takes a pointer may write through it.
++            let pointers = || call.args.iter().any(|a| space(*a).is_some());
++            match call.callee {
++                Callee::Air { op, .. } => match op {
++                    AirIntrinsic::Math(_)
++                    | AirIntrinsic::Convert(_)
++                    | AirIntrinsic::Pack(_)
++                    | AirIntrinsic::Interleave(_)
++                    | AirIntrinsic::Derivative(_)
++                    | AirIntrinsic::BoolReduce(_)
++                    | AirIntrinsic::PackedNumbers(_)
++                    | AirIntrinsic::OpenClMath(_)
++                    | AirIntrinsic::Shuffle(_) => pointers(),
++                    AirIntrinsic::Sampler(_) => false,
++                    AirIntrinsic::Texture(t) => !matches!(
++                        t.op,
++                        TexOp::Sample { .. }
++                            | TexOp::SampleGrad { .. }
++                            | TexOp::Gather { .. }
++                            | TexOp::Read
++                            | TexOp::Query(_)
++                            | TexOp::IsNull
++                            | TexOp::GetNull
++                            | TexOp::CalculateLod { .. }
++                    ),
++                    _ => true,
++                },
++                Callee::Llvm { op, .. } => {
++                    let arithmetic = matches!(
++                        op,
++                        LlvmIntrinsic::Float { .. }
++                            | LlvmIntrinsic::Int { .. }
++                            | LlvmIntrinsic::Abs { .. }
++                    );
++                    !arithmetic || pointers()
++                }
++                _ => true,
++            }
++        }
++        InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } | InstKind::Fence(_) => true,
++        _ => false,
++    }
++}
++
+ /// Neighbouring units of one base read from one pointer.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Group {
+@@ -123,8 +354,14 @@ impl Joined {
+     }
+ }
+ 
+-/// The slot load `a` reaches and its byte offset there, where it may join a group.
+-fn joinable(cx: &SelectCx<'_>, plan: &AccessPlan, a: &Access) -> Option<(usize, u32)> {
++/// The base of the slot load `a`, of the block's stretch `stretch`, reaches and its byte offset
++/// there, where it may join a group.
++fn joinable(
++    cx: &SelectCx<'_>,
++    plan: &AccessPlan,
++    a: &Access,
++    stretch: u32,
++) -> Option<(Base, u32)> {
+     let [t] = a.targets.as_slice() else {
+         return None;
+     };
+@@ -132,8 +369,9 @@ fn joinable(cx: &SelectCx<'_>, plan: &AccessPlan, a: &Access) -> Option<(usize,
+         plan.slots.get(t.slot).copied().flatten(),
+         Some(SlotLowering::Psb { .. })
+     ) && plan.aligned.get(&t.slot).is_some_and(|held| *held >= 4);
++    let unwritten = plan.unwritten.contains(&t.slot);
+     if !addressed
+-        || !plan.unwritten.contains(&t.slot)
++        || (!unwritten && plan.ordered.contains(&t.slot))
+         || a.volatile
+         || a.speculative
+         || a.blob
+@@ -144,20 +382,27 @@ fn joinable(cx: &SelectCx<'_>, plan: &AccessPlan, a: &Access) -> Option<(usize,
+     }
+     let at = cx.memory.offset(cx.values.value(a.ptr)?)?.exact()?;
+     let at = u32::try_from(at).ok().filter(|at| *at < 1 << 30)?;
+-    Some((t.slot, at))
++    let stretch = if unwritten { 0 } else { stretch };
++    Some((Base::Slot(t.slot, stretch), at))
+ }
+ 
+-/// The address load `a` through a wide pointer shares with others, a value and the indices added to
+-/// it, in the order of their values, and its byte offset from there, where it may join a group.
++/// The address wide pointers share: a value, the indices added to it in order, and the stretch of
++/// their loads where they may be written, 0 where nothing writes them.
++type Shared = (ValueId, Vec<Term>, u32);
++
++/// The address load `a` through a wide pointer, of the block's stretch `stretch`, shares with
++/// others and its byte offset from there, where it may join a group.
+ fn through(
+     strategy: &[Option<Strategy>],
++    indices: &mut Indices<'_, '_>,
+     a: &WideAccess,
++    stretch: u32,
+     m: &mut Meter,
+-) -> Result<Option<((ValueId, WideGepTerms), u32)>, Error> {
+-    if !a.unwritten() || a.leaf.path == Path::Bytes {
++) -> Result<Option<(Shared, u32)>, Error> {
++    if a.volatile || a.coherence.is_some() || a.leaf.path == Path::Bytes {
+         return Ok(None);
+     }
+-    let (mut root, mut offset, mut terms) = (a.ptr, 0u64, WideGepTerms::new());
++    let (mut root, mut offset, mut terms) = (a.ptr, 0u64, Vec::new());
+     for _ in 0..STEPS {
+         m.tick(1)?;
+         let made = strategy.get(root.index()).and_then(Option::as_ref);
+@@ -171,7 +416,11 @@ fn through(
+             })) => {
+                 m.tick(more.len() as u32)?;
+                 offset = offset.wrapping_add(*konst);
+-                terms.extend_from_slice(more);
++                for &(v, stride, form) in more {
++                    let (term, apart) = indices.term(v, stride, form);
++                    offset = offset.wrapping_add(apart);
++                    terms.push(term);
++                }
+                 root = *base;
+             }
+             Some(AccessStrategy::Dynamic(DynStrategy::Copy { of })) => root = *of,
+@@ -182,7 +431,10 @@ fn through(
+     let at = u32::try_from(offset).ok().filter(|at| *at < 1 << 30);
+     // A load of whole words lies at a multiple of 4, and so does the base where its offset is one.
+     let whole = a.leaf.path == Path::OneWord || offset.is_multiple_of(4);
+-    Ok(at.filter(|_| whole).map(|at| ((root, terms), at)))
++    let stretch = if a.unwritten() { 0 } else { stretch };
++    Ok(at
++        .filter(|_| whole)
++        .map(|at| ((root, terms, stretch), at)))
+ }
+ 
+ /// The groups of `body`'s loads (the module doc's), once every slot has its form.
+@@ -195,46 +447,65 @@ pub fn plan(
+     let access = &cx.families.access;
+     let mut out = Joined::default();
+     let mut pointers = 0;
++    let mut indices = Indices {
++        cx,
++        body,
++        numbers: BTreeMap::new(),
++    };
+     for (_, block) in body.blocks.iter() {
+         // Each load: its base, its byte offset and its words.
+         let mut loads: Vec<(InstId, Base, u32, u32)> = Vec::new();
+         // Each load of a part of a word but its last byte.
+         let mut parts: Vec<(InstId, Base, u32)> = Vec::new();
+-        let mut shared: BTreeMap<(ValueId, WideGepTerms), usize> = BTreeMap::new();
++        let mut shared: BTreeMap<Shared, usize> = BTreeMap::new();
+         // The pointers' bases a load of whole words says are multiples of 4, as every slot's is.
+         let mut held: BTreeSet<usize> = BTreeSet::new();
++        // The stretch of the block the loop is in, from 1.
++        let mut stretch = 1;
+         for id in block.inst_ids() {
+             m.tick(1)?;
++            if body.insts.get(id).is_none_or(|i| may_write(cx, i)) {
++                stretch += 1;
++            }
+             let selected = (cx.values.inst(id)).and_then(|v| strategy.get(v.index())?.as_ref());
+-            let (base, at, leaf) = match selected.and_then(Strategy::access) {
+-                Some(AccessStrategy::Load(a)) => {
+-                    let Some((slot, at)) = joinable(cx, access, a) else {
+-                        continue;
+-                    };
+-                    (Base::Slot(slot), at, &a.leaf)
++            let (slot, wide) = match selected.and_then(Strategy::access) {
++                Some(AccessStrategy::Load(a)) => (Some(a), None),
++                Some(AccessStrategy::Dynamic(DynStrategy::Load(a))) => (None, Some(a)),
++                Some(AccessStrategy::Dynamic(DynStrategy::LoadPointer(Source::Static(a)))) => {
++                    (Some(a), None)
+                 }
+-                Some(AccessStrategy::Dynamic(DynStrategy::Load(a))) => {
+-                    let Some((address, at)) = through(strategy, a, m)? else {
+-                        continue;
+-                    };
+-                    let n = *shared.entry(address).or_insert_with(|| {
+-                        pointers += 1;
+-                        pointers
+-                    });
+-                    if a.leaf.path != Path::OneWord {
+-                        held.insert(n);
+-                    }
+-                    (Base::Pointer(n), at, &a.leaf)
++                Some(AccessStrategy::Dynamic(DynStrategy::LoadPointer(Source::Wide(a)))) => {
++                    (None, Some(a))
+                 }
+                 _ => continue,
+             };
++            let (base, at, leaf) = if let Some(a) = slot {
++                let Some((base, at)) = joinable(cx, access, a, stretch) else {
++                    continue;
++                };
++                (base, at, &a.leaf)
++            } else if let Some(a) = wide {
++                let Some((address, at)) = through(strategy, &mut indices, a, stretch, m)? else {
++                    continue;
++                };
++                let n = *shared.entry(address).or_insert_with(|| {
++                    pointers += 1;
++                    pointers
++                });
++                if a.leaf.path != Path::OneWord {
++                    held.insert(n);
++                }
++                (Base::Pointer(n), at, &a.leaf)
++            } else {
++                continue;
++            };
+             match leaf.path == Path::OneWord && !(at + leaf.bytes).is_multiple_of(4) {
+                 true => parts.push((id, base, at)),
+                 false => loads.push((id, base, at, leaf.words())),
+             }
+         }
+         let whole = |base: &Base| match base {
+-            Base::Slot(_) => true,
++            Base::Slot(..) => true,
+             Base::Pointer(n) => held.contains(n),
+         };
+         loads.retain(|(_, base, ..)| whole(base));
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+index 2e5f7c1..6ca2ac2 100644
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -22,8 +22,9 @@
+ //! nothing between them that touches memory, are emitted together where the last stands
+ //! ([`quad`]): one 16-byte store where each invocation finds their address a multiple of 16 and the
+ //! 16 bytes inside the slot, else the four. Loads of one block at neighbouring constant offsets of
+-//! a slot nothing writes, reached by its device address, are read from one pointer, and so are those
+-//! at neighbouring offsets of one loaded `constant` pointer ([`joined`]).
++//! a slot reached by its device address are read from one pointer, and so are those at
++//! neighbouring offsets of one loaded pointer; where the memory may be written, only loads with
++//! nothing between them that writes or orders memory ([`joined`]).
+ //!
+ //! **Slots** ([`finish_slots`]). A kernel's slot that its device binds
+ //! (`DeviceProfile::binds_kernel_buffers`) and that only its own typed accesses reach is a storage
+diff --git a/crates/metal2vulkan/src/tests/engine_access_size.rs b/crates/metal2vulkan/src/tests/engine_access_size.rs
+index 3ff3e0e..e51cd44 100644
+--- a/crates/metal2vulkan/src/tests/engine_access_size.rs
++++ b/crates/metal2vulkan/src/tests/engine_access_size.rs
+@@ -39,9 +39,10 @@ struct Shape {
+     bound: u64,
+ }
+ 
+-/// The `i64` index `%te + j` as `%i{j}`.
++/// The `i64` index `%te + 64 j` as `%i{j}`: two accesses too far apart to be joined
++/// (`lower::access::joined`).
+ fn index(j: u32) -> String {
+-    format!("  %i{j} = add i64 %te, {j}\n")
++    format!("  %i{j} = add i64 %te, {}\n", 64 * j)
+ }
+ 
+ fn wide_load(ty: &str, align: u32, j: u32) -> String {
+diff --git a/crates/metal2vulkan/src/tests/engine_identity_pointers.rs b/crates/metal2vulkan/src/tests/engine_identity_pointers.rs
+index 9e5e0b5..1af5a7a 100644
+--- a/crates/metal2vulkan/src/tests/engine_identity_pointers.rs
++++ b/crates/metal2vulkan/src/tests/engine_identity_pointers.rs
+@@ -752,21 +752,21 @@ declare void @llvm.memcpy.p1.p2.i64(ptr addrspace(1), ptr addrspace(2), i64, i1)
+ 
+ /// The ways [`constant_loads_kernel`] loads `%x`: whether it is an element of the `device`
+ /// buffer, and how many of the kernel's device-address loads go through a `NonWritable` place and
+-/// how many through a writable one. The two pointers' own loads, of a `constant` slot, are
+-/// `NonWritable` (the third way uses `%d` alone, so `%c`'s load is not emitted), and `%y`'s,
++/// how many through a writable one. The two pointers' own load, of a `constant` slot, is
++/// `NonWritable` and reads both at once (`lower::access::joined`), and `%y`'s,
+ /// through a `device` pointer, is writable.
+ const CONSTANT_LOADS: [(&str, &str, bool, (usize, usize)); 6] = [
+     (
+         "a load",
+         "  %x = load i32, ptr addrspace(2) %cp, align 4\n  store i32 %x, ptr addrspace(1) %o, align 4\n",
+         false,
+-        (3, 1),
++        (2, 1),
+     ),
+     (
+         "a copy",
+         "  call void @llvm.memcpy.p1.p2.i64(ptr addrspace(1) align 4 %o, ptr addrspace(2) align 4 %cp, i64 4, i1 false)\n",
+         false,
+-        (3, 1),
++        (2, 1),
+     ),
+     (
+         "a load through a constant pointer made of a device one's address",
+@@ -778,19 +778,19 @@ const CONSTANT_LOADS: [(&str, &str, bool, (usize, usize)); 6] = [
+         "a load through a device pointer made of a constant one's address",
+         "  %a = ptrtoint ptr addrspace(2) %cp to i64\n  %q = inttoptr i64 %a to ptr addrspace(1)\n  %x = load i32, ptr addrspace(1) %q, align 4\n  store i32 %x, ptr addrspace(1) %o, align 4\n",
+         false,
+-        (2, 2),
++        (1, 2),
+     ),
+     (
+         "a volatile load",
+         "  %x = load volatile i32, ptr addrspace(2) %cp, align 4\n  store i32 %x, ptr addrspace(1) %o, align 4\n",
+         false,
+-        (2, 2),
++        (1, 2),
+     ),
+     (
+         "a coherent load",
+         "  %x = call i32 @air.load.device_coherent.i32.p2i32(ptr addrspace(2) %cp)\n  store i32 %x, ptr addrspace(1) %o, align 4\n",
+         false,
+-        (2, 2),
++        (1, 2),
+     ),
+ ];
+ 
+diff --git a/crates/metal2vulkan/src/tests/engine_joined_loads.rs b/crates/metal2vulkan/src/tests/engine_joined_loads.rs
+new file mode 100644
+index 0000000..7522bc9
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_joined_loads.rs
+@@ -0,0 +1,445 @@
++//! Joined loads (`access::joined`) end to end: loads through `device` pointers and of written
++//! slots read from one pointer, and only within a stretch of the block that writes and orders
++//! nothing. Every module passes L3 and runs on the CPU interpreter, which traps a read past an
++//! allocation's end, so a group that reads a byte its loads do not is a failure.
++
++use super::engine_pointer_memory::{assemble, kernel};
++
++use crate::budget::SPIRV_WORDS;
++use crate::device::profile::DeviceProfile;
++use crate::library::FunctionConstantValues;
++use crate::lower::select::{LowerInputs, Plan};
++use crate::pipeline::compile::{compile_bitcode, EntryRef};
++use crate::pipeline::interface::PushLoc;
++use crate::pipeline::sym::PushField;
++use crate::pipeline::testing::{
++    buffer_slot, le_bytes, le_words, link_and_validate, meter, profile_without, typed_module_with,
++};
++use crate::spirv::interp::{run, Buffer, Config, Order, Resources};
++use crate::spirv::ir::{Inst, StorageClass, Type, TypedModule};
++
++use super::engine_word_phases::{bounds_word, slot_word};
++
++/// The zero range: 64 bytes of zeros.
++const ZERO: u64 = 0x7_0000_0000;
++/// The allocation a loaded pointer names.
++const DATA: u64 = 0x0000_0003_0000_0000;
++
++const fn slot_guest(i: u64) -> u64 {
++    0x0000_0001_0000_0000 + i * 0x1_0000
++}
++
++fn profile() -> DeviceProfile {
++    profile_without("amd-rdna2-apu-radv", &[]).expect("profile")
++}
++
++fn checked(body: &str, decls: &str) -> (Plan, TypedModule) {
++    let bc = assemble(&kernel("joins", 2, body, decls));
++    let p = profile();
++    let inputs = LowerInputs::new();
++    let a = compile_bitcode(
++        &bc,
++        EntryRef::Name("joins"),
++        &FunctionConstantValues::defaults(),
++        &p,
++        &inputs,
++        &mut meter(),
++        SPIRV_WORDS,
++    )
++    .unwrap_or_else(|e| panic!("{e}"));
++    link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));
++    typed_module_with(&bc, "joins", &p, &inputs).expect("module")
++}
++
++/// `b0`'s first pointer names `data` (or is `pointer` where given), `b1` takes `words` words of
++/// results: those words after a run in both scheduling orders.
++fn results(plan: &Plan, m: &TypedModule, data: &[u8], pointer: Option<u64>, words: u32) -> Vec<u32> {
++    let mut b0 = vec![0u8; 32];
++    b0[..8].copy_from_slice(&pointer.unwrap_or(DATA).to_le_bytes());
++    let slots = [b0, vec![0u8; 4 * words as usize]];
++    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
++    for f in &plan.push.fields {
++        let PushLoc::Push { offset } = f.loc else {
++            panic!("{:?} spilled", f.field);
++        };
++        let bytes = match f.field {
++            PushField::SlotBindOffset(_) | PushField::DispatchRegion => vec![0; f.size as usize],
++            PushField::SlotGuestBase(s) => slot_word(slot_guest(u64::from(s.index)))
++                .to_le_bytes()
++                .to_vec(),
++            PushField::SlotBounds(s) => bounds_word(slots[s.index as usize].len(), 0).to_vec(),
++            PushField::ZeroAddress => ZERO.to_le_bytes().to_vec(),
++            other => panic!("unexpected push field {other:?}"),
++        };
++        push[offset as usize..offset as usize + bytes.len()].copy_from_slice(&bytes);
++    }
++    let mut buffers: Vec<Buffer> = (slots.iter().enumerate())
++        .map(|(i, b)| Buffer {
++            slot: Some(buffer_slot(i as u32)),
++            address: Some(slot_guest(i as u64)),
++            bytes: b.clone(),
++        })
++        .collect();
++    for (address, bytes) in [(DATA, data.to_vec()), (ZERO, vec![0; 64])] {
++        buffers.push(Buffer {
++            slot: None,
++            address: Some(address),
++            bytes,
++        });
++    }
++    let spec = crate::pipeline::threadgroup_constants([1, 1, 1])
++        .into_iter()
++        .collect();
++    let res = Resources {
++        buffers,
++        push,
++        spec,
++    };
++    let mut out = [Order::Forward, Order::Reverse].map(|order| {
++        let cfg = Config {
++            order,
++            ..Config::default()
++        };
++        let buffers = run(m, &cfg, res.clone())
++            .unwrap_or_else(|e| panic!("{order:?}: {e}"))
++            .buffers;
++        le_words(&buffers[1])
++    });
++    assert_eq!(out[0], out[1]);
++    std::mem::take(&mut out[0])
++}
++
++/// The `OpLoad`s through `PhysicalStorageBuffer` pointers of `m`.
++fn loads(m: &TypedModule) -> usize {
++    m.blocks()
++        .iter()
++        .flat_map(|b| &b.insts)
++        .filter(|n| match &n.inst {
++            Inst::Load { ptr, .. } => matches!(
++                m.value(*ptr).and_then(|d| m.types().get(d.ty)),
++                Ok(Type::Pointer {
++                    class: StorageClass::PhysicalStorageBuffer,
++                    ..
++                })
++            ),
++            _ => false,
++        })
++        .count()
++}
++
++/// `n` words of data, word `i` being `100 + i`.
++fn data(n: u32) -> Vec<u8> {
++    le_bytes(&(0..n).map(|i| 100 + i).collect::<Vec<_>>())
++}
++
++const P: &str = "  %p = load ptr addrspace(1), ptr addrspace(1) %b0, align 8\n";
++
++/// `%{name} = load i32` of word `at` of `%p`.
++fn load(name: &str, at: u32) -> String {
++    format!(
++        "  %{name}p = getelementptr inbounds i32, ptr addrspace(1) %p, i64 {at}\n  \
++         %{name} = load i32, ptr addrspace(1) %{name}p, align 4\n"
++    )
++}
++
++/// `store` of `%{name}` to word `at` of the results.
++fn store(name: &str, at: u32) -> String {
++    format!(
++        "  %{name}o = getelementptr inbounds i32, ptr addrspace(1) %b1, i64 {at}\n  \
++         store i32 %{name}, ptr addrspace(1) %{name}o, align 4\n"
++    )
++}
++
++/// Eight words of a `device` pointer, loaded one at a time, are two loads of one unit each (and
++/// the pointer's own).
++#[test]
++fn loads_through_a_device_pointer_join() {
++    let mut body = P.to_owned();
++    for i in 0..8 {
++        body += &load(&format!("v{i}"), i);
++    }
++    for i in 0..8 {
++        body += &store(&format!("v{i}"), i);
++    }
++    let (plan, m) = checked(&body, "");
++    assert_eq!(loads(&m), 2);
++    let want: Vec<u32> = (100..108).collect();
++    assert_eq!(results(&plan, &m, &data(8), None, 8), want);
++}
++
++/// A group reads no byte after its last word: the allocation ends there.
++#[test]
++fn a_group_near_a_buffers_end_reads_no_further() {
++    for n in [2, 3, 5, 6, 7] {
++        let mut body = P.to_owned();
++        for i in 0..n {
++            body += &load(&format!("v{i}"), i);
++        }
++        for i in 0..n {
++            body += &store(&format!("v{i}"), i);
++        }
++        let (plan, m) = checked(&body, "");
++        let want: Vec<u32> = (100..100 + n).collect();
++        assert_eq!(results(&plan, &m, &data(n), None, n), want, "{n}");
++    }
++}
++
++/// Under the null floor the group reads zeros, as each load alone does.
++#[test]
++fn null_and_small_addresses_read_zeros() {
++    let mut body = P.to_owned();
++    for (i, at) in [0, 1, 5, 9].into_iter().enumerate() {
++        body += &load(&format!("v{i}"), at);
++        body += &store(&format!("v{i}"), i as u32);
++    }
++    let (plan, m) = checked(&body, "");
++    for pointer in [0, 16, 0x100, 0xff00] {
++        assert_eq!(
++            results(&plan, &m, &data(16), Some(pointer), 4),
++            [0; 4],
++            "{pointer:#x}"
++        );
++    }
++}
++
++/// What writes or orders memory between two loads keeps them apart, and the second load reads
++/// what was written.
++#[test]
++fn a_write_or_an_order_between_two_loads_keeps_them_apart() {
++    let q = "  %q = getelementptr inbounds i32, ptr addrspace(1) %p, i64 1\n";
++    let cases = [
++        ("a store", "  store i32 7, ptr addrspace(1) %q, align 4\n", "", 7),
++        (
++            "an atomic",
++            "  %old = atomicrmw add ptr addrspace(1) %q, i32 1 monotonic, align 4\n",
++            "",
++            102,
++        ),
++        (
++            "a barrier",
++            "  call void @air.wg.barrier(i32 1, i32 1)\n",
++            "declare void @air.wg.barrier(i32, i32) convergent\n",
++            101,
++        ),
++        (
++            "a fill",
++            "  call void @llvm.memset.p1.i64(ptr addrspace(1) align 4 %q, i8 0, i64 4, i1 false)\n",
++            "declare void @llvm.memset.p1.i64(ptr addrspace(1), i8, i64, i1)\n",
++            0,
++        ),
++        (
++            "a volatile load",
++            "  %w = load volatile i32, ptr addrspace(1) %q, align 4\n",
++            "",
++            101,
++        ),
++        (
++            "another block",
++            "  br label %next\nnext:\n",
++            "",
++            101,
++        ),
++    ];
++    for (what, between, decls, second) in cases {
++        let body = format!(
++            "{P}{q}{}{between}{}{}{}",
++            load("a", 0),
++            load("b", 1),
++            store("a", 0),
++            store("b", 1)
++        );
++        let (plan, m) = checked(&body, decls);
++        assert_eq!(results(&plan, &m, &data(4), None, 2), [100, second], "{what}");
++        let volatile = usize::from(what == "a volatile load");
++        assert_eq!(loads(&m), 2 + volatile, "{what}");
++    }
++}
++
++/// A store to thread memory and a function of values alone write no buffer.
++#[test]
++fn private_stores_and_arithmetic_keep_the_loads_together() {
++    let between = "  %slot = alloca i32, align 4\n  store i32 %a, ptr %slot, align 4\n  \
++                   %f = call float @air.fract.f32(float 1.5)\n";
++    let body = format!(
++        "{P}{}{between}{}{}{}",
++        load("a", 0),
++        load("b", 1),
++        store("a", 0),
++        store("b", 1)
++    );
++    let (plan, m) = checked(&body, "declare float @air.fract.f32(float)\n");
++    assert_eq!(loads(&m), 1);
++    assert_eq!(results(&plan, &m, &data(2), None, 2), [100, 101]);
++}
++
++/// Volatile and coherent loads never join.
++#[test]
++fn volatile_and_coherent_loads_stay_apart() {
++    for (what, form, decls) in [
++        (
++            "volatile",
++            "  %{n} = load volatile i32, ptr addrspace(1) %{n}p, align 4\n",
++            "",
++        ),
++        (
++            "coherent",
++            "  %{n} = call i32 @air.load.device_coherent.i32.p1i32(ptr addrspace(1) %{n}p)\n",
++            "declare i32 @air.load.device_coherent.i32.p1i32(ptr addrspace(1))\n",
++        ),
++    ] {
++        let mut body = P.to_owned();
++        for (i, n) in ["a", "b"].into_iter().enumerate() {
++            body += &format!("  %{n}p = getelementptr inbounds i32, ptr addrspace(1) %p, i64 {i}\n");
++            body += &form.replace("{n}", n);
++        }
++        body += &(store("a", 0) + &store("b", 1));
++        let (plan, m) = checked(&body, decls);
++        assert_eq!(loads(&m), 2, "{what}");
++        assert_eq!(results(&plan, &m, &data(2), None, 2), [100, 101], "{what}");
++    }
++}
++
++/// Narrow loads at any byte answer their own bytes, joined or not.
++#[test]
++fn narrow_loads_at_any_byte_are_exact() {
++    let mut body = P.to_owned();
++    body += &load("w", 0);
++    body += &load("x", 1);
++    body += &store("w", 0);
++    body += &store("x", 1);
++    let narrow = [(8, "i8"), (9, "i8"), (10, "i16"), (13, "i8"), (15, "i16"), (17, "i8")];
++    for (i, (at, ty)) in narrow.into_iter().enumerate() {
++        body += &format!(
++            "  %n{i}p = getelementptr inbounds i8, ptr addrspace(1) %p, i64 {at}\n  \
++             %n{i}v = load {ty}, ptr addrspace(1) %n{i}p, align 1\n  \
++             %n{i} = zext {ty} %n{i}v to i32\n"
++        );
++        body += &store(&format!("n{i}"), 2 + i as u32);
++    }
++    let (plan, m) = checked(&body, "");
++    let bytes: Vec<u8> = (0..20).collect();
++    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
++    let half = |at: usize| u32::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
++    let want = vec![
++        word(0),
++        word(4),
++        8,
++        9,
++        half(10),
++        13,
++        half(15),
++        17,
++    ];
++    assert_eq!(results(&plan, &m, &bytes, None, 8), want);
++}
++
++/// The loads of a body that index `%p` by `%i`, a value of `b0`'s word 2 (3 at the run), as two
++/// indices: whether one load reads both.
++fn indexed(first: &str, second: &str) -> usize {
++    let body = format!(
++        "{P}  %ip = getelementptr inbounds i32, ptr addrspace(1) %b0, i64 2\n  \
++         %i = load i32, ptr addrspace(1) %ip, align 4\n{first}{second}\
++         %as = sext i32 %ai to i64\n  %bs = sext i32 %bi to i64\n  \
++         %ap = getelementptr inbounds i32, ptr addrspace(1) %p, i64 %as\n  \
++         %a = load i32, ptr addrspace(1) %ap, align 4\n  \
++         %bp = getelementptr inbounds i32, ptr addrspace(1) %p, i64 %bs\n  \
++         %b = load i32, ptr addrspace(1) %bp, align 4\n{}{}",
++        store("a", 0),
++        store("b", 1)
++    );
++    let (_, m) = checked(&body, "");
++    loads(&m)
++}
++
++/// A constant added to an index joins where the index's extension keeps the sum.
++#[test]
++fn a_constant_in_an_index_is_an_offset_where_it_cannot_wrap() {
++    let shl = |n: &str| format!("  %{n}x = shl i32 %i, 2\n");
++    let first = shl("a") + "  %ai = add nsw i32 %ax, 0\n";
++    let second = |how: &str| shl("b") + &format!("  %bi = {how} i32 %bx, 1\n");
++    assert_eq!(indexed(&first, &second("or")), 1, "or");
++    assert_eq!(indexed(&first, &second("add nsw")), 1, "nsw");
++    assert_eq!(indexed(&first, &second("add")), 2, "no flag");
++}
++
++/// Stored pointers of one table join as data does.
++#[test]
++fn stored_pointers_join() {
++    let body = format!(
++        "{P}  %t0 = load ptr addrspace(1), ptr addrspace(1) %p, align 8\n  \
++         %t1p = getelementptr inbounds i8, ptr addrspace(1) %p, i64 8\n  \
++         %t1 = load ptr addrspace(1), ptr addrspace(1) %t1p, align 8\n  \
++         %a = load i32, ptr addrspace(1) %t0, align 4\n  \
++         %b = load i32, ptr addrspace(1) %t1, align 4\n{}{}",
++        store("a", 0),
++        store("b", 1)
++    );
++    let (plan, m) = checked(&body, "");
++    // The table's two pointers at once, and what they name.
++    assert_eq!(loads(&m), 3);
++    let mut table = le_bytes(&[0; 8]);
++    table[..8].copy_from_slice(&(DATA + 16).to_le_bytes());
++    table[8..16].copy_from_slice(&(DATA + 20).to_le_bytes());
++    table[16..24].copy_from_slice(&le_bytes(&[41, 42]));
++    assert_eq!(results(&plan, &m, &table, None, 2), [41, 42]);
++}
++
++/// Loads of a written slot join within a stretch and not across a store to it.
++#[test]
++fn loads_of_a_written_slot_join_within_a_stretch() {
++    let slot = |n: &str, at: u32| {
++        format!(
++            "  %{n}p = getelementptr inbounds i32, ptr addrspace(1) %b1, i64 {at}\n  \
++             %{n} = load i32, ptr addrspace(1) %{n}p, align 4\n"
++        )
++    };
++    let body = format!(
++        "{}{}  store i32 9, ptr addrspace(1) %ap, align 4\n{}{}{}{}",
++        slot("a", 0),
++        slot("b", 1),
++        slot("c", 0),
++        slot("d", 1),
++        store("c", 2),
++        store("d", 3),
++    );
++    let (plan, m) = checked(&body, "");
++    assert_eq!(results(&plan, &m, &data(1), None, 4), [9, 0, 9, 0]);
++}
++
++/// A texture write between two loads keeps them apart.
++#[test]
++fn a_texture_write_between_two_loads_keeps_them_apart() {
++    let body = format!(
++        "{P}{}  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %tex, <2 x i32> zeroinitializer, \
++         <4 x float> zeroinitializer, i32 0, i32 2)\n{}{}{}",
++        load("a", 0),
++        load("b", 1),
++        store("a", 0),
++        store("b", 1)
++    );
++    for (write, want) in [(true, 2), (false, 1)] {
++        let body = match write {
++            true => body.clone(),
++            false => body
++                .lines()
++                .filter(|l| !l.contains("@air.write"))
++                .map(|l| format!("{l}\n"))
++                .collect(),
++        };
++        let text = format!(
++            "define void @joins(ptr addrspace(1) noundef %b0, ptr addrspace(1) noundef %b1, \
++             ptr addrspace(1) %tex) {{\nentry:\n{body}  ret void\n}}\n\n\
++             declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)\n\n\
++             !air.kernel = !{{!0}}\n!air.version = !{{!90}}\n!air.language_version = !{{!91}}\n\
++             !0 = !{{ptr @joins, !1, !2}}\n!1 = !{{}}\n!2 = !{{!10, !11, !12}}\n\
++             !10 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"b0\"}}\n\
++             !11 = !{{i32 1, !\"air.buffer\", !\"air.location_index\", i32 1, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"b1\"}}\n\
++             !12 = !{{i32 2, !\"air.texture\", !\"air.location_index\", i32 0, i32 1, !\"air.write\", !\"air.arg_type_name\", !\"texture2d<float, write>\", !\"air.arg_name\", !\"tex\"}}\n\
++             !90 = !{{i32 2, i32 8, i32 0}}\n!91 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n"
++        );
++        let bc = assemble(&text);
++        let (_, m) = typed_module_with(&bc, "joins", &profile(), &LowerInputs::new())
++            .expect("module");
++        assert_eq!(loads(&m), want, "write {write}");
++    }
++}
+diff --git a/crates/metal2vulkan/src/tests/mod.rs b/crates/metal2vulkan/src/tests/mod.rs
+index fb0b90d..ce60e2e 100644
+--- a/crates/metal2vulkan/src/tests/mod.rs
++++ b/crates/metal2vulkan/src/tests/mod.rs
+@@ -116,6 +116,7 @@ mod engine_integer_bounds;
+ mod engine_integer_median3;
+ mod engine_integer_overflow;
+ mod engine_interpolate_flow;
++mod engine_joined_loads;
+ mod engine_kept_addresses;
+ mod engine_kernel_lod;
+ mod engine_kernel_stage_in;

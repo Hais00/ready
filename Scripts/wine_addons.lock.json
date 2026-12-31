@@ -1,0 +1,32 @@
+{
+  "darwinMono": {
+    "version": "11.3.0",
+    "url": "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-11.3.0/wine-mono-11.3.0-arm64.tar.xz",
+    "sha256": "227cbeef943c71d9bbcbd9d00ea026decbc4ecfb758346f13d2a34a7fd8ecfcf",
+    "size": 42809104,
+    "source": "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-11.3.0/wine-mono-11.3.0-src.tar.xz",
+    "sourceSHA256": "9f4f03285fbeed484980efbb1eba1c19069244aea401d2ff1585e3990782edf7",
+    "license": "Per-component terms in LICENSES/third-party/wine-mono/COPYING",
+    "noticeSHA256": "0265443ffc97c9450dbcf402c2430bf9fe87d7a6c92d5d7684fcecfe749bf75d"
+  },
+  "gecko": {
+    "version": "2.47.4",
+    "source": "https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-src.tar.xz",
+    "license": "MPL-2.0 and the component notices included in the unmodified archive",
+    "noticeSHA256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+    "architectures": {
+      "x86": {
+        "url": "https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz",
+        "mirror": "https://mirrors.nju.edu.cn/winehq/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86.tar.xz",
+        "sha256": "2cfc8d5c948602e21eff8a78613e1826f2d033df9672cace87fed56e8310afb6",
+        "size": 43025064
+      },
+      "x86_64": {
+        "url": "https://dl.winehq.org/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz",
+        "mirror": "https://mirrors.nju.edu.cn/winehq/wine/wine-gecko/2.47.4/wine-gecko-2.47.4-x86_64.tar.xz",
+        "sha256": "fd88fc7e537d058d7a8abf0c1ebc90c574892a466de86706a26d254710a82814",
+        "size": 41935496
+      }
+    }
+  }
+}

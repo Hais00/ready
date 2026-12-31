@@ -1,0 +1,41 @@
+SPDX-License-Identifier: MIT
+FEX, Copyright (c) 2019 Ryan Houdek and FEX contributors
+Zagrios and the Voile-LKD contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810 (branch source/lkd, from Zagrios/voile-lkd)
+https://github.com/Zagrios/FEX.git at cc150725ed463d01cd406384272c7eee31807926 (its fex submodule)
+
+Ready resident 4 KiB variant. Apply from the staged source root.
+Original MIT notices are retained. The linked LKD runtime remains GPL-3.0.
+
+diff --git a/fex/FEXCore/include/FEXCore/Utils/TypeDefines.h b/fex/FEXCore/include/FEXCore/Utils/TypeDefines.h
+index 2012c97..74b5e90 100644
+--- a/fex/FEXCore/include/FEXCore/Utils/TypeDefines.h
++++ b/fex/FEXCore/include/FEXCore/Utils/TypeDefines.h
+@@ -14,12 +14,9 @@ constexpr size_t FEX_PAGE_MASK = ~(FEX_PAGE_SIZE - 1);
+ // code page tracking and of the frontend page-crossing checks). Memory that FEX itself protects or maps on the host
+ // (code buffer guard pages, the thread interrupt fault page, JIT temporary buffers) is governed by the *host* page
+ // size. Apple Silicon macOS uses 16 KiB pages, so mprotect() on a 4 KiB unit fails or protects more than asked.
+-#ifdef __APPLE__
+-constexpr size_t FEX_HOST_PAGE_SIZE = 16384;
+-constexpr size_t FEX_HOST_PAGE_SHIFT = 14;
+-#else
++// Ready builds this private copy only for a provisioned 4 KiB process.
++static_assert(FEX_PAGE_SIZE == 4096);
+ constexpr size_t FEX_HOST_PAGE_SIZE = FEX_PAGE_SIZE;
+ constexpr size_t FEX_HOST_PAGE_SHIFT = FEX_PAGE_SHIFT;
+-#endif
+ constexpr size_t FEX_HOST_PAGE_MASK = ~(FEX_HOST_PAGE_SIZE - 1);
+ } // namespace FEXCore::Utils
+diff --git a/fex/FEXCore/include/FEXCore/fextl/memory_resource.h b/fex/FEXCore/include/FEXCore/fextl/memory_resource.h
+index 686feec..7439d78 100644
+--- a/fex/FEXCore/include/FEXCore/fextl/memory_resource.h
++++ b/fex/FEXCore/include/FEXCore/fextl/memory_resource.h
+@@ -38,6 +38,8 @@ namespace pmr {
+     explicit named_monotonic_page_buffer_resource(const char* Name)
+       : Name {Name} {}
+ 
++    ~named_monotonic_page_buffer_resource() override { release(); }
++
+     void release() noexcept {
+       for (auto& Iter : Buffers) {
+         FEXCore::Allocator::VirtualFree(Iter.Buffer, Iter.BufferSize);

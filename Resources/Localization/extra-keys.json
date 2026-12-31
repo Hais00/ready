@@ -1,0 +1,8 @@
+{
+ "Normale": "Sources/ReadySystemSensors/SystemSensorSampler.swift",
+ "Medio": "Sources/ReadySystemSensors/SystemSensorSampler.swift",
+ "Elevato": "Sources/ReadySystemSensors/SystemSensorSampler.swift",
+ "Critico": "Sources/ReadySystemSensors/SystemSensorSampler.swift",
+ "Critica": "Sources/ReadySystemSensors/SystemSensorSampler.swift",
+ "Attenzione": "Sources/ReadySystemSensors/SystemSensorSampler.swift"
+}

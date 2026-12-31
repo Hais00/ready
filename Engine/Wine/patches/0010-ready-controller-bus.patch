@@ -1,0 +1,2857 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, https://gitlab.winehq.org/wine/wine.git
+Based on revision 42c95e676ec8d00245af5839d39ba330dc6576d0 with patches 0001-0009.
+winebus and hidclass, Copyright 2015-2016 Aric Stewart, 2021 Remi Bernon for CodeWeavers; xinput, see dlls/xinput1_3/main.c
+Report descriptors and layouts are those of the devices, as documented by Linux hid-playstation, dsremap and SDL.
+
+diff --git a/dlls/hidclass.sys/device.c b/dlls/hidclass.sys/device.c
+index 4a28ec0..4b510e6 100644
+--- a/dlls/hidclass.sys/device.c
++++ b/dlls/hidclass.sys/device.c
+@@ -228,33 +228,6 @@ static void hid_device_queue_input( struct phys_device *pdo, HID_XFER_PACKET *pa
+ 
+     TRACE( "pdo %p, packet %p\n", pdo, packet );
+ 
+-    if (IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID ))
+-    {
+-        struct hid_packet *hid;
+-
+-        size = offsetof( struct hid_packet, data[report_len] );
+-        if (!(hid = malloc( size ))) ERR( "Failed to allocate rawinput data!\n" );
+-        else
+-        {
+-            INPUT input = {.type = INPUT_HARDWARE};
+-
+-            input.hi.uMsg = WM_INPUT;
+-            input.hi.wParamH = HIWORD(RIM_INPUT);
+-            input.hi.wParamL = LOWORD(RIM_INPUT);
+-
+-            hid->head.device = pdo->rawinput_handle;
+-            hid->head.usage = MAKELONG(desc->Usage, desc->UsagePage);
+-
+-            hid->head.count = 1;
+-            hid->head.length = report_len;
+-            memcpy( hid->data, packet->reportBuffer, packet->reportBufferLen );
+-            memset( hid->data + packet->reportBufferLen, 0, report_len - packet->reportBufferLen );
+-            NtUserSendHardwareInput( 0, 0, &input, (LPARAM)hid );
+-
+-            free( hid );
+-        }
+-    }
+-
+     if (!(last_report = hid_report_create( packet, report_len )))
+     {
+         ERR( "Failed to allocate hid_report!\n" );
+@@ -292,6 +265,34 @@ static void hid_device_queue_input( struct phys_device *pdo, HID_XFER_PACKET *pa
+     }
+ 
+     hid_report_decref( last_report );
++
++    /* after the reads, which would otherwise wait for this server request */
++    if (IsEqualGUID( pdo->base.class_guid, &GUID_DEVINTERFACE_HID ))
++    {
++        struct hid_packet *hid;
++
++        size = offsetof( struct hid_packet, data[report_len] );
++        if (!(hid = malloc( size ))) ERR( "Failed to allocate rawinput data!\n" );
++        else
++        {
++            INPUT input = {.type = INPUT_HARDWARE};
++
++            input.hi.uMsg = WM_INPUT;
++            input.hi.wParamH = HIWORD(RIM_INPUT);
++            input.hi.wParamL = LOWORD(RIM_INPUT);
++
++            hid->head.device = pdo->rawinput_handle;
++            hid->head.usage = MAKELONG(desc->Usage, desc->UsagePage);
++
++            hid->head.count = 1;
++            hid->head.length = report_len;
++            memcpy( hid->data, packet->reportBuffer, packet->reportBufferLen );
++            memset( hid->data + packet->reportBufferLen, 0, report_len - packet->reportBufferLen );
++            NtUserSendHardwareInput( 0, 0, &input, (LPARAM)hid );
++
++            free( hid );
++        }
++    }
+ }
+ 
+ HIDP_REPORT_IDS *find_report_with_type_and_id( HIDP_DEVICE_DESC *desc, UCHAR collection, BYTE type, BYTE id, BOOL any_id )
+@@ -311,18 +312,107 @@ HIDP_REPORT_IDS *find_report_with_type_and_id( HIDP_DEVICE_DESC *desc, UCHAR col
+     return NULL;
+ }
+ 
++static void handle_input_report( struct func_device *fdo, ULONG_PTR length )
++{
++    HID_XFER_PACKET packet = *fdo->io_packet;
++    HIDP_REPORT_IDS *report;
++
++    if (!packet.reportId) length++;
++    if (!(report = find_report_with_type_and_id( &fdo->device_desc, 0, HidP_Input, packet.reportBuffer[0], FALSE )))
++        ERR( "dropping unknown input id %u\n", packet.reportBuffer[0] );
++    else if (!fdo->poll_interval && length < report->InputLength)
++        ERR( "dropping short report, len %Iu expected %u\n", length, report->InputLength );
++    else if (!report->CollectionNumber || report->CollectionNumber > fdo->child_count)
++        ERR( "dropping report for unknown child %u\n", report->CollectionNumber );
++    else
++    {
++        struct phys_device *pdo = pdo_from_DEVICE_OBJECT( fdo->child_pdos[report->CollectionNumber - 1] );
++        packet.reportId = packet.reportBuffer[0];
++        packet.reportBufferLen = length;
++        hid_device_queue_input( pdo, &packet, !!fdo->poll_interval );
++    }
++}
++
++/* Reads without a thread: the completion routine queues the report on the
++ * thread that delivers it and sends the next read. This saves a thread switch
++ * and the event objects of the loop below for each report. */
++
++enum read_state
++{
++    READ_IDLE,
++    READ_SUBMITTING, /* inside IoCallDriver, or about to be */
++    READ_PENDING,
++    READ_COMPLETED,
++};
++
++static NTSTATUS WINAPI direct_read_completion( DEVICE_OBJECT *device, IRP *irp, void *context );
++
++static void submit_reads( DEVICE_OBJECT *device )
++{
++    struct func_device *fdo = fdo_from_DEVICE_OBJECT( device );
++
++    for (;;)
++    {
++        HID_XFER_PACKET *packet = fdo->io_packet;
++        ULONG offset = packet->reportId ? 0 : 1;
++        IRP *irp;
++
++        InterlockedExchange( &fdo->read_state, READ_SUBMITTING );
++        if (InterlockedOr( &fdo->halted, 0 )) break;
++
++        packet->reportBuffer[0] = packet->reportId;
++        if (!(irp = IoBuildDeviceIoControlRequest( IOCTL_HID_READ_REPORT, device, NULL, 0, packet->reportBuffer + offset,
++                                                   packet->reportBufferLen - offset, TRUE, NULL, NULL ))) break;
++        IoSetCompletionRoutine( irp, direct_read_completion, device, TRUE, TRUE, TRUE );
++        IoCallDriver( device, irp );
++
++        /* when it completed already, stay in this loop instead of recursing */
++        if (InterlockedCompareExchange( &fdo->read_state, READ_PENDING, READ_SUBMITTING ) == READ_SUBMITTING) return;
++    }
++
++    InterlockedExchange( &fdo->read_state, READ_IDLE );
++}
++
++static NTSTATUS WINAPI direct_read_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
++{
++    struct func_device *fdo = fdo_from_DEVICE_OBJECT( (DEVICE_OBJECT *)context );
++
++    if (irp->IoStatus.Status == STATUS_SUCCESS) handle_input_report( fdo, irp->IoStatus.Information );
++    else InterlockedExchange( &fdo->halted, TRUE );
++
++    if (InterlockedExchange( &fdo->read_state, READ_COMPLETED ) == READ_PENDING) submit_reads( context );
++    return STATUS_SUCCESS;
++}
++
++void hid_device_start_reads( DEVICE_OBJECT *device )
++{
++    submit_reads( device );
++}
++
++/* No new read starts after this returns. The last one can still be pending. */
++void hid_device_stop_reads( struct func_device *fdo )
++{
++    LONG state;
++
++    InterlockedExchange( &fdo->halted, TRUE );
++    while ((state = InterlockedOr( &fdo->read_state, 0 )) == READ_SUBMITTING || state == READ_COMPLETED) Sleep( 1 );
++}
++
++void hid_device_wait_reads( struct func_device *fdo )
++{
++    while (InterlockedOr( &fdo->read_state, 0 ) != READ_IDLE) Sleep( 1 );
++}
++
+ DWORD CALLBACK hid_device_thread(void *args)
+ {
+     DEVICE_OBJECT *device = (DEVICE_OBJECT*)args;
+     struct func_device *fdo = fdo_from_DEVICE_OBJECT( device );
+-    HIDP_REPORT_IDS *report;
+     NTSTATUS status;
+ 
+     do
+     {
+         LARGE_INTEGER delay = {.QuadPart = (LONGLONG)fdo->poll_interval * -10000};
+         HID_XFER_PACKET packet = *fdo->io_packet;
+-        BYTE *buffer = packet.reportBuffer;
+         KEVENT *io_event = &fdo->io_event;
+         IO_STATUS_BLOCK *io = &fdo->io;
+ 
+@@ -343,24 +433,7 @@ DWORD CALLBACK hid_device_thread(void *args)
+         }
+         fdo->io_irp = NULL;
+ 
+-        if (io->Status == STATUS_SUCCESS)
+-        {
+-            if (!packet.reportId) io->Information++;
+-            if (!(report = find_report_with_type_and_id( &fdo->device_desc, 0, HidP_Input, buffer[0], FALSE )))
+-                ERR( "dropping unknown input id %u\n", buffer[0] );
+-            else if (!fdo->poll_interval && io->Information < report->InputLength)
+-                ERR( "dropping short report, len %Iu expected %u\n", io->Information, report->InputLength );
+-            else if (!report->CollectionNumber || report->CollectionNumber > fdo->child_count)
+-                ERR( "dropping report for unknown child %u\n", report->CollectionNumber );
+-            else
+-            {
+-                struct phys_device *pdo = pdo_from_DEVICE_OBJECT( fdo->child_pdos[report->CollectionNumber - 1] );
+-                packet.reportId = buffer[0];
+-                packet.reportBuffer = buffer;
+-                packet.reportBufferLen = io->Information;
+-                hid_device_queue_input( pdo, &packet, !!fdo->poll_interval );
+-            }
+-        }
++        if (io->Status == STATUS_SUCCESS) handle_input_report( fdo, io->Information );
+ 
+         status = KeWaitForSingleObject( &fdo->halt_event, Executive, KernelMode, FALSE, &delay );
+     } while (status == STATUS_TIMEOUT);
+@@ -768,6 +841,11 @@ NTSTATUS WINAPI pdo_create( DEVICE_OBJECT *device, IRP *irp )
+     if (!(queue = hid_queue_create())) irp->IoStatus.Status = STATUS_NO_MEMORY;
+     else
+     {
++        /* This is the thread that takes every read request of the programs. A
++         * report waits in the queue until the next one gets here. */
++        if (fdo_from_DEVICE_OBJECT( device )->direct)
++            SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL );
++
+         KeAcquireSpinLock( &pdo->lock, &irql );
+         list_add_tail( &pdo->queues, &queue->entry );
+         KeReleaseSpinLock( &pdo->lock, irql );
+diff --git a/dlls/hidclass.sys/hid.h b/dlls/hidclass.sys/hid.h
+index c594af5..5fe8bd7 100644
+--- a/dlls/hidclass.sys/hid.h
++++ b/dlls/hidclass.sys/hid.h
+@@ -64,8 +64,14 @@ struct func_device
+     KEVENT io_event;
+     IRP *io_irp;
+ 
++    /* The minidriver has every report on a real-time thread: queue it there, see hid_device_start_reads. */
++    BOOL direct;
++    LONG read_state;
++    LONG halted;
++
+     DEVICE_OBJECT **child_pdos;
+     UINT child_count;
++    BOOL children_reported; /* the PnP manager knows them and will remove them */
+ };
+ 
+ struct phys_device
+@@ -139,6 +145,9 @@ HIDP_REPORT_IDS *find_report_with_type_and_id( HIDP_DEVICE_DESC *desc, UCHAR col
+ 
+ /* Internal device functions */
+ DWORD CALLBACK hid_device_thread(void *args);
++void hid_device_start_reads( DEVICE_OBJECT *device );
++void hid_device_stop_reads( struct func_device *fdo );
++void hid_device_wait_reads( struct func_device *fdo );
+ void hid_queue_remove_pending_irps( struct hid_queue *queue );
+ void hid_queue_destroy( struct hid_queue *queue );
+ 
+diff --git a/dlls/hidclass.sys/pnp.c b/dlls/hidclass.sys/pnp.c
+index 9f60d3a..6bbd034 100644
+--- a/dlls/hidclass.sys/pnp.c
++++ b/dlls/hidclass.sys/pnp.c
+@@ -211,6 +211,7 @@ static NTSTATUS initialize_device( minidriver *minidriver, DEVICE_OBJECT *device
+     }
+ 
+     fdo->poll_interval = minidriver->minidriver.DevicesArePolled ? DEFAULT_POLL_INTERVAL : 0;
++    fdo->direct = fdo->attrs.Reserved[0] == HID_WINE_DIRECT_READS && !fdo->poll_interval;
+     KeInitializeEvent( &fdo->halt_event, NotificationEvent, FALSE );
+     return STATUS_SUCCESS;
+ }
+@@ -297,6 +298,12 @@ static NTSTATUS create_device_thread( DEVICE_OBJECT *device )
+     fdo->io_packet->reportBuffer = (BYTE *)(fdo->io_packet + 1);
+     fdo->io_packet->reportBufferLen = input_length;
+ 
++    if (fdo->direct)
++    {
++        hid_device_start_reads( device );
++        return STATUS_SUCCESS;
++    }
++
+     if (!(fdo->thread = CreateThread( NULL, 0, hid_device_thread, device, 0, NULL ))) return STATUS_UNSUCCESSFUL;
+     return STATUS_SUCCESS;
+ }
+@@ -334,6 +341,7 @@ static NTSTATUS fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
+                 devices->Count++;
+             }
+ 
++            fdo->children_reported = TRUE;
+             irp->IoStatus.Information = (ULONG_PTR)devices;
+             irp->IoStatus.Status = STATUS_SUCCESS;
+             IoSkipCurrentIrpStackLocation(irp);
+@@ -348,6 +356,7 @@ static NTSTATUS fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
+             return status;
+ 
+         case IRP_MN_REMOVE_DEVICE:
++            if (fdo->direct) hid_device_stop_reads( fdo );
+             if (fdo->thread)
+             {
+                 KeSetEvent( &fdo->halt_event, IO_NO_INCREMENT, FALSE );
+@@ -355,9 +364,14 @@ static NTSTATUS fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
+             }
+ 
+             if ((status = minidriver->PNPDispatch( device, irp ))) return status;
++            if (fdo->direct) hid_device_wait_reads( fdo );
+             if (fdo->io_irp) KeWaitForSingleObject( &fdo->io_event, Executive, KernelMode, FALSE, NULL );
+             free( fdo->io_packet );
+ 
++            /* unplugged before the children were enumerated */
++            if (!fdo->children_reported)
++                while (fdo->child_count) IoDeleteDevice( fdo->child_pdos[--fdo->child_count] );
++
+             HidP_FreeCollectionDescription( &fdo->device_desc );
+             free( fdo->child_pdos );
+             IoDetachDevice( fdo->base.hid.NextDeviceObject );
+@@ -365,6 +379,7 @@ static NTSTATUS fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
+             return status;
+ 
+         case IRP_MN_SURPRISE_REMOVAL:
++            if (fdo->direct) hid_device_stop_reads( fdo );
+             if ((status = minidriver->PNPDispatch( device, irp ))) return status;
+             KeSetEvent( &fdo->halt_event, IO_NO_INCREMENT, FALSE );
+             return STATUS_SUCCESS;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 96a596e..2feb9b3 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -122,6 +122,7 @@ struct wine_device
+     DEVOBJ_EXTENSION devobj_ext;
+     DEVICE_RELATIONS *children;
+     HKEY dyn_data_key;
++    BOOL removed; /* IRP_MN_REMOVE_DEVICE was sent, the drivers have forgotten the device */
+ 
+     /* Combination of device_id and instance_id. Only set on PDO devices. */
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index e0372a0..fc73748 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -701,6 +701,7 @@ static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
+             send_remove_device_irp( wine_device->children->Objects[i], code );
+     }
+ 
++    if (code == IRP_MN_REMOVE_DEVICE) wine_device->removed = TRUE;
+     send_pnp_irp( device, code );
+ }
+ 
+@@ -878,6 +879,8 @@ void WINAPI IoInvalidateDeviceRelations( DEVICE_OBJECT *device_object, DEVICE_RE
+     switch (type)
+     {
+         case BusRelations:
++            /* The device can be removed while it waits in the list. */
++            ObReferenceObject( device_object );
+             EnterCriticalSection( &invalidated_devices_cs );
+             invalidated_devices = realloc( invalidated_devices,
+                     (invalidated_devices_count + 1) * sizeof(*invalidated_devices) );
+@@ -1780,7 +1783,10 @@ static DWORD CALLBACK device_enum_thread_proc(void *arg)
+          * block, even if this thread is blocked in an IRP handler. */
+         LeaveCriticalSection( &invalidated_devices_cs );
+ 
+-        handle_bus_relations( device );
++        /* Removals happen on this thread too. */
++        if (!CONTAINING_RECORD( device, struct wine_device, device_obj )->removed)
++            handle_bus_relations( device );
++        ObDereferenceObject( device );
+     }
+ 
+     return 0;
+diff --git a/dlls/winebus.sys/Makefile.in b/dlls/winebus.sys/Makefile.in
+index c2823e1..636c66f 100644
+--- a/dlls/winebus.sys/Makefile.in
++++ b/dlls/winebus.sys/Makefile.in
+@@ -8,6 +8,7 @@ EXTRADLLFLAGS = -Wl,--subsystem,native
+ 
+ SOURCES = \
+ 	bus_iohid.c \
++	bus_ready.c \
+ 	bus_sdl.c \
+ 	bus_udev.c \
+ 	hid.c \
+diff --git a/dlls/winebus.sys/bus_iohid.c b/dlls/winebus.sys/bus_iohid.c
+index ebfccd4..d97edd0 100644
+--- a/dlls/winebus.sys/bus_iohid.c
++++ b/dlls/winebus.sys/bus_iohid.c
+@@ -123,6 +123,7 @@ const char *debugstr_cf(CFTypeRef t)
+     return ret;
+ }
+ 
++/* protects device_list, against the PnP thread */
+ static pthread_mutex_t iohid_cs = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static IOHIDManagerRef hid_manager;
+@@ -131,11 +132,22 @@ static struct list event_queue = LIST_INIT(event_queue);
+ static struct list device_list = LIST_INIT(device_list);
+ static const struct bus_options *options;
+ 
++/* IORegistry entry IDs from Ready's bus. Its thread stores them here, the IOHID
++ * thread opens and closes the devices. */
++static pthread_mutex_t allowed_cs = PTHREAD_MUTEX_INITIALIZER;
++static UINT64 allowed[IOHID_MAX_ALLOWED];
++static UINT allowed_count;
++static CFRunLoopRef allowed_loop;
++static CFRunLoopSourceRef allowed_source;
++static LONG stopping; /* a run loop that handled a source does not report that it was stopped */
++
+ struct iohid_device
+ {
+     struct unix_device unix_device;
+     IOHIDDeviceRef device;
+     uint8_t *buffer;
++    UINT64 id;      /* only with options->ready_bus */
++    BOOL closed;
+ };
+ 
+ static inline struct iohid_device *impl_from_unix_device(struct unix_device *iface)
+@@ -148,7 +160,7 @@ static struct iohid_device *find_device_from_iohid(IOHIDDeviceRef IOHIDDevice)
+     struct iohid_device *impl;
+ 
+     LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
+-        if (impl->device == IOHIDDevice) return impl;
++        if (impl->device == IOHIDDevice && !impl->closed) return impl;
+ 
+     return NULL;
+ }
+@@ -172,12 +184,22 @@ static void handle_IOHIDDeviceIOHIDReportCallback(void *context,
+         IOReturn result, void *sender, IOHIDReportType type,
+         uint32_t reportID, uint8_t *report, CFIndex report_length)
+ {
+-    struct unix_device *iface = (struct unix_device *)context;
+-    bus_event_queue_input_report(&event_queue, iface, report, report_length);
++    struct iohid_device *impl;
++
++    /* iohid_device_stop may just have removed the device on another thread */
++    pthread_mutex_lock(&iohid_cs);
++    LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
++    {
++        if (&impl->unix_device != context) continue;
++        bus_event_queue_input_report(&event_queue, &impl->unix_device, report, report_length);
++        break;
++    }
++    pthread_mutex_unlock(&iohid_cs);
+ }
+ 
+ static void iohid_device_destroy(struct unix_device *iface)
+ {
++    CFRelease(impl_from_unix_device(iface)->device);
+ }
+ 
+ static NTSTATUS iohid_device_start(struct unix_device *iface)
+@@ -381,7 +403,7 @@ exit:
+     if (!ret) desc->bus_type = BUS_TYPE_UNKNOWN;
+ }
+ 
+-static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef IOHIDDevice)
++static void add_device(IOHIDDeviceRef IOHIDDevice, UINT64 id)
+ {
+     struct device_desc desc =
+     {
+@@ -439,20 +461,29 @@ static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *
+     if (IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_GamePad) ||
+        IOHIDDeviceConformsTo(IOHIDDevice, kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick))
+     {
+-        if (is_xbox_gamepad(desc.vid, desc.pid))
++        /* the XInput pads of a session with Ready's bus are those of the bus */
++        if (is_xbox_gamepad(desc.vid, desc.pid) && !options->ready_bus)
+             desc.is_gamepad = TRUE;
+     }
+ 
+     TRACE("dev %p, desc %s.\n", IOHIDDevice, debugstr_device_desc(&desc));
+ 
+     if (!(impl = raw_device_create(&iohid_device_vtbl, sizeof(struct iohid_device)))) return;
+-    list_add_tail(&device_list, &impl->unix_device.entry);
+-    impl->device = IOHIDDevice;
++    impl->device = (IOHIDDeviceRef)CFRetain(IOHIDDevice);
+     impl->buffer = NULL;
++    impl->id = id;
++    pthread_mutex_lock(&iohid_cs);
++    list_add_tail(&device_list, &impl->unix_device.entry);
++    pthread_mutex_unlock(&iohid_cs);
+ 
+     bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
+ }
+ 
++static void handle_DeviceMatchingCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef IOHIDDevice)
++{
++    add_device(IOHIDDevice, 0);
++}
++
+ static void handle_RemovalCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef IOHIDDevice)
+ {
+     struct iohid_device *impl;
+@@ -464,9 +495,95 @@ static void handle_RemovalCallback(void *context, IOReturn result, void *sender,
+     IOHIDDeviceUnscheduleFromRunLoop(IOHIDDevice, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+     IOHIDDeviceClose(IOHIDDevice, 0);
+ 
++    pthread_mutex_lock(&iohid_cs);
+     impl = find_device_from_iohid(IOHIDDevice);
+-    if (impl) bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++    if (impl)
++    {
++        impl->closed = TRUE;
++        bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++    }
+     else WARN("failed to find device for iohid device %p\n", IOHIDDevice);
++    pthread_mutex_unlock(&iohid_cs);
++}
++
++static void handle_unplugged(void *context, IOReturn result, void *sender)
++{
++    handle_RemovalCallback(context, result, NULL, sender);
++}
++
++/* Opens one device by its registry entry. No other device is even looked at. */
++static void add_allowed_device(UINT64 id)
++{
++    io_service_t service = IOServiceGetMatchingService(0, IORegistryEntryIDMatching(id));
++    IOHIDDeviceRef device;
++
++    if (!service) return; /* already unplugged */
++    if ((device = IOHIDDeviceCreate(kCFAllocatorDefault, service)))
++    {
++        TRACE("device %p, id %#llx\n", device, (long long)id);
++        add_device(device, id);
++        pthread_mutex_lock(&iohid_cs);
++        if (find_device_from_iohid(device)) IOHIDDeviceRegisterRemovalCallback(device, handle_unplugged, NULL);
++        pthread_mutex_unlock(&iohid_cs);
++        CFRelease(device);
++    }
++    IOObjectRelease(service);
++}
++
++/* Makes the open devices those of the list. Runs on the IOHID thread. */
++static void update_allowed_devices(void *context)
++{
++    UINT64 ids[IOHID_MAX_ALLOWED];
++    struct iohid_device *impl;
++    IOHIDDeviceRef device;
++    UINT i, count;
++    BOOL found;
++
++    pthread_mutex_lock(&allowed_cs);
++    count = allowed_count;
++    memcpy(ids, allowed, count * sizeof(*ids));
++    pthread_mutex_unlock(&allowed_cs);
++
++    do
++    {
++        device = NULL;
++        pthread_mutex_lock(&iohid_cs);
++        LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
++        {
++            if (impl->closed) continue;
++            for (i = 0; i < count; i++) if (ids[i] == impl->id) break;
++            if (i == count) device = (IOHIDDeviceRef)CFRetain(impl->device);
++            if (device) break;
++        }
++        pthread_mutex_unlock(&iohid_cs);
++        if (!device) break;
++        IOHIDDeviceRegisterRemovalCallback(device, NULL, NULL);
++        handle_RemovalCallback(NULL, kIOReturnSuccess, NULL, device);
++        CFRelease(device);
++    } while (1);
++
++    for (i = 0; i < count; i++)
++    {
++        found = FALSE;
++        pthread_mutex_lock(&iohid_cs);
++        LIST_FOR_EACH_ENTRY(impl, &device_list, struct iohid_device, unix_device.entry)
++            if (impl->id == ids[i] && !impl->closed) found = TRUE;
++        pthread_mutex_unlock(&iohid_cs);
++        if (!found) add_allowed_device(ids[i]);
++    }
++}
++
++void iohid_bus_set_allowed(const UINT64 *ids, UINT count)
++{
++    pthread_mutex_lock(&allowed_cs);
++    allowed_count = min(count, IOHID_MAX_ALLOWED);
++    memcpy(allowed, ids, allowed_count * sizeof(*ids));
++    if (allowed_source)
++    {
++        CFRunLoopSourceSignal(allowed_source);
++        CFRunLoopWakeUp(allowed_loop);
++    }
++    pthread_mutex_unlock(&allowed_cs);
+ }
+ 
+ NTSTATUS iohid_bus_init(void *args)
+@@ -475,6 +592,20 @@ NTSTATUS iohid_bus_init(void *args)
+ 
+     options = args;
+ 
++    if (options->ready_bus)
++    {
++        /* No manager, it would list every device: only those that the bus names are opened. */
++        CFRunLoopSourceContext context = {.perform = update_allowed_devices};
++
++        pthread_mutex_lock(&allowed_cs);
++        allowed_loop = CFRunLoopGetCurrent();
++        allowed_source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
++        CFRunLoopAddSource(allowed_loop, allowed_source, kCFRunLoopDefaultMode);
++        CFRunLoopSourceSignal(allowed_source); /* the list may already be there */
++        pthread_mutex_unlock(&allowed_cs);
++        return STATUS_SUCCESS;
++    }
++
+     if (!(hid_manager = IOHIDManagerCreate(kCFAllocatorDefault, 0L)))
+     {
+         ERR("IOHID manager creation failed\n");
+@@ -501,13 +632,20 @@ NTSTATUS iohid_bus_wait(void *args)
+     do
+     {
+         if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
+-        pthread_mutex_lock(&iohid_cs);
+         ret = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 10, TRUE);
+-        pthread_mutex_unlock(&iohid_cs);
+-    } while (ret != kCFRunLoopRunStopped);
++    } while (ret != kCFRunLoopRunStopped && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE));
+ 
+     TRACE("IOHID main loop exiting\n");
+     bus_event_queue_destroy(&event_queue);
++    if (options->ready_bus)
++    {
++        pthread_mutex_lock(&allowed_cs);
++        CFRunLoopSourceInvalidate(allowed_source);
++        CFRelease(allowed_source);
++        allowed_source = NULL;
++        pthread_mutex_unlock(&allowed_cs);
++        return STATUS_SUCCESS;
++    }
+     IOHIDManagerRegisterDeviceMatchingCallback(hid_manager, NULL, NULL);
+     IOHIDManagerRegisterDeviceRemovalCallback(hid_manager, NULL, NULL);
+     CFRelease(hid_manager);
+@@ -516,6 +654,15 @@ NTSTATUS iohid_bus_wait(void *args)
+ 
+ NTSTATUS iohid_bus_stop(void *args)
+ {
++    __atomic_store_n(&stopping, TRUE, __ATOMIC_RELEASE);
++    pthread_mutex_lock(&allowed_cs);
++    if (allowed_source)
++    {
++        CFRunLoopSourceSignal(allowed_source);
++        CFRunLoopWakeUp(allowed_loop);
++    }
++    pthread_mutex_unlock(&allowed_cs);
++
+     if (!run_loop) return STATUS_SUCCESS;
+ 
+     IOHIDManagerUnscheduleFromRunLoop(hid_manager, run_loop, kCFRunLoopDefaultMode);
+@@ -525,6 +672,10 @@ NTSTATUS iohid_bus_stop(void *args)
+ 
+ #else
+ 
++void iohid_bus_set_allowed(const UINT64 *ids, UINT count)
++{
++}
++
+ NTSTATUS iohid_bus_init(void *args)
+ {
+     WARN("IOHID support not compiled in!\n");
+diff --git a/dlls/winebus.sys/bus_ready.c b/dlls/winebus.sys/bus_ready.c
+new file mode 100644
+index 0000000..0bd87eb
+--- /dev/null
++++ b/dlls/winebus.sys/bus_ready.c
+@@ -0,0 +1,940 @@
++/*
++ * Virtual controllers published by Ready on its shared-memory bus
++ *
++ * Copyright 2026 Ready contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#ifdef __APPLE__
++
++#include <mach/mach.h>
++#include <mach/thread_policy.h>
++#undef PAGE_SHIFT /* also in the Windows headers */
++
++#endif /* __APPLE__ */
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <pthread.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "ddk/hidtypes.h"
++#include "wine/debug.h"
++
++#include "unix_private.h"
++
++#ifdef __APPLE__
++
++#include "wine/ready_input_bus.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(hid);
++
++#define OWNER_CHECK_MS 500
++
++struct ready_device
++{
++    struct unix_device unix_device;
++    struct ready_input_bus *bus;
++    struct ready_input_pad *pad;
++    unsigned int index;
++    uint32_t generation;
++    uint32_t identity;
++    uint32_t position;    /* last report taken from the ring */
++    BOOL started;         /* the Windows device was just started and needs the current state */
++    BYTE sequence;        /* counter that real pads put in their reports */
++};
++
++/* Guards the device array. The PnP thread destroys devices, the bus thread does the rest. */
++static pthread_mutex_t ready_cs = PTHREAD_MUTEX_INITIALIZER;
++static struct ready_device *devices[READY_INPUT_PADS];
++static struct ready_input_bus *bus;
++static struct list event_queue = LIST_INIT(event_queue);
++static _Atomic uint32_t stopped;
++static uint32_t others_generation; /* of the list given to the IOHID bus */
++C_ASSERT(READY_INPUT_OTHERS == IOHID_MAX_ALLOWED);
++
++/* USB report descriptors of the real controllers, as they dump them. Layouts:
++ * Linux drivers/hid/hid-playstation.c, dsremap documentation, SDL. */
++static const BYTE dualshock4_report_desc[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
++    0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75,
++    0x08, 0x95, 0x04, 0x81, 0x02, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3b, 0x01,
++    0x65, 0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0e,
++    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0e, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20, 0x75,
++    0x06, 0x95, 0x01, 0x15, 0x00, 0x25, 0x7f, 0x81, 0x02, 0x05, 0x01, 0x09, 0x33, 0x09, 0x34, 0x15,
++    0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21, 0x95,
++    0x36, 0x81, 0x02,
++    0x85, 0x05, 0x09, 0x22, 0x95, 0x1f, 0x91, 0x02,
++    0x85, 0x04, 0x09, 0x23, 0x95, 0x24, 0xb1, 0x02,
++    0x85, 0x02, 0x09, 0x24, 0x95, 0x24, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x25, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x10, 0x09, 0x26, 0x95, 0x04, 0xb1, 0x02,
++    0x85, 0x11, 0x09, 0x27, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0x12, 0x06, 0x02, 0xff, 0x09, 0x21, 0x95, 0x0f, 0xb1, 0x02,
++    0x85, 0x13, 0x09, 0x22, 0x95, 0x16, 0xb1, 0x02,
++    0x85, 0x14, 0x06, 0x05, 0xff, 0x09, 0x20, 0x95, 0x10, 0xb1, 0x02,
++    0x85, 0x15, 0x09, 0x21, 0x95, 0x2c, 0xb1, 0x02, 0x06, 0x80, 0xff,
++    0x85, 0x80, 0x09, 0x20, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x81, 0x09, 0x21, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x82, 0x09, 0x22, 0x95, 0x05, 0xb1, 0x02,
++    0x85, 0x83, 0x09, 0x23, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0x84, 0x09, 0x24, 0x95, 0x04, 0xb1, 0x02,
++    0x85, 0x85, 0x09, 0x25, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x86, 0x09, 0x26, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0x87, 0x09, 0x27, 0x95, 0x23, 0xb1, 0x02,
++    0x85, 0x88, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x89, 0x09, 0x29, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0x90, 0x09, 0x30, 0x95, 0x05, 0xb1, 0x02,
++    0x85, 0x91, 0x09, 0x31, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x92, 0x09, 0x32, 0x95, 0x03, 0xb1, 0x02,
++    0x85, 0x93, 0x09, 0x33, 0x95, 0x0c, 0xb1, 0x02,
++    0x85, 0x94, 0x09, 0x34, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xa0, 0x09, 0x40, 0x95, 0x06, 0xb1, 0x02,
++    0x85, 0xa1, 0x09, 0x41, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa2, 0x09, 0x42, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa3, 0x09, 0x43, 0x95, 0x30, 0xb1, 0x02,
++    0x85, 0xa4, 0x09, 0x44, 0x95, 0x0d, 0xb1, 0x02,
++    0x85, 0xf0, 0x09, 0x47, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf1, 0x09, 0x48, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf2, 0x09, 0x49, 0x95, 0x0f, 0xb1, 0x02,
++    0x85, 0xa7, 0x09, 0x4a, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa8, 0x09, 0x4b, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xa9, 0x09, 0x4c, 0x95, 0x08, 0xb1, 0x02,
++    0x85, 0xaa, 0x09, 0x4e, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xab, 0x09, 0x4f, 0x95, 0x39, 0xb1, 0x02,
++    0x85, 0xac, 0x09, 0x50, 0x95, 0x39, 0xb1, 0x02,
++    0x85, 0xad, 0x09, 0x51, 0x95, 0x0b, 0xb1, 0x02,
++    0x85, 0xae, 0x09, 0x52, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xaf, 0x09, 0x53, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xb0, 0x09, 0x54, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xe0, 0x09, 0x57, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xb3, 0x09, 0x55, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xb4, 0x09, 0x55, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xb5, 0x09, 0x56, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xd0, 0x09, 0x58, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xd4, 0x09, 0x59, 0x95, 0x3f, 0xb1, 0x02, 0xc0,
++};
++C_ASSERT(sizeof(dualshock4_report_desc) == 507);
++
++static const BYTE dualsense_report_desc[] =
++{
++    0x05, 0x01, 0x09, 0x05, 0xa1, 0x01,
++    0x85, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00,
++    0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x20, 0x95, 0x01,
++    0x81, 0x02, 0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3b, 0x01, 0x65,
++    0x14, 0x75, 0x04, 0x95, 0x01, 0x81, 0x42, 0x65, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x0f, 0x15,
++    0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0f, 0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x21, 0x95, 0x0d,
++    0x81, 0x02, 0x06, 0x00, 0xff, 0x09, 0x22, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x34,
++    0x81, 0x02,
++    0x85, 0x02, 0x09, 0x23, 0x95, 0x2f, 0x91, 0x02,
++    0x85, 0x05, 0x09, 0x33, 0x95, 0x28, 0xb1, 0x02,
++    0x85, 0x08, 0x09, 0x34, 0x95, 0x2f, 0xb1, 0x02,
++    0x85, 0x09, 0x09, 0x24, 0x95, 0x13, 0xb1, 0x02,
++    0x85, 0x0a, 0x09, 0x25, 0x95, 0x1a, 0xb1, 0x02,
++    0x85, 0x20, 0x09, 0x26, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x21, 0x09, 0x27, 0x95, 0x04, 0xb1, 0x02,
++    0x85, 0x22, 0x09, 0x40, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x80, 0x09, 0x28, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x81, 0x09, 0x29, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x82, 0x09, 0x2a, 0x95, 0x09, 0xb1, 0x02,
++    0x85, 0x83, 0x09, 0x2b, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x84, 0x09, 0x2c, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0x85, 0x09, 0x2d, 0x95, 0x02, 0xb1, 0x02,
++    0x85, 0xa0, 0x09, 0x2e, 0x95, 0x01, 0xb1, 0x02,
++    0x85, 0xe0, 0x09, 0x2f, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf0, 0x09, 0x30, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf1, 0x09, 0x31, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf2, 0x09, 0x32, 0x95, 0x0f, 0xb1, 0x02,
++    0x85, 0xf4, 0x09, 0x35, 0x95, 0x3f, 0xb1, 0x02,
++    0x85, 0xf5, 0x09, 0x36, 0x95, 0x03, 0xb1, 0x02, 0xc0,
++};
++C_ASSERT(sizeof(dualsense_report_desc) == 273);
++
++#define SONY_INPUT_REPORT_SIZE 64
++
++static inline struct ready_device *impl_from_unix_device(struct unix_device *iface)
++{
++    return CONTAINING_RECORD(iface, struct ready_device, unix_device);
++}
++
++static void put_le16(BYTE *dst, UINT value)
++{
++    dst[0] = value;
++    dst[1] = value >> 8;
++}
++
++static void put_le32(BYTE *dst, UINT value)
++{
++    put_le16(dst, value);
++    put_le16(dst + 2, value >> 16);
++}
++
++/* Wakes the bus thread. Other waiters see one harmless extra activity. */
++static void wake_bus_thread(struct ready_input_bus *target)
++{
++    atomic_fetch_add(&target->activity, 1);
++    ready_bus_wake(&target->activity);
++}
++
++static BYTE axis_to_byte(int value)
++{
++    value = (value + 32768 + 128) >> 8; /* rounded, so that a resting stick reads 128 */
++    return max(0, min(255, value));
++}
++
++static BYTE get_hat(UINT buttons)
++{
++    static const BYTE hats[16] = /* RLDU: 0 is up, clockwise, 8 released, opposite directions cancel */
++        { 8, 0, 4, 8, 6, 7, 5, 6, 2, 1, 3, 2, 8, 0, 4, 8 };
++    return hats[buttons & 0xf];
++}
++
++static BYTE get_face_buttons(UINT buttons)
++{
++    BYTE ret = get_hat(buttons);
++    if (buttons & READY_BUTTON_WEST) ret |= 0x10;
++    if (buttons & READY_BUTTON_SOUTH) ret |= 0x20;
++    if (buttons & READY_BUTTON_EAST) ret |= 0x40;
++    if (buttons & READY_BUTTON_NORTH) ret |= 0x80;
++    return ret;
++}
++
++static BYTE get_shoulder_buttons(const struct ready_input_state *state)
++{
++    BYTE ret = 0;
++    if (state->buttons & READY_BUTTON_L1) ret |= 0x01;
++    if (state->buttons & READY_BUTTON_R1) ret |= 0x02;
++    if (state->lt >> 8) ret |= 0x04;
++    if (state->rt >> 8) ret |= 0x08;
++    if (state->buttons & READY_BUTTON_BACK) ret |= 0x10;
++    if (state->buttons & READY_BUTTON_START) ret |= 0x20;
++    if (state->buttons & READY_BUTTON_L3) ret |= 0x40;
++    if (state->buttons & READY_BUTTON_R3) ret |= 0x80;
++    return ret;
++}
++
++static void put_touch(BYTE *dst, UINT touch, UINT height)
++{
++    UINT x = touch & 0xfff, y = ((touch >> 12) & 0xfff) * height / 1080;
++    dst[0] = ((touch >> 24) & 0x7f) | (touch & READY_TOUCH_ACTIVE ? 0 : 0x80);
++    dst[1] = x;
++    dst[2] = (x >> 8) | (y << 4);
++    dst[3] = y >> 4;
++}
++
++static void build_dualshock4_report(struct ready_device *impl, const struct ready_input_state *state, BYTE *report)
++{
++    UINT i, level = state->battery > 100 ? 10 : state->battery / 10;
++    BOOL cable = state->charging || state->battery > 100;
++
++    memset(report, 0, SONY_INPUT_REPORT_SIZE);
++    report[0] = 0x01;
++    report[1] = axis_to_byte(state->lx);
++    report[2] = axis_to_byte(-state->ly);
++    report[3] = axis_to_byte(state->rx);
++    report[4] = axis_to_byte(-state->ry);
++    report[5] = get_face_buttons(state->buttons);
++    report[6] = get_shoulder_buttons(state);
++    report[7] = impl->sequence++ << 2;
++    if (state->buttons & READY_BUTTON_GUIDE) report[7] |= 0x01;
++    if (state->buttons & READY_BUTTON_TOUCHPAD) report[7] |= 0x02;
++    report[8] = state->lt >> 8;
++    report[9] = state->rt >> 8;
++    put_le16(report + 10, (UINT64)state->sensor_time * 3 / 16); /* 5.33 us units */
++    for (i = 0; i < 3; i++)
++    {
++        put_le16(report + 13 + 2 * i, state->gyro[i]);
++        put_le16(report + 19 + 2 * i, state->accel[i]);
++    }
++    /* 0-8 on battery, 0-10 with the cable, 11 full */
++    if (cable) report[30] = 0x10 | (state->battery >= 100 ? 11 : level);
++    else report[30] = min(level, 8);
++    report[33] = 1; /* touch packets */
++    report[34] = report[10];
++    put_touch(report + 35, state->touch[0], 942);
++    put_touch(report + 39, state->touch[1], 942);
++    for (i = 44; i + 8 < 62; i += 9) report[i] = report[i + 4] = 0x80; /* unused packets: no contact */
++}
++
++static void build_dualsense_report(struct ready_device *impl, const struct ready_input_state *state, BYTE *report)
++{
++    UINT i;
++
++    memset(report, 0, SONY_INPUT_REPORT_SIZE);
++    report[0] = 0x01;
++    report[1] = axis_to_byte(state->lx);
++    report[2] = axis_to_byte(-state->ly);
++    report[3] = axis_to_byte(state->rx);
++    report[4] = axis_to_byte(-state->ry);
++    report[5] = state->lt >> 8;
++    report[6] = state->rt >> 8;
++    report[7] = impl->sequence++;
++    report[8] = get_face_buttons(state->buttons);
++    report[9] = get_shoulder_buttons(state);
++    if (state->buttons & READY_BUTTON_GUIDE) report[10] |= 0x01;
++    if (state->buttons & READY_BUTTON_TOUCHPAD) report[10] |= 0x02;
++    if (state->buttons & READY_BUTTON_MUTE) report[10] |= 0x04;
++    put_le32(report + 12, state->report);
++    for (i = 0; i < 3; i++)
++    {
++        put_le16(report + 16 + 2 * i, state->gyro[i]);
++        put_le16(report + 22 + 2 * i, state->accel[i]);
++    }
++    put_le32(report + 28, state->sensor_time * 3); /* 0.33 us units */
++    put_touch(report + 33, state->touch[0], 1080);
++    put_touch(report + 37, state->touch[1], 1080);
++    put_le32(report + 49, state->sensor_time * 3);
++    /* level 0-10, then 0 discharging, 1 charging, 2 full */
++    if (state->battery > 100) report[53] = 0x20 | 10;
++    else report[53] = (state->charging ? state->battery == 100 ? 0x20 : 0x10 : 0) | (state->battery / 10);
++    report[54] = 0x18; /* USB data and power */
++}
++
++static BOOL build_xbox_report(struct ready_device *impl, const struct ready_input_state *state)
++{
++    static const UINT buttons[] =
++    {
++        READY_BUTTON_SOUTH, READY_BUTTON_EAST, READY_BUTTON_WEST, READY_BUTTON_NORTH,
++        READY_BUTTON_L1, READY_BUTTON_R1, READY_BUTTON_BACK, READY_BUTTON_START,
++        READY_BUTTON_L3, READY_BUTTON_R3, READY_BUTTON_UP, READY_BUTTON_RIGHT,
++        READY_BUTTON_DOWN, READY_BUTTON_LEFT, 0, 0, READY_BUTTON_GUIDE,
++    };
++    struct unix_device *iface = &impl->unix_device;
++    struct hid_device_state *report = &iface->hid_device_state;
++    UINT i, pressed = state->buttons;
++
++    hid_device_set_abs_axis(iface, 0, state->lx);
++    hid_device_set_abs_axis(iface, 1, state->ly);
++    hid_device_set_abs_axis(iface, 2, state->rx);
++    hid_device_set_abs_axis(iface, 3, state->ry);
++    hid_device_set_abs_axis(iface, 4, state->lt >> 1);
++    hid_device_set_abs_axis(iface, 5, state->rt >> 1);
++    hid_device_set_hatswitch_x(iface, 0, !!(pressed & READY_BUTTON_RIGHT) - !!(pressed & READY_BUTTON_LEFT));
++    hid_device_set_hatswitch_y(iface, 0, !!(pressed & READY_BUTTON_DOWN) - !!(pressed & READY_BUTTON_UP));
++    for (i = 0; i < ARRAY_SIZE(buttons); i++)
++        if (buttons[i]) hid_device_set_button(iface, i, !!(pressed & buttons[i]));
++
++    /* A real one only reports changes, motion alone is not one. */
++    if (!memcmp(report->report_buf, report->last_report_buf, report->report_len)) return FALSE;
++    memcpy(report->last_report_buf, report->report_buf, report->report_len);
++    return TRUE;
++}
++
++static void queue_state(struct ready_device *impl, const struct ready_input_state *state, BOOL force)
++{
++    struct unix_device *iface = &impl->unix_device;
++    BYTE report[SONY_INPUT_REPORT_SIZE];
++
++    switch (impl->identity)
++    {
++    case READY_IDENTITY_DUALSHOCK4:
++        build_dualshock4_report(impl, state, report);
++        bus_event_queue_input_report(&event_queue, iface, report, sizeof(report));
++        break;
++    case READY_IDENTITY_DUALSENSE:
++        build_dualsense_report(impl, state, report);
++        bus_event_queue_input_report(&event_queue, iface, report, sizeof(report));
++        break;
++    default:
++        if (!build_xbox_report(impl, state) && !force) break;
++        bus_event_queue_input_report(&event_queue, iface, iface->hid_device_state.report_buf,
++                                     iface->hid_device_state.report_len);
++        break;
++    }
++}
++
++static void ready_device_destroy(struct unix_device *iface)
++{
++}
++
++static NTSTATUS ready_device_start(struct unix_device *iface)
++{
++    struct ready_device *impl = impl_from_unix_device(iface);
++
++    /* reports are dropped until now, a button may already be held */
++    pthread_mutex_lock(&ready_cs);
++    impl->started = TRUE;
++    pthread_mutex_unlock(&ready_cs);
++    wake_bus_thread(impl->bus);
++    return STATUS_SUCCESS;
++}
++
++static void ready_device_stop(struct unix_device *iface)
++{
++    struct ready_device *impl = impl_from_unix_device(iface);
++
++    pthread_mutex_lock(&ready_cs);
++    if (devices[impl->index] == impl) devices[impl->index] = NULL;
++    pthread_mutex_unlock(&ready_cs);
++}
++
++/* A device that is being removed must not touch the feedback of the next one. */
++static BOOL is_current(const struct ready_device *impl)
++{
++    return atomic_load(&impl->pad->generation) == impl->generation;
++}
++
++static NTSTATUS xbox_haptics_start(struct unix_device *iface, UINT duration_ms,
++                                   USHORT rumble_intensity, USHORT buzz_intensity,
++                                   USHORT left_intensity, USHORT right_intensity)
++{
++    struct ready_device *impl = impl_from_unix_device(iface);
++    struct ready_input_feedback current;
++    uint32_t sequence;
++
++    TRACE("iface %p, rumble %u, buzz %u, left %u, right %u.\n", iface, rumble_intensity, buzz_intensity,
++          left_intensity, right_intensity);
++
++    /* The motors of a real pad run until they are told to stop: the cutoff
++     * time exists only in Wine's own descriptor and no client sets it. */
++    if (!is_current(impl)) return STATUS_DEVICE_NOT_CONNECTED;
++    ready_bus_set_rumble(impl->bus, impl->pad, rumble_intensity, buzz_intensity);
++
++    if (!ready_input_feedback_read(impl->pad, &current, &sequence)) memset(&current, 0, sizeof(current));
++    if (current.left_trigger_motor == left_intensity && current.right_trigger_motor == right_intensity)
++        return STATUS_SUCCESS;
++    sequence = ready_input_feedback_begin(impl->pad, 10000);
++    impl->pad->feedback.left_trigger_motor = left_intensity;
++    impl->pad->feedback.right_trigger_motor = right_intensity;
++    impl->pad->feedback.valid |= READY_FEEDBACK_TRIGGER_RUMBLE;
++    ready_bus_feedback_done(impl->bus, impl->pad, sequence);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS xbox_haptics_stop(struct unix_device *iface)
++{
++    return xbox_haptics_start(iface, 0, 0, 0, 0, 0);
++}
++
++static NTSTATUS xbox_physical_device_control(struct unix_device *iface, USAGE control)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS xbox_physical_device_set_gain(struct unix_device *iface, BYTE percent)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS xbox_physical_effect_control(struct unix_device *iface, BYTE index, USAGE control, BYTE iterations)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS xbox_physical_effect_update(struct unix_device *iface, BYTE index, struct effect_params *params)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static const struct hid_device_vtbl xbox_vtbl =
++{
++    ready_device_destroy,
++    ready_device_start,
++    ready_device_stop,
++    xbox_haptics_start,
++    xbox_haptics_stop,
++    xbox_physical_device_control,
++    xbox_physical_device_set_gain,
++    xbox_physical_effect_control,
++    xbox_physical_effect_update,
++};
++
++static NTSTATUS sony_get_report_descriptor(struct unix_device *iface, BYTE *buffer, UINT length, UINT *out_length)
++{
++    struct ready_device *impl = impl_from_unix_device(iface);
++    const BYTE *desc = dualsense_report_desc;
++
++    *out_length = sizeof(dualsense_report_desc);
++    if (impl->identity == READY_IDENTITY_DUALSHOCK4)
++    {
++        desc = dualshock4_report_desc;
++        *out_length = sizeof(dualshock4_report_desc);
++    }
++    if (length < *out_length) return STATUS_BUFFER_TOO_SMALL;
++    memcpy(buffer, desc, *out_length);
++    return STATUS_SUCCESS;
++}
++
++/* DualShock 4 USB output report 0x05, 32 bytes. */
++static void apply_dualshock4_output(struct ready_input_feedback *feedback, const BYTE *report)
++{
++    if (report[1] & 0x01)
++    {
++        feedback->high_motor = report[4] * 257;
++        feedback->low_motor = report[5] * 257;
++        feedback->valid |= READY_FEEDBACK_RUMBLE;
++    }
++    if (report[1] & 0x02)
++    {
++        feedback->red = report[6];
++        feedback->green = report[7];
++        feedback->blue = report[8];
++        feedback->valid |= READY_FEEDBACK_LIGHTBAR;
++    }
++}
++
++/* DualSense USB output report 0x02, 48 bytes. */
++static void apply_dualsense_output(struct ready_input_feedback *feedback, const BYTE *report)
++{
++    BOOL motors = (report[1] & 0x01) || (report[39] & 0x04); /* older and newer firmware */
++
++    if (motors || (report[1] & 0x02)) /* 0x02 alone gives the motors to the audio haptics */
++    {
++        feedback->high_motor = motors ? report[3] * 257 : 0;
++        feedback->low_motor = motors ? report[4] * 257 : 0;
++        feedback->valid |= READY_FEEDBACK_RUMBLE;
++    }
++    if (report[1] & 0x04)
++    {
++        memcpy(feedback->right_trigger, report + 11, sizeof(feedback->right_trigger));
++        feedback->valid |= READY_FEEDBACK_RIGHT_TRIGGER;
++    }
++    if (report[1] & 0x08)
++    {
++        memcpy(feedback->left_trigger, report + 22, sizeof(feedback->left_trigger));
++        feedback->valid |= READY_FEEDBACK_LEFT_TRIGGER;
++    }
++    if (report[2] & 0x01)
++    {
++        feedback->mute_led = report[9];
++        feedback->valid |= READY_FEEDBACK_MUTE_LED;
++    }
++    if (report[2] & 0x04)
++    {
++        feedback->red = report[45];
++        feedback->green = report[46];
++        feedback->blue = report[47];
++        feedback->valid |= READY_FEEDBACK_LIGHTBAR;
++    }
++    if (report[2] & 0x10)
++    {
++        feedback->player_leds = report[44];
++        feedback->valid |= READY_FEEDBACK_PLAYER_LEDS;
++    }
++}
++
++static void sony_set_output_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    struct ready_device *impl = impl_from_unix_device(iface);
++    BOOL dualshock = impl->identity == READY_IDENTITY_DUALSHOCK4;
++    ULONG id = dualshock ? 0x05 : 0x02, size = dualshock ? 32 : 48;
++    struct ready_input_feedback feedback;
++    uint32_t sequence;
++
++    io->Information = 0;
++    if (packet->reportId != id || packet->reportBufferLen < size)
++    {
++        io->Status = STATUS_INVALID_PARAMETER;
++        return;
++    }
++    if (!is_current(impl))
++    {
++        io->Status = STATUS_DEVICE_NOT_CONNECTED;
++        return;
++    }
++
++    sequence = ready_input_feedback_begin(impl->pad, 10000);
++    feedback = impl->pad->feedback;
++    if (dualshock) apply_dualshock4_output(&feedback, packet->reportBuffer);
++    else apply_dualsense_output(&feedback, packet->reportBuffer);
++    impl->pad->feedback = feedback;
++    ready_bus_feedback_done(impl->bus, impl->pad, sequence);
++
++    io->Information = packet->reportBufferLen;
++    io->Status = STATUS_SUCCESS;
++}
++
++/* Both pads store the same factory values. These ones make the raw numbers of
++ * the input report equal to the calibrated ones of the bus: 16 per degree per
++ * second and 8192 per g. */
++static void put_calibration(BYTE *report)
++{
++    UINT i;
++
++    for (i = 0; i < 3; i++)
++    {
++        put_le16(report + 7 + 4 * i, 8640);    /* gyro at +540 degrees per second */
++        put_le16(report + 9 + 4 * i, -8640);
++        put_le16(report + 23 + 4 * i, 8192);   /* 1 g */
++        put_le16(report + 25 + 4 * i, -8192);
++    }
++    put_le16(report + 19, 540);
++    put_le16(report + 21, 540);
++}
++
++/* A locally administered address, least significant byte first. */
++static void put_address(BYTE *dst, UINT index)
++{
++    static const BYTE address[6] = {0x00, 0x44, 0x41, 0x45, 0x52, 0x02};
++    memcpy(dst, address, sizeof(address));
++    dst[0] = index + 1;
++}
++
++static void sony_get_feature_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    struct ready_device *impl = impl_from_unix_device(iface);
++    BYTE report[64] = {packet->reportId};
++    ULONG size = 0;
++
++    if (impl->identity == READY_IDENTITY_DUALSHOCK4) switch (packet->reportId)
++    {
++    case 0x02:
++        size = 37;
++        put_calibration(report);
++        break;
++    case 0x12: /* own address, constant, host address */
++        size = 16;
++        put_address(report + 1, impl->index);
++        report[7] = 0x08;
++        report[8] = 0x25;
++        break;
++    case 0x81:
++        size = 7;
++        put_address(report + 1, impl->index);
++        break;
++    case 0xa3: /* build date and time, hardware and firmware version */
++        size = 49;
++        memcpy(report + 1, "Sep 21 2018", 11);
++        memcpy(report + 17, "04:50:51", 8);
++        put_le16(report + 35, 0xb400);
++        put_le16(report + 41, 0xa00b);
++        break;
++    }
++    else switch (packet->reportId)
++    {
++    case 0x05:
++        size = 41;
++        put_calibration(report);
++        break;
++    case 0x09:
++        size = 20;
++        put_address(report + 1, impl->index);
++        report[7] = 0x08;
++        report[8] = 0x25;
++        break;
++    case 0x20: /* build date and time, hardware, firmware and update version */
++        size = 64;
++        memcpy(report + 1, "Jun 11 2023", 11);
++        memcpy(report + 12, "09:04:21", 8);
++        put_le16(report + 20, 3);
++        put_le32(report + 24, 0x00000616);
++        put_le32(report + 28, 0x0110002a);
++        put_le16(report + 44, 0x0630);
++        break;
++    }
++
++    if (!size || packet->reportBufferLen < size)
++    {
++        TRACE("iface %p, report %#x len %u not available.\n", iface, packet->reportId, (UINT)packet->reportBufferLen);
++        io->Information = 0;
++        io->Status = size ? STATUS_BUFFER_TOO_SMALL : STATUS_UNSUCCESSFUL;
++        return;
++    }
++    memcpy(packet->reportBuffer, report, size);
++    io->Information = size;
++    io->Status = STATUS_SUCCESS;
++}
++
++/* Only pairing and factory commands exist here, nothing that a virtual pad could do. */
++static void sony_set_feature_report(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    TRACE("iface %p, ignoring report %#x.\n", iface, packet->reportId);
++    io->Information = packet->reportBufferLen;
++    io->Status = STATUS_SUCCESS;
++}
++
++static const struct raw_device_vtbl sony_vtbl =
++{
++    ready_device_destroy,
++    ready_device_start,
++    ready_device_stop,
++    sony_get_report_descriptor,
++    sony_set_output_report,
++    sony_get_feature_report,
++    sony_set_feature_report,
++};
++
++static void add_device(unsigned int index, uint32_t generation, uint32_t identity)
++{
++    static const WCHAR sonyW[] = {'S','o','n','y',' ','I','n','t','e','r','a','c','t','i','v','e',' ',
++                                  'E','n','t','e','r','t','a','i','n','m','e','n','t',0};
++    static const WCHAR dualshockW[] = {'W','i','r','e','l','e','s','s',' ','C','o','n','t','r','o','l','l','e','r',0};
++    static const WCHAR dualsenseW[] = {'D','u','a','l','S','e','n','s','e',' ','W','i','r','e','l','e','s','s',' ',
++                                       'C','o','n','t','r','o','l','l','e','r',0};
++    static const WCHAR microsoftW[] = {'M','i','c','r','o','s','o','f','t',' ','C','o','r','p','o','r','a','t','i','o','n',0};
++    static const WCHAR xboxW[] = {'C','o','n','t','r','o','l','l','e','r',0};
++    struct device_desc desc =
++    {
++        .interface = -1, .bus_id = -1, .bus_type = BUS_TYPE_USB, .index = index, .direct_reads = TRUE,
++        .parent = {'/','b','u','s','/','r','e','a','d','y','/',0},
++    };
++    struct ready_device *impl;
++
++    desc.parent[11] = '0' + index;
++    if (identity == READY_IDENTITY_DUALSHOCK4 || identity == READY_IDENTITY_DUALSENSE)
++    {
++        BOOL dualshock = identity == READY_IDENTITY_DUALSHOCK4;
++
++        if (!(impl = raw_device_create(&sony_vtbl, sizeof(*impl)))) return;
++        desc.vid = 0x054c;
++        desc.pid = dualshock ? 0x09cc : 0x0ce6;
++        desc.version = 0x0100;
++        desc.interface = 3;     /* the others are the headset's */
++        desc.bus_id = 0x030000; /* HID class */
++        desc.is_hidraw = TRUE;
++        memcpy(desc.manufacturer, sonyW, sizeof(sonyW));
++        if (dualshock) memcpy(desc.product, dualshockW, sizeof(dualshockW));
++        else memcpy(desc.product, dualsenseW, sizeof(dualsenseW));
++    }
++    else
++    {
++        static const USAGE_AND_PAGE usage = {.UsagePage = HID_USAGE_PAGE_GENERIC, .Usage = HID_USAGE_GENERIC_GAMEPAD};
++
++        if (!(impl = hid_device_create(&xbox_vtbl, sizeof(*impl)))) return;
++        if (!hid_device_begin_report_descriptor(&impl->unix_device, &usage) ||
++            !hid_device_add_gamepad(&impl->unix_device) ||
++            !hid_device_add_haptics(&impl->unix_device) ||
++            !hid_device_end_report_descriptor(&impl->unix_device))
++        {
++            impl->unix_device.vtbl->destroy(&impl->unix_device);
++            free(impl);
++            return;
++        }
++        desc.vid = 0x045e;
++        desc.pid = 0x028e;
++        desc.version = 0x0114;
++        desc.is_gamepad = TRUE;
++        memcpy(desc.manufacturer, microsoftW, sizeof(microsoftW));
++        memcpy(desc.product, xboxW, sizeof(xboxW));
++    }
++
++    impl->bus = bus;
++    impl->pad = &bus->pads[index];
++    impl->index = index;
++    impl->generation = generation;
++    impl->identity = identity;
++    impl->position = atomic_load_explicit(&impl->pad->head, memory_order_acquire);
++    devices[index] = impl;
++
++    TRACE("pad %u, desc %s.\n", index, debugstr_device_desc(&desc));
++    bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc);
++}
++
++static void remove_device(struct ready_device *impl)
++{
++    static const struct ready_input_state neutral = {.battery = 255};
++
++    TRACE("pad %u.\n", impl->index);
++    queue_state(impl, &neutral, FALSE);
++    bus_event_queue_device_removed(&event_queue, &impl->unix_device);
++    devices[impl->index] = NULL;
++}
++
++/* Queues every report published since the last call, in order. */
++static void read_pad(struct ready_device *impl)
++{
++    uint32_t head = atomic_load_explicit(&impl->pad->head, memory_order_acquire);
++    struct ready_input_state state;
++    BOOL started = impl->started;
++
++    if (head - impl->position > READY_INPUT_RING)
++    {
++        WARN("pad %u lost %u reports.\n", impl->index, head - impl->position - READY_INPUT_RING);
++        impl->position = head - READY_INPUT_RING;
++    }
++    if (impl->position != head)
++    {
++        while (impl->position != head)
++        {
++            /* zero is never a report number, also when the counter wraps */
++            if (++impl->position && ready_input_read(impl->pad, impl->position, &state))
++            {
++                queue_state(impl, &state, started);
++                started = FALSE;
++            }
++        }
++        /* also for a game that only uses XInput: the owner takes this as a sign of life */
++        ready_bus_consumed(impl->pad, impl->position);
++    }
++    else if (started && ready_input_latest(impl->pad, &state)) queue_state(impl, &state, TRUE);
++    impl->started = FALSE;
++}
++
++/* Devices that the owner does not turn into pads. The IOHID bus gives exactly
++ * these to Windows, as they are. */
++static void read_others(void)
++{
++    UINT64 ids[READY_INPUT_OTHERS];
++    unsigned int i, count = 0;
++    uint32_t generation;
++
++    /* A list that changes meanwhile comes with another generation and activity. */
++    if ((generation = atomic_load(&bus->others_generation)) == others_generation) return;
++    for (i = 0; i < READY_INPUT_OTHERS; i++)
++        if ((ids[count] = atomic_load(&bus->others[i]))) count++;
++    others_generation = generation;
++    TRACE("%u other devices.\n", count);
++    iohid_bus_set_allowed(ids, count);
++}
++
++/* Returns the activity that is already handled. */
++static uint32_t read_bus(void)
++{
++    uint32_t activity = atomic_load(&bus->activity);
++    unsigned int i;
++
++    for (i = 0; i < READY_INPUT_PADS; i++)
++    {
++        struct ready_input_pad *pad = &bus->pads[i];
++        uint32_t generation = atomic_load(&pad->generation);
++        uint32_t connected = atomic_load(&pad->connected);
++        uint32_t identity = atomic_load(&pad->identity);
++
++        if (devices[i] && (!connected || devices[i]->generation != generation || devices[i]->identity != identity))
++            remove_device(devices[i]);
++        if (connected && generation && !devices[i]) add_device(i, generation, identity);
++        else if (devices[i]) read_pad(devices[i]);
++    }
++    read_others();
++    return activity;
++}
++
++/* Returns FALSE when nothing happened for OWNER_CHECK_MS. */
++static BOOL wait_activity(_Atomic uint32_t *word, _Atomic uint32_t *waiters, uint32_t value)
++{
++    static uint64_t timeout;
++    BOOL ret = TRUE;
++
++    if (!timeout) timeout = ready_bus_ticks(OWNER_CHECK_MS);
++    if (waiters) atomic_fetch_add(waiters, 1);
++    /* The writer adds to the word before it looks at the waiters. */
++    if (atomic_load(word) == value &&
++        os_sync_wait_on_address_with_timeout(word, value, sizeof(*word),
++                                             waiters ? OS_SYNC_WAIT_ON_ADDRESS_SHARED : OS_SYNC_WAIT_ON_ADDRESS_NONE,
++                                             OS_CLOCK_MACH_ABSOLUTE_TIME, timeout) < 0 && errno == ETIMEDOUT)
++        ret = FALSE;
++    if (waiters) atomic_fetch_sub(waiters, 1);
++    return ret;
++}
++
++/* Every wake of this thread is a report that a game waits for. It sleeps the
++ * rest of the time, so it can have a place in the real-time band. Below it
++ * every busy core adds milliseconds. */
++static void set_realtime_priority(void)
++{
++    struct thread_time_constraint_policy policy =
++    {
++        .period = 0,
++        .computation = ready_bus_ticks(1) / 5,
++        .constraint = ready_bus_ticks(1),
++        .preemptible = 1,
++    };
++    thread_port_t thread = pthread_mach_thread_np(pthread_self());
++    kern_return_t ret;
++
++    ret = thread_policy_set(thread, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&policy,
++                            THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++    if (ret) WARN("cannot raise the bus thread, error %d.\n", ret);
++}
++
++NTSTATUS ready_bus_init(void *args)
++{
++    const char *name = getenv(READY_INPUT_BUS_ENV);
++
++    if (!name || !*name) return STATUS_NOT_SUPPORTED;
++    TRACE("bus %s.\n", debugstr_a(name));
++    atomic_store(&stopped, 0);
++    set_realtime_priority();
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS ready_bus_wait(void *args)
++{
++    struct bus_event *result = args;
++    uint32_t activity = 0;
++    BOOL active = TRUE;
++    unsigned int i;
++
++    /* cleanup previously returned event */
++    bus_event_cleanup(result);
++    result->type = BUS_EVENT_TYPE_NONE;
++
++    while (!atomic_load(&stopped))
++    {
++        if (bus_event_queue_pop(&event_queue, result)) return STATUS_PENDING;
++
++        pthread_mutex_lock(&ready_cs);
++        if (!bus) bus = ready_bus_open();
++        /* a clean exit clears the pid, a crash shows as a silent bus */
++        if (bus && atomic_load(&bus->owner_pid) && (active || ready_bus_owner_alive(bus))) activity = read_bus();
++        else if (bus)
++        {
++            TRACE("the owner of the bus is gone.\n");
++            for (i = 0; i < READY_INPUT_PADS; i++) if (devices[i]) remove_device(devices[i]);
++            bus = NULL; /* still mapped: devices and their reports refer to it */
++            others_generation = 0;
++            iohid_bus_set_allowed(NULL, 0);
++        }
++        pthread_mutex_unlock(&ready_cs);
++
++        if (!list_empty(&event_queue)) continue;
++        if (bus) active = wait_activity(&bus->activity, &bus->activity_waiters, activity);
++        else wait_activity(&stopped, NULL, 0);
++    }
++
++    TRACE("main loop exiting\n");
++    bus_event_queue_destroy(&event_queue);
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS ready_bus_stop(void *args)
++{
++    atomic_store(&stopped, 1);
++    os_sync_wake_by_address_all(&stopped, sizeof(stopped), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++    pthread_mutex_lock(&ready_cs);
++    if (bus) wake_bus_thread(bus);
++    pthread_mutex_unlock(&ready_cs);
++    return STATUS_SUCCESS;
++}
++
++#else
++
++NTSTATUS ready_bus_init(void *args)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++NTSTATUS ready_bus_wait(void *args)
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++NTSTATUS ready_bus_stop(void *args)
++{
++    return STATUS_SUCCESS;
++}
++
++#endif /* __APPLE__ */
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index 868768d..299baa5 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -35,6 +35,7 @@
+ #include "ddk/hidpddi.h"
+ #include "wine/asm.h"
+ #include "wine/debug.h"
++#include "wine/hid.h"
+ #include "wine/list.h"
+ #include "wine/unixlib.h"
+ 
+@@ -87,6 +88,7 @@ struct device_extension
+ {
+     struct list entry;
+     DEVICE_OBJECT *device;
++    BOOL reported; /* the PnP manager knows it and will remove it, protected by device_list_cs */
+ 
+     CRITICAL_SECTION cs;
+     enum device_state state;
+@@ -439,7 +441,9 @@ static void bus_unlink_hid_device(DEVICE_OBJECT *device)
+     struct device_extension *ext = (struct device_extension *)device->DeviceExtension;
+ 
+     RtlEnterCriticalSection(&device_list_cs);
++    /* IRP_MN_REMOVE_DEVICE unlinks it again: by then another device can be in its place */
+     list_remove(&ext->entry);
++    list_init(&ext->entry);
+     RtlLeaveCriticalSection(&device_list_cs);
+ }
+ 
+@@ -473,6 +477,7 @@ static NTSTATUS build_device_relations(DEVICE_RELATIONS **devices)
+     LIST_FOR_EACH_ENTRY(ext, &device_list, struct device_extension, entry)
+     {
+         (*devices)->Objects[i] = ext->device;
++        ext->reported = TRUE;
+         call_fastcall_func1(ObfReferenceObject, ext->device);
+         i++;
+     }
+@@ -956,6 +961,33 @@ static USAGE_AND_PAGE get_device_usages(UINT64 unix_device, UINT *buttons)
+     return usages;
+ }
+ 
++static void remove_hid_device(UINT64 unix_device)
++{
++    struct device_extension *ext;
++    DEVICE_OBJECT *device;
++    BOOL reported = TRUE;
++
++    RtlEnterCriticalSection(&device_list_cs);
++    if (!(device = bus_find_unix_device(unix_device))) WARN("could not find device %#I64x\n", unix_device);
++    else
++    {
++        ext = device->DeviceExtension;
++        reported = ext->reported;
++        bus_unlink_hid_device(device);
++    }
++    RtlLeaveCriticalSection(&device_list_cs);
++
++    if (reported) IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++    else
++    {
++        /* unplugged before it was enumerated: no IRP_MN_REMOVE_DEVICE will come */
++        unix_device_remove(device);
++        ext->cs.DebugInfo->Spare[0] = 0;
++        DeleteCriticalSection(&ext->cs);
++        IoDeleteDevice(device);
++    }
++}
++
+ static DWORD bus_count;
+ static HANDLE bus_thread[16];
+ 
+@@ -969,6 +1001,7 @@ struct bus_main_params
+     unsigned int init_code;
+     unsigned int wait_code;
+     struct bus_event *bus_event;
++    BOOL exclusive; /* no other bus can have the same devices */
+ };
+ 
+ static DWORD CALLBACK bus_main_thread(void *args)
+@@ -992,12 +1025,7 @@ static DWORD CALLBACK bus_main_thread(void *args)
+         {
+         case BUS_EVENT_TYPE_NONE: break;
+         case BUS_EVENT_TYPE_DEVICE_REMOVED:
+-            RtlEnterCriticalSection(&device_list_cs);
+-            device = bus_find_unix_device(event->device);
+-            if (!device) WARN("could not find device for %s bus device %#I64x\n", debugstr_w(bus.name), event->device);
+-            else bus_unlink_hid_device(device);
+-            RtlLeaveCriticalSection(&device_list_cs);
+-            IoInvalidateDeviceRelations(bus_pdo, BusRelations);
++            remove_hid_device(event->device);
+             break;
+         case BUS_EVENT_TYPE_DEVICE_CREATED:
+         {
+@@ -1006,7 +1034,7 @@ static DWORD CALLBACK bus_main_thread(void *args)
+             UINT buttons;
+ 
+             usages = get_device_usages(event->device, &buttons);
+-            if (!desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
++            if (!bus.exclusive && !desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
+             {
+                 struct device_remove_params params = {.device = event->device};
+                 WARN("ignoring %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
+@@ -1279,6 +1307,18 @@ static void bus_options_cleanup(void)
+     list_init(&options.devices);
+ }
+ 
++static NTSTATUS ready_driver_init(void)
++{
++    struct bus_main_params bus =
++    {
++        .name = L"READY",
++        .init_code = ready_init,
++        .wait_code = ready_wait,
++        .exclusive = TRUE,
++    };
++    return bus_main_thread_start(&bus);
++}
++
+ static NTSTATUS sdl_driver_init(void)
+ {
+     struct bus_main_params bus =
+@@ -1312,6 +1352,7 @@ static NTSTATUS iohid_driver_init(void)
+         .init_args = &options,
+         .init_code = iohid_init,
+         .wait_code = iohid_wait,
++        .exclusive = options.ready_bus,
+     };
+     if (options.disable_hidraw) return STATUS_SUCCESS;
+     return bus_main_thread_start(&bus);
+@@ -1333,8 +1374,14 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+         mouse_device_create();
+         keyboard_device_create();
+ 
+-        if (!sdl_driver_init()) options.disable_input = TRUE;
+-        udev_driver_init();
++        /* With Ready's bus the physical pads belong to Ready. Only IOHID starts,
++         * for the devices that the bus lists (wheels, flight sticks). */
++        options.ready_bus = ready_driver_init() != STATUS_NOT_SUPPORTED;
++        if (!options.ready_bus)
++        {
++            if (!sdl_driver_init()) options.disable_input = TRUE;
++            udev_driver_init();
++        }
+         iohid_driver_init();
+ 
+         irp->IoStatus.Status = STATUS_SUCCESS;
+@@ -1343,6 +1390,7 @@ static NTSTATUS fdo_pnp_dispatch(DEVICE_OBJECT *device, IRP *irp)
+         irp->IoStatus.Status = STATUS_SUCCESS;
+         break;
+     case IRP_MN_REMOVE_DEVICE:
++        winebus_call(ready_stop, NULL);
+         winebus_call(sdl_stop, NULL);
+         winebus_call(udev_stop, NULL);
+         winebus_call(iohid_stop, NULL);
+@@ -1572,6 +1620,7 @@ static NTSTATUS WINAPI hid_internal_dispatch(DEVICE_OBJECT *device, IRP *irp)
+             attr->VendorID = ext->desc.vid;
+             attr->ProductID = ext->desc.pid;
+             attr->VersionNumber = ext->desc.version;
++            if (ext->desc.direct_reads) attr->Reserved[0] = HID_WINE_DIRECT_READS;
+ 
+             irp->IoStatus.Status = STATUS_SUCCESS;
+             irp->IoStatus.Information = sizeof(*attr);
+diff --git a/dlls/winebus.sys/unix_private.h b/dlls/winebus.sys/unix_private.h
+index c39c878..d6ec64d 100644
+--- a/dlls/winebus.sys/unix_private.h
++++ b/dlls/winebus.sys/unix_private.h
+@@ -222,6 +222,10 @@ struct unix_device
+ extern void *raw_device_create(const struct raw_device_vtbl *vtbl, SIZE_T size);
+ extern void *hid_device_create(const struct hid_device_vtbl *vtbl, SIZE_T size);
+ 
++extern NTSTATUS ready_bus_init(void *);
++extern NTSTATUS ready_bus_wait(void *);
++extern NTSTATUS ready_bus_stop(void *);
++
+ extern NTSTATUS sdl_bus_init(void *);
+ extern NTSTATUS sdl_bus_wait(void *);
+ extern NTSTATUS sdl_bus_stop(void *);
+@@ -233,6 +237,9 @@ extern NTSTATUS udev_bus_stop(void *);
+ extern NTSTATUS iohid_bus_init(void *);
+ extern NTSTATUS iohid_bus_wait(void *);
+ extern NTSTATUS iohid_bus_stop(void *);
++/* The only devices that the IOHID bus may open when options.ready_bus is set. */
++#define IOHID_MAX_ALLOWED 16
++extern void iohid_bus_set_allowed(const UINT64 *ids, UINT count);
+ 
+ extern void bus_event_cleanup(struct bus_event *event);
+ extern void bus_event_queue_destroy(struct list *queue);
+diff --git a/dlls/winebus.sys/unixlib.c b/dlls/winebus.sys/unixlib.c
+index b91c503..3c09445 100644
+--- a/dlls/winebus.sys/unixlib.c
++++ b/dlls/winebus.sys/unixlib.c
+@@ -307,6 +307,9 @@ static NTSTATUS unix_device_set_feature_report(void *args)
+ 
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
++    ready_bus_init,
++    ready_bus_wait,
++    ready_bus_stop,
+     sdl_bus_init,
+     sdl_bus_wait,
+     sdl_bus_stop,
+diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
+index c99971a..1956f60 100644
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -41,6 +41,7 @@ struct device_desc
+     UINT bus_id; /* USB: class << 16 | subclass << 8 | protocol, -1 when unset */
+     BOOL is_gamepad;
+     BOOL is_hidraw;
++    BOOL direct_reads; /* reports come on a real-time thread */
+ 
+     WCHAR parent[MAX_PATH]; /* backend specific string uniquely identifying the device parent */
+     UINT index;             /* index in the parent child devices, (hint only, in case of collisions) */
+@@ -66,6 +67,7 @@ struct bus_options
+     BOOL disable_udevd;
+     BOOL split_controllers;
+     BOOL map_controllers;
++    BOOL ready_bus; /* the physical devices that may be opened are listed on Ready's bus */
+     UINT mappings_count;
+     struct list devices;
+     char **mappings;
+@@ -139,6 +141,9 @@ struct device_report_params
+ 
+ enum unix_funcs
+ {
++    ready_init,
++    ready_wait,
++    ready_stop,
+     sdl_init,
+     sdl_wait,
+     sdl_stop,
+diff --git a/dlls/winexinput.sys/main.c b/dlls/winexinput.sys/main.c
+index e79bb31..5cbe12c 100644
+--- a/dlls/winexinput.sys/main.c
++++ b/dlls/winexinput.sys/main.c
+@@ -150,6 +150,9 @@ struct func_device
+     /* the Wine-specific hidden HID device, used by XInput */
+     DEVICE_OBJECT *xinput_device;
+ 
++    /* the PnP manager knows both and will remove them */
++    BOOL children_reported;
++
+     WCHAR instance_id[MAX_DEVICE_ID_LEN];
+ 
+     HIDP_VALUE_CAPS lx_caps;
+@@ -762,6 +765,7 @@ static NTSTATUS WINAPI fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
+                 devices->Count++;
+             }
+ 
++            if (devices->Count) fdo->children_reported = TRUE;
+             irp->IoStatus.Information = (ULONG_PTR)devices;
+             irp->IoStatus.Status = STATUS_SUCCESS;
+         }
+@@ -796,6 +800,13 @@ static NTSTATUS WINAPI fdo_pnp(DEVICE_OBJECT *device, IRP *irp)
+         RtlDeleteCriticalSection(&fdo->cs);
+         HidP_FreeCollectionDescription(&fdo->device_desc);
+         free(fdo->report_buf);
++        if (!fdo->children_reported)
++        {
++            /* unplugged before it was enumerated: nobody else deletes them, and
++             * their names would collide with those of a later device */
++            if (fdo->gamepad_device) IoDeleteDevice(fdo->gamepad_device);
++            if (fdo->xinput_device) IoDeleteDevice(fdo->xinput_device);
++        }
+         IoDeleteDevice(device);
+         return status;
+ 
+diff --git a/dlls/xinput1_1/Makefile.in b/dlls/xinput1_1/Makefile.in
+index d68c4cd..cc0fecf 100644
+--- a/dlls/xinput1_1/Makefile.in
++++ b/dlls/xinput1_1/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = xinput1_1.dll
++UNIXLIB   = xinput1_1.so
+ IMPORTS   = hid setupapi advapi32 user32
+ PARENTSRC = ../xinput1_3
+ 
+@@ -6,4 +7,5 @@ VER_FILEDESCRIPTION_STR = "Wine Common Controller API"
+ VER_PRODUCTVERSION      = 9,12,589,0000
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	unixlib.c
+diff --git a/dlls/xinput1_2/Makefile.in b/dlls/xinput1_2/Makefile.in
+index 308e0c8..e51a6e0 100644
+--- a/dlls/xinput1_2/Makefile.in
++++ b/dlls/xinput1_2/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = xinput1_2.dll
++UNIXLIB   = xinput1_2.so
+ IMPORTS   = hid setupapi advapi32 user32
+ PARENTSRC = ../xinput1_3
+ 
+@@ -6,4 +7,5 @@ VER_FILEDESCRIPTION_STR = "Wine Common Controller API"
+ VER_PRODUCTVERSION      = 9,14,701,0000
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	unixlib.c
+diff --git a/dlls/xinput1_3/Makefile.in b/dlls/xinput1_3/Makefile.in
+index ade51bb..1a54949 100644
+--- a/dlls/xinput1_3/Makefile.in
++++ b/dlls/xinput1_3/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = xinput1_3.dll
++UNIXLIB   = xinput1_3.so
+ IMPORTLIB = xinput
+ IMPORTS   = hid setupapi advapi32 user32
+ 
+@@ -6,4 +7,5 @@ VER_FILEDESCRIPTION_STR = "Wine Common Controller API"
+ VER_PRODUCTVERSION      = 9,15,779,0000
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	unixlib.c
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index 5b8b749..d83b8aa 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -44,6 +44,8 @@
+ 
+ #include "wine/debug.h"
+ 
++#include "unixlib.h"
++
+ DEFINE_GUID(GUID_DEVINTERFACE_WINEXINPUT,0x6c53d5fd,0x6480,0x440f,0xb6,0x18,0x47,0x67,0x50,0xc5,0xe1,0xa6);
+ 
+ /* Not defined in the headers, used only by XInputGetStateEx */
+@@ -103,6 +105,101 @@ static HANDLE key_changed_event;
+ static SRWLOCK state_lock = SRWLOCK_INIT;
+ static XINPUT_STATE current_state[XUSER_MAX_COUNT];
+ 
++/* With Ready's controller bus every call reads or writes the shared memory of
++ * the bus from the calling thread: no HID device, server request or thread. */
++static BOOL ready_bus;
++static LONG ready_disabled;
++static XINPUT_VIBRATION ready_vibration[XUSER_MAX_COUNT];
++
++static DWORD ready_bus_get_state(DWORD index, XINPUT_STATE *state)
++{
++    struct ready_get_state_params params = {.index = index, .neutral = ReadNoFence(&ready_disabled)};
++
++    C_ASSERT(sizeof(*state) == sizeof(params) - offsetof(struct ready_get_state_params, packet));
++    if (WINE_UNIX_CALL(ready_get_state, &params)) return ERROR_DEVICE_NOT_CONNECTED;
++    memcpy(state, &params.packet, sizeof(*state));
++    return ERROR_SUCCESS;
++}
++
++static DWORD ready_bus_set_vibration(DWORD index, const XINPUT_VIBRATION *vibration)
++{
++    struct ready_set_rumble_params params =
++        {.index = index, .low = vibration->wLeftMotorSpeed, .high = vibration->wRightMotorSpeed};
++
++    if (WINE_UNIX_CALL(ready_set_rumble, &params)) return ERROR_DEVICE_NOT_CONNECTED;
++    return ERROR_SUCCESS;
++}
++
++static DWORD ready_bus_set_state(DWORD index, const XINPUT_VIBRATION *vibration)
++{
++    struct ready_get_info_params params = {.index = index};
++
++    ready_vibration[index] = *vibration;
++    if (!ReadNoFence(&ready_disabled)) return ready_bus_set_vibration(index, vibration);
++    return WINE_UNIX_CALL(ready_get_info, &params) ? ERROR_DEVICE_NOT_CONNECTED : ERROR_SUCCESS;
++}
++
++static void ready_bus_enable(BOOL enable)
++{
++    static const XINPUT_VIBRATION off;
++    DWORD index;
++
++    if (InterlockedExchange(&ready_disabled, !enable) == !enable) return;
++    for (index = 0; index < XUSER_MAX_COUNT; index++)
++        ready_bus_set_vibration(index, enable ? &ready_vibration[index] : &off);
++}
++
++static DWORD ready_bus_get_capabilities(DWORD index, XINPUT_CAPABILITIES_EX *caps)
++{
++    struct ready_get_info_params params = {.index = index};
++
++    if (WINE_UNIX_CALL(ready_get_info, &params)) return ERROR_DEVICE_NOT_CONNECTED;
++    memset(caps, 0, sizeof(*caps));
++    caps->Capabilities.Type = XINPUT_DEVTYPE_GAMEPAD;
++    caps->Capabilities.SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
++    caps->Capabilities.Flags = XINPUT_CAPS_FFB_SUPPORTED;
++    /* the resolution that Windows reports for the wired Xbox 360 controller */
++    caps->Capabilities.Gamepad.wButtons = 0xf3ff;
++    caps->Capabilities.Gamepad.bLeftTrigger = 0xff;
++    caps->Capabilities.Gamepad.bRightTrigger = 0xff;
++    caps->Capabilities.Gamepad.sThumbLX = (SHORT)0xffc0;
++    caps->Capabilities.Gamepad.sThumbLY = (SHORT)0xffc0;
++    caps->Capabilities.Gamepad.sThumbRX = (SHORT)0xffc0;
++    caps->Capabilities.Gamepad.sThumbRY = (SHORT)0xffc0;
++    caps->Capabilities.Vibration.wLeftMotorSpeed = 0xff;
++    caps->Capabilities.Vibration.wRightMotorSpeed = 0xff;
++    caps->VendorId = 0x045e;
++    caps->ProductId = 0x028e;
++    caps->VersionNumber = 0x0114;
++    return ERROR_SUCCESS;
++}
++
++static DWORD ready_bus_get_battery(DWORD index, BYTE type, XINPUT_BATTERY_INFORMATION *battery)
++{
++    struct ready_get_info_params params = {.index = index};
++
++    if (WINE_UNIX_CALL(ready_get_info, &params)) return ERROR_DEVICE_NOT_CONNECTED;
++    if (type != BATTERY_DEVTYPE_GAMEPAD)
++    {
++        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
++        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++    }
++    else if (params.battery > 100)
++    {
++        battery->BatteryType = BATTERY_TYPE_WIRED;
++        battery->BatteryLevel = BATTERY_LEVEL_FULL;
++    }
++    else
++    {
++        battery->BatteryType = BATTERY_TYPE_NIMH;
++        if (params.battery < 10) battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++        else if (params.battery < 40) battery->BatteryLevel = BATTERY_LEVEL_LOW;
++        else if (params.battery < 70) battery->BatteryLevel = BATTERY_LEVEL_MEDIUM;
++        else battery->BatteryLevel = BATTERY_LEVEL_FULL;
++    }
++    return ERROR_SUCCESS;
++}
++
+ static void set_current_state(UINT index, const XINPUT_STATE *state)
+ {
+     AcquireSRWLockExclusive(&state_lock);
+@@ -835,6 +932,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+     case DLL_PROCESS_ATTACH:
+         xinput_instance = inst;
+         DisableThreadLibraryCalls(inst);
++        ready_bus = !__wine_init_unix_call() && !WINE_UNIX_CALL(ready_init, NULL);
+         break;
+     }
+     return TRUE;
+@@ -850,6 +948,12 @@ void WINAPI DECLSPEC_HOTPATCH XInputEnable(BOOL enable)
+     to the controllers. Setting to true will send the last vibration
+     value (sent to XInputSetState) to the controller and allow messages to
+     be sent */
++    if (ready_bus)
++    {
++        ready_bus_enable(!!enable);
++        return;
++    }
++
+     start_update_thread();
+ 
+     EnterCriticalSection(&xinput_cs);
+@@ -868,6 +972,12 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputSetState(DWORD index, XINPUT_VIBRATION *vib
+ 
+     TRACE("index %lu, vibration %p.\n", index, vibration);
+ 
++    if (ready_bus)
++    {
++        if (index >= XUSER_MAX_COUNT || !vibration) return ERROR_BAD_ARGUMENTS;
++        return ready_bus_set_state(index, vibration);
++    }
++
+     start_update_thread();
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+@@ -891,6 +1001,8 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
+ 
+     if (!state) return ERROR_BAD_ARGUMENTS;
+ 
++    if (ready_bus) return index < XUSER_MAX_COUNT ? ready_bus_get_state(index, state) : ERROR_BAD_ARGUMENTS;
++
+     start_update_thread();
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+@@ -1162,6 +1274,12 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetDSoundAudioDeviceGuids(DWORD index, GUID
+ 
+     if (index >= XUSER_MAX_COUNT || !render_guid || !capture_guid) return ERROR_BAD_ARGUMENTS;
+ 
++    if (ready_bus)
++    {
++        XINPUT_STATE state;
++        return (ret = ready_bus_get_state(index, &state)) ? ret : ERROR_NOT_SUPPORTED;
++    }
++
+     EnterCriticalSection(&xinput_cs);
+     ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
+     LeaveCriticalSection(&xinput_cs);
+@@ -1174,6 +1292,12 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE typ
+     static int once;
+     DWORD ret;
+ 
++    if (ready_bus)
++    {
++        if (index >= XUSER_MAX_COUNT || !battery) return ERROR_BAD_ARGUMENTS;
++        return ready_bus_get_battery(index, type, battery);
++    }
++
+     if (!once++) FIXME("index %lu, type %u, battery %p.\n", index, type, battery);
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+@@ -1192,6 +1316,8 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
+ 
+     TRACE("unk %lu, index %lu, flags %#lx, capabilities %p.\n", unk, index, flags, caps);
+ 
++    if (ready_bus) return index < XUSER_MAX_COUNT ? ready_bus_get_capabilities(index, caps) : ERROR_BAD_ARGUMENTS;
++
+     start_update_thread();
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+diff --git a/dlls/xinput1_3/unixlib.c b/dlls/xinput1_3/unixlib.c
+new file mode 100644
+index 0000000..e81cded
+--- /dev/null
++++ b/dlls/xinput1_3/unixlib.c
+@@ -0,0 +1,199 @@
++/*
++ * XInput access to the virtual controllers of Ready's bus
++ *
++ * Copyright 2026 Ready contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++
++#include "unixlib.h"
++
++#ifdef __APPLE__
++
++#include "wine/ready_input_bus.h"
++
++#define BUS_CHECK_MS 500
++
++/* What the caller saw last: the packet number changes only when the gamepad
++ * does. It fits the 16 bytes that one compare and swap covers, so any number
++ * of threads can poll without a lock. */
++union packed_state
++{
++    struct
++    {
++        UINT packet;
++        WORD buttons;
++        BYTE left_trigger, right_trigger;
++        SHORT lx, ly, rx, ry;
++    };
++    unsigned __int128 value;
++};
++C_ASSERT(sizeof(union packed_state) == 16);
++
++static union packed_state states[READY_INPUT_PADS];
++static struct ready_input_bus *_Atomic current_bus;
++static _Atomic uint64_t next_check;
++static uint64_t check_interval;
++
++/* The bus may appear, close or lose its owner at any time. Games poll every
++ * index every frame, so look at most twice per second and on one thread. */
++static struct ready_input_bus *get_bus(void)
++{
++    uint64_t now = mach_absolute_time(), next = atomic_load_explicit( &next_check, memory_order_relaxed );
++    struct ready_input_bus *bus = atomic_load_explicit( &current_bus, memory_order_acquire );
++
++    if (now >= next && atomic_compare_exchange_strong( &next_check, &next, now + check_interval ))
++    {
++        if (!bus || !ready_bus_owner_alive( bus ))
++        {
++            bus = ready_bus_open();
++            atomic_store_explicit( &current_bus, bus, memory_order_release );
++        }
++    }
++    if (bus && !atomic_load_explicit( &bus->owner_pid, memory_order_relaxed )) return NULL;
++    return bus;
++}
++
++/* A user index is the pad of the same number. DualShock and DualSense are not
++ * XInput devices, as on Windows. */
++static struct ready_input_pad *get_pad( UINT index, struct ready_input_bus **bus )
++{
++    struct ready_input_pad *pad;
++
++    if (index >= READY_INPUT_PADS || !(*bus = get_bus())) return NULL;
++    pad = &(*bus)->pads[index];
++    if (!atomic_load_explicit( &pad->connected, memory_order_acquire )) return NULL;
++    if (atomic_load_explicit( &pad->identity, memory_order_relaxed ) != READY_IDENTITY_XBOX360) return NULL;
++    return pad;
++}
++
++static NTSTATUS bus_init( void *args )
++{
++    const char *name = getenv( READY_INPUT_BUS_ENV );
++
++    if (!name || !*name) return STATUS_NOT_SUPPORTED;
++    check_interval = ready_bus_ticks( BUS_CHECK_MS );
++    get_bus();
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS bus_get_state( void *args )
++{
++    struct ready_get_state_params *params = args;
++    union packed_state old, new;
++    struct ready_input_state state;
++    struct ready_input_bus *bus;
++    struct ready_input_pad *pad;
++
++    if (!(pad = get_pad( params->index, &bus ))) return STATUS_DEVICE_NOT_CONNECTED;
++
++    old.value = __atomic_load_n( &states[params->index].value, __ATOMIC_ACQUIRE );
++    do
++    {
++        /* Read the bus after the last state: a thread that loses the race reads it
++         * again, so the packets never go back to an older report. */
++        memset( &new, 0, sizeof(new) );
++        if (ready_input_latest( pad, &state ))
++        {
++            if (!params->neutral)
++            {
++                new.buttons = state.buttons & 0xf7ff; /* without the touchpad, bit 10 is the guide */
++                new.left_trigger = state.lt >> 8;
++                new.right_trigger = state.rt >> 8;
++                new.lx = state.lx;
++                new.ly = state.ly;
++                new.rx = state.rx;
++                new.ry = state.ry;
++            }
++            ready_bus_consumed( pad, state.report );
++        }
++        new.packet = old.packet;
++        if (new.value == old.value && old.packet) break;
++        if (!++new.packet) new.packet = 1;
++    }
++    while (!__atomic_compare_exchange_n( &states[params->index].value, &old.value, new.value, FALSE,
++                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ));
++
++    memcpy( &params->packet, &new, sizeof(new) );
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS bus_get_info( void *args )
++{
++    struct ready_get_info_params *params = args;
++    struct ready_input_state state;
++    struct ready_input_bus *bus;
++    struct ready_input_pad *pad;
++
++    if (!(pad = get_pad( params->index, &bus ))) return STATUS_DEVICE_NOT_CONNECTED;
++    params->battery = ready_input_latest( pad, &state ) ? state.battery : 255;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS bus_set_rumble( void *args )
++{
++    struct ready_set_rumble_params *params = args;
++    struct ready_input_bus *bus;
++    struct ready_input_pad *pad;
++
++    if (!(pad = get_pad( params->index, &bus ))) return STATUS_DEVICE_NOT_CONNECTED;
++    ready_bus_set_rumble( bus, pad, params->low, params->high );
++    return STATUS_SUCCESS;
++}
++
++#else /* __APPLE__ */
++
++static NTSTATUS bus_init( void *args ) { return STATUS_NOT_SUPPORTED; }
++static NTSTATUS bus_get_state( void *args ) { return STATUS_NOT_SUPPORTED; }
++static NTSTATUS bus_get_info( void *args ) { return STATUS_NOT_SUPPORTED; }
++static NTSTATUS bus_set_rumble( void *args ) { return STATUS_NOT_SUPPORTED; }
++
++#endif /* __APPLE__ */
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    bus_init,
++    bus_get_state,
++    bus_get_info,
++    bus_set_rumble,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == ready_funcs_count);
++
++#ifdef _WIN64
++/* the parameters hold no pointers */
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    bus_init,
++    bus_get_state,
++    bus_get_info,
++    bus_set_rumble,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == ready_funcs_count);
++#endif
+diff --git a/dlls/xinput1_3/unixlib.h b/dlls/xinput1_3/unixlib.h
+new file mode 100644
+index 0000000..687f363
+--- /dev/null
++++ b/dlls/xinput1_3/unixlib.h
+@@ -0,0 +1,60 @@
++/*
++ * XInput access to the virtual controllers of Ready's bus
++ *
++ * Copyright 2026 Ready contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __XINPUT_UNIXLIB_H
++#define __XINPUT_UNIXLIB_H
++
++#include "wine/unixlib.h"
++
++/* No pointer inside, so the layout is the same for 32-bit callers. All calls
++ * return STATUS_DEVICE_NOT_CONNECTED when the index has no XInput controller. */
++
++struct ready_get_state_params
++{
++    UINT index;
++    UINT neutral;   /* XInputEnable( FALSE ) */
++    UINT packet;
++    WORD buttons;
++    BYTE left_trigger, right_trigger;
++    SHORT lx, ly, rx, ry;
++};
++
++struct ready_get_info_params
++{
++    UINT index;
++    UINT battery;   /* percent, 255 unknown */
++};
++
++struct ready_set_rumble_params
++{
++    UINT index;
++    WORD low, high;
++};
++
++enum ready_xinput_funcs
++{
++    ready_init,
++    ready_get_state,
++    ready_get_info,
++    ready_set_rumble,
++    ready_funcs_count
++};
++
++#endif /* __XINPUT_UNIXLIB_H */
+diff --git a/dlls/xinput1_4/Makefile.in b/dlls/xinput1_4/Makefile.in
+index bcf67eb..f30ecee 100644
+--- a/dlls/xinput1_4/Makefile.in
++++ b/dlls/xinput1_4/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = xinput1_4.dll
++UNIXLIB   = xinput1_4.so
+ IMPORTS   = hid setupapi advapi32 user32
+ PARENTSRC = ../xinput1_3
+ 
+@@ -6,4 +7,5 @@ VER_FILEDESCRIPTION_STR = "Wine Common Controller API"
+ VER_PRODUCTVERSION      = 6,3,9600,16384
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	unixlib.c
+diff --git a/dlls/xinputuap/Makefile.in b/dlls/xinputuap/Makefile.in
+index 23025ae..35e84bc 100644
+--- a/dlls/xinputuap/Makefile.in
++++ b/dlls/xinputuap/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = xinputuap.dll
++UNIXLIB   = xinputuap.so
+ IMPORTS   = hid setupapi advapi32 user32
+ PARENTSRC = ../xinput1_3
+ 
+@@ -6,4 +7,5 @@ VER_FILEDESCRIPTION_STR = "Wine Common Controller API"
+ VER_PRODUCTVERSION      = 10,0,19041,746
+ 
+ SOURCES = \
+-	main.c
++	main.c \
++	unixlib.c
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 6cb41c0..032cf84 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1139,6 +1139,8 @@ SOURCES = \
+ 	wine/mmsystem16.h \
+ 	wine/mscvpdb.h \
+ 	wine/msync_shm.h \
++	wine/ready_input_bus.h \
++	wine/ready_input_protocol.h \
+ 	wine/mssign.h \
+ 	wine/nsi.h \
+ 	wine/opengl_driver.h \
+diff --git a/include/wine/hid.h b/include/wine/hid.h
+index 9f17f7b..3424247 100644
+--- a/include/wine/hid.h
++++ b/include/wine/hid.h
+@@ -29,6 +29,10 @@
+ 
+ #define HID_MAGIC 0x8491759
+ 
++/* HID_DEVICE_ATTRIBUTES.Reserved[0] of a winebus.sys device that completes its
++ * reads on a real-time thread: hidclass.sys then needs no thread of its own. */
++#define HID_WINE_DIRECT_READS 0x5244
++
+ struct hid_collection_node
+ {
+     USAGE usage;
+diff --git a/include/wine/ready_input_bus.h b/include/wine/ready_input_bus.h
+new file mode 100644
+index 0000000..0c5dffb
+--- /dev/null
++++ b/include/wine/ready_input_bus.h
+@@ -0,0 +1,114 @@
++/*
++ * Unix-side access to Ready's controller bus, shared by winebus.sys and xinput
++ *
++ * Copyright 2026 Ready contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_READY_INPUT_BUS_H
++#define __WINE_READY_INPUT_BUS_H
++
++#ifdef __APPLE__
++
++#include <errno.h>
++#include <fcntl.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <mach/mach_time.h>
++#include <os/os_sync_wait_on_address.h>
++
++/* carried verbatim from Ready, where the mixed declarations are fine */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeclaration-after-statement"
++#include "wine/ready_input_protocol.h"
++#pragma clang diagnostic pop
++
++static inline int ready_bus_owner_alive( const struct ready_input_bus *bus )
++{
++    uint32_t pid = atomic_load_explicit( &bus->owner_pid, memory_order_acquire );
++    return pid && (!kill( pid, 0 ) || errno != ESRCH);
++}
++
++/* Maps the bus named by READY_INPUT_BUS. NULL until it exists and has a living
++ * owner. A mapping is never removed: other threads may be reading from it. */
++static inline struct ready_input_bus *ready_bus_open(void)
++{
++    const char *name = getenv( READY_INPUT_BUS_ENV );
++    struct ready_input_bus *bus = MAP_FAILED;
++    struct stat st;
++    int fd = -1;
++
++    if (!name) return NULL;
++    if (!strncmp( name, "shm:", 4 )) fd = shm_open( name + 4, O_RDWR, 0 );
++    else if (!strncmp( name, "file:", 5 )) fd = open( name + 5, O_RDWR | O_CLOEXEC );
++    if (fd < 0) return NULL;
++    if (!fstat( fd, &st ) && st.st_size >= sizeof(*bus))
++        bus = mmap( NULL, sizeof(*bus), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++    close( fd );
++    if (bus == MAP_FAILED) return NULL;
++    if (ready_input_bus_valid( bus ) && ready_bus_owner_alive( bus )) return bus;
++    munmap( bus, sizeof(*bus) );
++    return NULL;
++}
++
++static inline uint64_t ready_bus_ticks( unsigned int ms )
++{
++    mach_timebase_info_data_t timebase;
++    mach_timebase_info( &timebase );
++    return (uint64_t)ms * 1000000 * timebase.denom / timebase.numer;
++}
++
++static inline void ready_bus_wake( _Atomic uint32_t *word )
++{
++    os_sync_wake_by_address_all( word, sizeof(*word), OS_SYNC_WAKE_BY_ADDRESS_SHARED );
++}
++
++/* Latency probe. The time goes first so that a reader of the report number finds it. */
++static inline void ready_bus_consumed( struct ready_input_pad *pad, uint32_t report )
++{
++    if ((int32_t)(report - atomic_load_explicit( &pad->consumed_report, memory_order_relaxed )) <= 0) return;
++    atomic_store_explicit( &pad->consumed_time, mach_absolute_time(), memory_order_relaxed );
++    atomic_store_explicit( &pad->consumed_report, report, memory_order_release );
++}
++
++static inline void ready_bus_feedback_done( struct ready_input_bus *bus, struct ready_input_pad *pad, uint32_t locked )
++{
++    if (ready_input_feedback_end( bus, pad, locked )) ready_bus_wake( &bus->feedback_activity );
++}
++
++/* Motors only: games repeat the same values every frame, so equal ones cost nothing. */
++static inline void ready_bus_set_rumble( struct ready_input_bus *bus, struct ready_input_pad *pad,
++                                         uint16_t low, uint16_t high )
++{
++    struct ready_input_feedback current;
++    uint32_t sequence;
++
++    if (ready_input_feedback_read( pad, &current, &sequence ) && (current.valid & READY_FEEDBACK_RUMBLE) &&
++        current.low_motor == low && current.high_motor == high) return;
++    sequence = ready_input_feedback_begin( pad, 10000 );
++    pad->feedback.low_motor = low;
++    pad->feedback.high_motor = high;
++    pad->feedback.valid |= READY_FEEDBACK_RUMBLE;
++    ready_bus_feedback_done( bus, pad, sequence );
++}
++
++#endif /* __APPLE__ */
++
++#endif /* __WINE_READY_INPUT_BUS_H */
+diff --git a/include/wine/ready_input_protocol.h b/include/wine/ready_input_protocol.h
+new file mode 100644
+index 0000000..3345762
+--- /dev/null
++++ b/include/wine/ready_input_protocol.h
+@@ -0,0 +1,257 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Ready controller bus: the shared memory between the process that owns the
++ * physical controllers (the Ready launcher) and the processes that consume the
++ * virtual ones (Wine's winebus and xinput).
++ *
++ * Plain C11 with no macOS header, because Engine/Wine carries a verbatim copy.
++ * One writer per pad publishes complete states; any number of readers copy them
++ * without a lock or a system call. Nothing here blocks the writer.
++ */
++#ifndef READY_INPUT_PROTOCOL_H
++#define READY_INPUT_PROTOCOL_H
++
++#include <stdatomic.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#define READY_INPUT_MAGIC   0x504e4952u /* "RINP" */
++#define READY_INPUT_VERSION 1u
++#define READY_INPUT_PADS    4u
++#define READY_INPUT_RING    64u          /* reports per pad, power of two */
++
++#define READY_INPUT_OTHERS  16u          /* devices left to Windows, see ready_input_bus.others */
++
++/* Environment of a consumer: "shm:/name" (POSIX shared memory) or "file:/path". */
++#define READY_INPUT_BUS_ENV "READY_INPUT_BUS"
++
++enum ready_input_button {
++    READY_BUTTON_UP       = 1u << 0,
++    READY_BUTTON_DOWN     = 1u << 1,
++    READY_BUTTON_LEFT     = 1u << 2,
++    READY_BUTTON_RIGHT    = 1u << 3,
++    READY_BUTTON_START    = 1u << 4,  /* Options, Menu */
++    READY_BUTTON_BACK     = 1u << 5,  /* Create, Share, View */
++    READY_BUTTON_L3       = 1u << 6,
++    READY_BUTTON_R3       = 1u << 7,
++    READY_BUTTON_L1       = 1u << 8,
++    READY_BUTTON_R1       = 1u << 9,
++    READY_BUTTON_GUIDE    = 1u << 10, /* PS, Xbox */
++    READY_BUTTON_TOUCHPAD = 1u << 11,
++    READY_BUTTON_SOUTH    = 1u << 12, /* Cross, A: bits 0-9 and 12-15 match XInput */
++    READY_BUTTON_EAST     = 1u << 13, /* Circle, B */
++    READY_BUTTON_WEST     = 1u << 14, /* Square, X */
++    READY_BUTTON_NORTH    = 1u << 15, /* Triangle, Y */
++    READY_BUTTON_MUTE     = 1u << 16,
++    READY_BUTTON_SHARE    = 1u << 17, /* Xbox Series Share */
++    READY_BUTTON_PADDLE1  = 1u << 18, /* DualSense Edge: right back; Elite: P1 */
++    READY_BUTTON_PADDLE2  = 1u << 19, /* left back; P2 */
++    READY_BUTTON_PADDLE3  = 1u << 20, /* right Fn; P3 */
++    READY_BUTTON_PADDLE4  = 1u << 21, /* left Fn; P4 */
++};
++
++enum ready_input_identity { /* what Windows sees */
++    READY_IDENTITY_XBOX360   = 0, /* 045e:028e, XInput */
++    READY_IDENTITY_DUALSHOCK4 = 1, /* 054c:09cc, HID */
++    READY_IDENTITY_DUALSENSE = 2, /* 054c:0ce6, HID */
++};
++
++enum ready_input_capability {
++    READY_CAP_RUMBLE           = 1u << 0,
++    READY_CAP_TRIGGER_RUMBLE   = 1u << 1, /* Xbox impulse triggers */
++    READY_CAP_ADAPTIVE_TRIGGER = 1u << 2,
++    READY_CAP_LIGHTBAR         = 1u << 3,
++    READY_CAP_PLAYER_LEDS      = 1u << 4,
++    READY_CAP_TOUCHPAD         = 1u << 5,
++    READY_CAP_MOTION           = 1u << 6,
++    READY_CAP_BATTERY          = 1u << 7,
++};
++
++#define READY_TOUCH_ACTIVE 0x80000000u
++/* bit 31 active, 24-30 contact id, 12-23 y (0-1079), 0-11 x (0-1919) */
++#define READY_TOUCH(active, id, x, y) \
++    (((active) ? READY_TOUCH_ACTIVE : 0u) | (((uint32_t)(id) & 0x7fu) << 24) | \
++     (((uint32_t)(y) & 0xfffu) << 12) | ((uint32_t)(x) & 0xfffu))
++
++/* One processed report. Sticks: right and up are positive, full scale 32767. */
++struct ready_input_state {
++    uint64_t arrival_time;  /* mach_absolute_time when the physical report arrived */
++    uint64_t publish_time;  /* mach_absolute_time when it was published */
++    uint32_t report;        /* sequence number of this state, equals ring position + 1 */
++    uint32_t buttons;       /* enum ready_input_button */
++    int16_t  lx, ly, rx, ry;
++    uint16_t lt, rt;        /* 0 - 65535 */
++    int16_t  gyro[3];       /* pitch, yaw, roll: calibrated, 1/16 degree per second */
++    int16_t  accel[3];      /* calibrated, 1/8192 g */
++    uint32_t sensor_time;   /* microseconds, wraps */
++    uint32_t touch[2];      /* READY_TOUCH */
++    uint8_t  battery;       /* percent, 255 unknown */
++    uint8_t  charging;
++    uint8_t  reserved[2];
++};
++_Static_assert(sizeof(struct ready_input_state) == 64, "ready_input_state layout");
++
++struct ready_input_entry {
++    _Atomic uint32_t sequence; /* 0 while written, else state.report */
++    uint32_t reserved[15];
++    struct ready_input_state state;
++};
++_Static_assert(sizeof(struct ready_input_entry) == 128, "ready_input_entry layout");
++
++enum ready_feedback_field {
++    READY_FEEDBACK_RUMBLE         = 1u << 0,
++    READY_FEEDBACK_TRIGGER_RUMBLE = 1u << 1,
++    READY_FEEDBACK_LEFT_TRIGGER   = 1u << 2,
++    READY_FEEDBACK_RIGHT_TRIGGER  = 1u << 3,
++    READY_FEEDBACK_LIGHTBAR       = 1u << 4,
++    READY_FEEDBACK_PLAYER_LEDS    = 1u << 5,
++    READY_FEEDBACK_MUTE_LED       = 1u << 6,
++};
++
++/* What the game asks of the controller. `valid` accumulates the fields ever set. */
++struct ready_input_feedback {
++    uint32_t valid;
++    uint16_t low_motor, high_motor;         /* left heavy, right light */
++    uint16_t left_trigger_motor, right_trigger_motor;
++    uint8_t  left_trigger[11], right_trigger[11]; /* DualSense effect: mode + 10 parameters */
++    uint8_t  red, green, blue;
++    uint8_t  player_leds;
++    uint8_t  mute_led;
++    uint8_t  reserved[21];
++};
++_Static_assert(sizeof(struct ready_input_feedback) == 60, "ready_input_feedback layout");
++
++/* Every mutable group sits on its own 128-byte cache line. */
++struct ready_input_pad {
++    /* Identity. `generation` changes on every connect, disconnect or identity
++     * change: a consumer removes its device and creates it again. */
++    _Alignas(128) _Atomic uint32_t generation; /* 0 never connected */
++    _Atomic uint32_t connected;
++    _Atomic uint32_t identity;                 /* enum ready_input_identity */
++    _Atomic uint32_t capabilities;             /* enum ready_input_capability */
++    uint32_t reserved[28];
++
++    _Alignas(128) _Atomic uint32_t head;       /* last published report, 0 none */
++
++    /* Written by consumers with the odd/even protocol of ready_input_feedback_*. */
++    _Alignas(128) _Atomic uint32_t feedback_sequence;
++    struct ready_input_feedback feedback;
++
++    /* Latency probe: the last report handed to the game and when. */
++    _Alignas(128) _Atomic uint32_t consumed_report;
++    _Atomic uint64_t consumed_time;
++
++    struct ready_input_entry ring[READY_INPUT_RING];
++};
++
++struct ready_input_bus {
++    _Atomic uint32_t magic;     /* stored last, with release */
++    uint32_t version;
++    uint32_t size;              /* sizeof(struct ready_input_bus) */
++    _Atomic uint32_t owner_pid; /* 0 when the owner has closed the bus */
++    /* Wait words for os_sync_wait_on_address(..., SHARED). */
++    _Alignas(128) _Atomic uint32_t activity;          /* any report or topology change */
++    _Alignas(128) _Atomic uint32_t activity_waiters;
++    _Alignas(128) _Atomic uint32_t feedback_activity; /* any feedback change */
++    _Alignas(128) _Atomic uint32_t feedback_waiters;
++    /* Game devices that are not pads (wheels, flight sticks) and that the owner has
++     * looked at and left alone: IORegistry entry IDs, 0 for an empty place. A
++     * consumer must not open any other physical game device. The generation changes
++     * after the list did, together with `activity`. */
++    _Alignas(128) _Atomic uint32_t others_generation;
++    _Atomic uint64_t others[READY_INPUT_OTHERS];
++    _Alignas(128) struct ready_input_pad pads[READY_INPUT_PADS];
++};
++
++/* Writer side, one thread per bus. Returns 1 when a waiter needs a wake. */
++static inline int ready_input_publish(struct ready_input_bus *bus, unsigned index,
++                                      struct ready_input_state *state)
++{
++    struct ready_input_pad *pad = &bus->pads[index];
++    uint32_t report = atomic_load_explicit(&pad->head, memory_order_relaxed) + 1;
++    if (!report) report = 1;
++    struct ready_input_entry *entry = &pad->ring[(report - 1) & (READY_INPUT_RING - 1)];
++    state->report = report;
++    atomic_store_explicit(&entry->sequence, 0, memory_order_relaxed);
++    atomic_thread_fence(memory_order_release);
++    memcpy((void *)&entry->state, state, sizeof(*state));
++    atomic_store_explicit(&entry->sequence, report, memory_order_release);
++    atomic_store_explicit(&pad->head, report, memory_order_release);
++    atomic_fetch_add_explicit(&bus->activity, 1, memory_order_seq_cst);
++    return atomic_load_explicit(&bus->activity_waiters, memory_order_seq_cst) != 0;
++}
++
++/* Copies one report. 0: not published yet or already overwritten. */
++static inline int ready_input_read(const struct ready_input_pad *pad, uint32_t report,
++                                   struct ready_input_state *state)
++{
++    const struct ready_input_entry *entry = &pad->ring[(report - 1) & (READY_INPUT_RING - 1)];
++    if (!report || atomic_load_explicit(&entry->sequence, memory_order_acquire) != report) return 0;
++    memcpy(state, (const void *)&entry->state, sizeof(*state));
++    atomic_thread_fence(memory_order_acquire);
++    return atomic_load_explicit(&entry->sequence, memory_order_relaxed) == report;
++}
++
++static inline int ready_input_latest(const struct ready_input_pad *pad, struct ready_input_state *state)
++{
++    for (unsigned attempt = 0; attempt < 8; attempt++) {
++        uint32_t head = atomic_load_explicit(&pad->head, memory_order_acquire);
++        if (!head) return 0;
++        if (ready_input_read(pad, head, state)) return 1;
++    }
++    return 0;
++}
++
++/* Consumers may be several (winebus and xinput in different processes): the odd
++ * sequence is a short lock. A holder that died is overridden after `spins`. */
++static inline uint32_t ready_input_feedback_begin(struct ready_input_pad *pad, unsigned spins)
++{
++    for (;;) {
++        uint32_t sequence = atomic_load_explicit(&pad->feedback_sequence, memory_order_relaxed);
++        if (sequence & 1) {
++            if (spins) { spins--; continue; }
++            if (atomic_compare_exchange_strong_explicit(&pad->feedback_sequence, &sequence, sequence + 2,
++                                                        memory_order_acquire, memory_order_relaxed))
++                { atomic_thread_fence(memory_order_release); return sequence + 2; }
++            continue;
++        }
++        if (atomic_compare_exchange_weak_explicit(&pad->feedback_sequence, &sequence, sequence + 1,
++                                                  memory_order_acquire, memory_order_relaxed))
++            { atomic_thread_fence(memory_order_release); return sequence + 1; }
++    }
++}
++
++/* Returns 1 when the owner waits and needs a wake on bus->feedback_activity. */
++static inline int ready_input_feedback_end(struct ready_input_bus *bus, struct ready_input_pad *pad,
++                                           uint32_t locked)
++{
++    atomic_compare_exchange_strong_explicit(&pad->feedback_sequence, &locked, locked + 1,
++                                            memory_order_release, memory_order_relaxed);
++    atomic_fetch_add_explicit(&bus->feedback_activity, 1, memory_order_seq_cst);
++    return atomic_load_explicit(&bus->feedback_waiters, memory_order_seq_cst) != 0;
++}
++
++static inline int ready_input_feedback_read(const struct ready_input_pad *pad, struct ready_input_feedback *out,
++                                            uint32_t *sequence)
++{
++    for (unsigned attempt = 0; attempt < 64; attempt++) {
++        uint32_t before = atomic_load_explicit(&pad->feedback_sequence, memory_order_acquire);
++        if (before & 1) continue;
++        memcpy(out, (const void *)&pad->feedback, sizeof(*out));
++        atomic_thread_fence(memory_order_acquire);
++        if (atomic_load_explicit(&pad->feedback_sequence, memory_order_relaxed) == before) {
++            *sequence = before;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static inline int ready_input_bus_valid(const struct ready_input_bus *bus)
++{
++    return atomic_load_explicit(&bus->magic, memory_order_acquire) == READY_INPUT_MAGIC &&
++           bus->version == READY_INPUT_VERSION && bus->size == sizeof(*bus);
++}
++
++#endif
+diff --git a/server/thread.c b/server/thread.c
+index 9fac3d3..5cb16d1 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -230,6 +230,21 @@ void init_threading(void)
+         const unsigned int best_guess = 24000000U;
+         mach_ticks_per_second = best_guess;
+     }
++
++    /* Every controller report that a program reads with ReadFile or WM_INPUT
++     * goes through this thread. With all cores busy a timeshare thread waits
++     * tens of milliseconds for one, so take the same fixed priority as a time
++     * critical Windows thread. QoS classes are refused after a fork. */
++    if (getenv( "READY_INPUT_BUS" ))
++    {
++        struct thread_extended_policy extended = { .timeshare = 0 };
++        struct thread_precedence_policy precedence = { .importance = 32 };
++        mach_port_t self = mach_thread_self();
++
++        thread_policy_set( self, THREAD_EXTENDED_POLICY, (thread_policy_t)&extended, THREAD_EXTENDED_POLICY_COUNT );
++        thread_policy_set( self, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&precedence, THREAD_PRECEDENCE_POLICY_COUNT );
++        mach_port_deallocate( mach_task_self(), self );
++    }
+ }
+ 
+ static int get_mach_importance( int effective_priority )

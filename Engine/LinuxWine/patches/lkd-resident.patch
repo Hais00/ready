@@ -1,0 +1,2068 @@
+SPDX-License-Identifier: GPL-3.0-only
+Voile-LKD, Zagrios and contributors; MetalSharp
+https://github.com/metalsharp/MetalSharp-Wine.git at 39293bbe308cb8cde174c5da47e5c6455b60d810 (branch source/lkd, from Zagrios/voile-lkd)
+
+Ready integration for the host lifetime of the Linux child processes, and for
+descendants that start again as programs at execve: the family, its service and
+what Linux keeps over exec (socket state, interval timers) go with them.
+
+Windows thread priorities reach macOS: setpriority, sched_setscheduler,
+sched_setparam and sched_setattr apply nice and policy to the host thread as
+Mach policies (bounded, no privileges), also for a thread of another host
+process of the family (wineserver sets the game's threads through the family
+service), and RLIMIT_NICE allows the whole nice range so that Wine uses them.
+
+diff --git a/lkd/src/core/api.c b/lkd/src/core/api.c
+index 81a15d8..10749cf 100644
+--- a/lkd/src/core/api.c
++++ b/lkd/src/core/api.c
+@@ -66,7 +66,11 @@ int lkd_init(const lkd_engine_ops *ops)
+     return lkd_dispatch_conflicts() ? -LX_EEXIST : 0;
+ }
+ 
+-void lkd_set_current(lkd_task *t) { g_current = t; }
++void lkd_set_current(lkd_task *t)
++{
++    g_current = t;
++    if (t) lkd_task_bind_host(t);
++}
+ lkd_task *lkd_current(void) { return g_current; }
+ void *lkd_task_engine_data(const lkd_task *t) { return t->engine_data; }
+ void lkd_task_set_engine_data(lkd_task *t, void *p) { t->engine_data = p; }
+diff --git a/lkd/src/core/fdrec.c b/lkd/src/core/fdrec.c
+index 38470f6..2ebb0b9 100644
+--- a/lkd/src/core/fdrec.c
++++ b/lkd/src/core/fdrec.c
+@@ -1,11 +1,12 @@
+ /* fdrec.c: records, the host form of an open file description that has no host descriptor (fd.h). Owner: core.
+  *
+- * A record is a POSIX shm object of 16 KiB, unlinked as soon as it exists, so it lives exactly as long as a
++ * A record is a 16 KiB shared file, unlinked as soon as it exists, so it lives exactly as long as a
+  * descriptor on it (in flight in a socket buffer or held by a receiver). It is written once by the sender and only
+- * read afterwards. A received POSIX shm object has no file type bits (MESURE, net/scm.c); it is a record when its
++ * read afterwards. Ready also handles older POSIX shm objects with no type bits. It is a record when its
+  * size and magic match and its lengths are consistent. The eventfd region has the same size and its own magic.
+  */
+ #include <fcntl.h>
++#include <limits.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -29,6 +30,39 @@ _Static_assert(REC_SIZE - sizeof(struct rec_hdr) == LKD_FDREC_MAX_DATA, "record
+ 
+ static _Atomic(lkd_fdrec_import_fn) g_import[LKD_FDREC_TYPES];
+ 
++int ready_lkd_anonymous_record(void)
++{
++    const char *path = getenv("TMPDIR");
++    char fallback[PATH_MAX];
++    if (!path || !path[0]) {
++        size_t used = confstr(_CS_DARWIN_USER_TEMP_DIR, fallback, sizeof fallback);
++        if (!used || used > sizeof fallback) { errno = EACCES; return -1; }
++        path = fallback;
++    }
++    char name[PATH_MAX];
++    if (!path || path[0] != '/' || !path[1]) { errno = EACCES; return -1; }
++    int n = snprintf(name, sizeof name, "%s/.lkdrec.XXXXXX", path);
++    if (n < 0 || (size_t)n >= sizeof name) { errno = ENAMETOOLONG; return -1; }
++    int fd = mkstemp(name);
++    if (fd < 0) return -1;
++    if (unlink(name) || fcntl(fd, F_SETFD, FD_CLOEXEC)) {
++        int error = errno;
++        close(fd);
++        errno = error;
++        return -1;
++    }
++    return fd;
++}
++
++int ready_lkd_record_candidate(int fd)
++{
++    struct stat st;
++    if (fstat(fd, &st) || st.st_size != REC_SIZE) return 0;
++    /* A candidate must still match the record's own version and magic. */
++    return (st.st_mode & S_IFMT) == 0 || (S_ISREG(st.st_mode) && !st.st_nlink &&
++            st.st_uid == geteuid() && (st.st_mode & 0777) == 0600);
++}
++
+ void lkd_fdrec_register(uint32_t type, lkd_fdrec_import_fn fn)
+ {
+     if (type > 0 && type < LKD_FDREC_TYPES) atomic_store(&g_import[type], fn);
+@@ -37,17 +71,8 @@ void lkd_fdrec_register(uint32_t type, lkd_fdrec_import_fn fn)
+ int lkd_fdrec_export(uint32_t type, uint32_t status_flags, const void *data, size_t len, int *hfd)
+ {
+     if (type == 0 || type >= LKD_FDREC_TYPES || len > LKD_FDREC_MAX_DATA) return -LX_EINVAL;
+-    static _Atomic uint32_t seq;
+-    char name[32];
+-    int fd = -1;
+-    for (int i = 0; i < 16 && fd < 0; i++) {
+-        snprintf(name, sizeof name, "/lkdrec.%d.%u", (int)getpid(), atomic_fetch_add(&seq, 1));
+-        fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+-        if (fd < 0 && errno != EEXIST) return (int)LKD_HOST_ERR();
+-    }
+-    if (fd < 0) return -LX_ENFILE;
+-    shm_unlink(name);
+-    fcntl(fd, F_SETFD, FD_CLOEXEC);
++    int fd = ready_lkd_anonymous_record();
++    if (fd < 0) return (int)LKD_HOST_ERR();
+     if (ftruncate(fd, REC_SIZE) < 0) { int e = (int)LKD_HOST_ERR(); close(fd); return e; }
+     uint8_t *p = mmap(NULL, REC_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     if (p == MAP_FAILED) { int e = (int)LKD_HOST_ERR(); close(fd); return e; }
+@@ -62,8 +87,7 @@ int lkd_fdrec_export(uint32_t type, uint32_t status_flags, const void *data, siz
+ 
+ int lkd_fdrec_peek(int host_fd, uint32_t *type, uint32_t *status_flags)
+ {
+-    struct stat st;
+-    if (fstat(host_fd, &st) < 0 || (st.st_mode & S_IFMT) != 0 || st.st_size != REC_SIZE) return 0;
++    if (!ready_lkd_record_candidate(host_fd)) return 0;
+     const uint8_t *p = mmap(NULL, REC_SIZE, PROT_READ, MAP_SHARED, host_fd, 0);
+     if (p == MAP_FAILED) return 0;
+     struct rec_hdr h;
+@@ -94,8 +118,7 @@ int64_t lkd_fdrec_read(int host_fd, uint32_t type, void *data, size_t cap)
+ 
+ int lkd_fdrec_import(lkd_task *t, int host_fd, lkd_fdobj **out)
+ {
+-    struct stat st;
+-    if (fstat(host_fd, &st) < 0 || (st.st_mode & S_IFMT) != 0 || st.st_size != REC_SIZE) return 0;
++    if (!ready_lkd_record_candidate(host_fd)) return 0;
+     const uint8_t *p = mmap(NULL, REC_SIZE, PROT_READ, MAP_SHARED, host_fd, 0);
+     if (p == MAP_FAILED) return 0;
+     struct rec_hdr h;
+diff --git a/lkd/src/core/stubs_task.c b/lkd/src/core/stubs_task.c
+index c548f64..4c15633 100644
+--- a/lkd/src/core/stubs_task.c
++++ b/lkd/src/core/stubs_task.c
+@@ -219,6 +219,7 @@ LKD_WEAK int lkd_tid_list(int32_t tgid, int32_t *tids, int max)
+ }
+ 
+ LKD_WEAK void lkd_registry_publish(lkd_task *t) { (void)t; }
++LKD_WEAK void lkd_task_bind_host(lkd_task *t) { (void)t; }
+ LKD_WEAK void lkd_proc_refresh_ids(struct lkd_proc *p) { (void)p; }
+ LKD_WEAK void lkd_proc_set_layout(lkd_task *t, const struct lkd_proc_layout *l) { (void)t; (void)l; }
+ LKD_WEAK void lkd_task_wake_waiters(int32_t pid) { (void)pid; }
+diff --git a/lkd/src/fs/fs_init.c b/lkd/src/fs/fs_init.c
+index 4ecbc5b..97f4d8a 100644
+--- a/lkd/src/fs/fs_init.c
++++ b/lkd/src/fs/fs_init.c
+@@ -1,13 +1,7 @@
+ /* fs_init.c: module init, host resource setup and the module hooks (fork, exec, exit).
+  *
+- * Host setup done once by lkd_fs_init:
+- *   - RLIMIT_NOFILE of the host process is raised to min(rlim_max, kern.maxfilesperproc): every
+- *     host-backed guest descriptor holds a host descriptor, and the guest table grows to RLIMIT_NOFILE of
+- *     the guest (65536 hard by default). MESURE on this Mac: kern.maxfilesperproc = 138240.
+- *   - the host umask is set to 0: LKD applies the guest umask itself to every creation.
+- *   - mounts: the guest root (lkd_config.guest_root), and when a guest root is configured, host
+- *     directories bound at /tmp and /dev/shm ($LKD_HOST_TMP / $LKD_HOST_SHM, default
+- *     <darwin user temp dir>/lkd-<uid>/tmp and .../shm, created mode 01777).
++ * The Ready resident variant preserves the owner's umask and open file
++ * limit. Each launch supplies private temporary storage before task creation.
+  */
+ #include <fcntl.h>
+ #include <limits.h>
+@@ -28,63 +22,43 @@ static char g_shm_dir[PATH_MAX];
+ const char *lkd_fs_host_tmp_dir(void) { return g_tmp_dir; }
+ const char *lkd_fs_host_shm_dir(void) { return g_shm_dir; }
+ 
+-static void raise_nofile(void)
++/* Called only while there is no guest or surviving Wine process. */
++static int ready_private_directory(int root, const char *path, const char *name, char *out)
+ {
+-    struct rlimit rl;
+-    if (getrlimit(RLIMIT_NOFILE, &rl) < 0) return;
+-    int maxf = 0;
+-    size_t sz = sizeof maxf;
+-    rlim_t target = rl.rlim_max;
+-    if (sysctlbyname("kern.maxfilesperproc", &maxf, &sz, NULL, 0) == 0 && maxf > 0 && (rlim_t)maxf < target) target = (rlim_t)maxf;
+-    if (rl.rlim_cur >= target) return;
+-    rl.rlim_cur = target;
+-    if (setrlimit(RLIMIT_NOFILE, &rl) < 0) lkd_log("fs: cannot raise RLIMIT_NOFILE to %llu (%d)", (unsigned long long)target, errno);
++    if (mkdirat(root, name, 0700) && errno != EEXIST) return (int)LKD_HOST_ERR();
++    struct stat st;
++    if (fstatat(root, name, &st, AT_SYMLINK_NOFOLLOW)) return (int)LKD_HOST_ERR();
++    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return -LX_EACCES;
++    int n = snprintf(out, PATH_MAX, "%s/%s", path, name);
++    return n > 0 && n < PATH_MAX ? 0 : -LX_ENAMETOOLONG;
+ }
+ 
+-static int mkdirs(const char *p, mode_t m)
++int ready_lkd_private_storage(const char *scope);
++int ready_lkd_private_storage(const char *scope)
+ {
+-    char buf[PATH_MAX];
+-    snprintf(buf, sizeof buf, "%s", p);
+-    for (char *s = buf + 1; *s; s++) {
+-        if (*s != '/') continue;
+-        *s = 0;
+-        mkdir(buf, 0700);
+-        *s = '/';
+-    }
+-    if (mkdir(buf, m) < 0 && errno != EEXIST) return -1;
+-    chmod(buf, m);
++    char tmp[PATH_MAX], shm[PATH_MAX];
++    int fd = open(scope, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++    if (fd < 0) return (int)LKD_HOST_ERR();
++    int rc = ready_private_directory(fd, scope, "tmp", tmp);
++    if (!rc) rc = ready_private_directory(fd, scope, "shm", shm);
++    close(fd);
++    if (rc) return rc;
++    if (!strcmp(tmp, g_tmp_dir) && !strcmp(shm, g_shm_dir)) return 0;
++    /* Invalidate the cache first. Never run on a half-updated mount pair. */
++    g_tmp_dir[0] = g_shm_dir[0] = 0;
++    if ((rc = lkd_vfs_mount_bind("/tmp", tmp, 0))) return rc;
++    if ((rc = lkd_vfs_mount_bind("/dev/shm", shm, 0))) return rc;
++    strcpy(g_tmp_dir, tmp);
++    strcpy(g_shm_dir, shm);
+     return 0;
+ }
+ 
+-static void setup_runtime_dirs(void)
+-{
+-    char base[PATH_MAX];
+-    const char *et = getenv("LKD_HOST_TMP"), *es = getenv("LKD_HOST_SHM");
+-    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, base, sizeof base);
+-    if (!n) snprintf(base, sizeof base, "/tmp/");
+-    size_t bl = strlen(base);
+-    if (bl && base[bl - 1] == '/') base[bl - 1] = 0;
+-    if (et && et[0]) snprintf(g_tmp_dir, sizeof g_tmp_dir, "%s", et);
+-    else snprintf(g_tmp_dir, sizeof g_tmp_dir, "%s/lkd-%u/tmp", base, (unsigned)getuid());
+-    if (es && es[0]) snprintf(g_shm_dir, sizeof g_shm_dir, "%s", es);
+-    else snprintf(g_shm_dir, sizeof g_shm_dir, "%s/lkd-%u/shm", base, (unsigned)getuid());
+-    if (mkdirs(g_tmp_dir, 01777) < 0) g_tmp_dir[0] = 0;
+-    if (mkdirs(g_shm_dir, 01777) < 0) g_shm_dir[0] = 0;
+-}
+-
+ void lkd_fs_init(void)
+ {
+-    raise_nofile();
+-    umask(0);
+-    setup_runtime_dirs();
+     const lkd_config *cfg = lkd_config_get();
+     const char *root = cfg && cfg->guest_root ? cfg->guest_root : "/";
+     int rc = lkd_vfs_set_root(root);
+     if (rc < 0) lkd_log("fs: guest root %s: error %d", root, rc);
+-    if (cfg && cfg->guest_root) {
+-        if (g_tmp_dir[0] && lkd_vfs_mount_bind("/tmp", g_tmp_dir, 0) < 0) lkd_log("fs: cannot bind /tmp");
+-        if (g_shm_dir[0] && lkd_vfs_mount_bind("/dev/shm", g_shm_dir, 0) < 0) lkd_log("fs: cannot bind /dev/shm");
+-    }
+     fs_register_open();
+     fs_register_rw();
+     fs_register_stat();
+diff --git a/lkd/src/include/fd.h b/lkd/src/include/fd.h
+index a6bd907..9ee4ff4 100644
+--- a/lkd/src/include/fd.h
++++ b/lkd/src/include/fd.h
+@@ -147,6 +147,11 @@ enum {
+ };
+ #define LKD_FDREC_MAX_DATA (16384u - 32u)
+ 
++/* Ready workers have a private writable scratch directory. Seatbelt
++ * deliberately denies the global named POSIX shared memory namespace. */
++int ready_lkd_anonymous_record(void);
++int ready_lkd_record_candidate(int fd);
++
+ /* New record carrying data (at most LKD_FDREC_MAX_DATA bytes): *hfd receives a close-on-exec host descriptor.
+  * Returns 1 (one descriptor, the count export_fds returns) or -errno. */
+ int lkd_fdrec_export(uint32_t type, uint32_t status_flags, const void *data, size_t len, int *hfd);
+diff --git a/lkd/src/include/task.h b/lkd/src/include/task.h
+index a27a055..da15bb9 100644
+--- a/lkd/src/include/task.h
++++ b/lkd/src/include/task.h
+@@ -124,6 +124,10 @@ struct lkd_task {
+     int32_t nice;
+     int32_t sched_policy;
+     int32_t sched_priority;
++    /* The host thread that runs the task (a send right of ours, taken by lkd_task_bind_host), and whether
++     * nice/policy were applied to it as Mach thread policies (sys.c, under its scheduling lock). */
++    _Atomic uint32_t host_thread;  /* mach_port_t; MACH_PORT_NULL before the first bind and in a fork child */
++    int32_t host_sched;
+     uint64_t affinity;             /* cpu mask presented to the guest */
+     uint64_t nvcsw, nivcsw;        /* context switch counters for /proc status */
+     /* Syscall user dispatch (PR_SET_SYSCALL_USER_DISPATCH, [owner]): a syscall made from outside
+@@ -218,6 +222,9 @@ lkd_task *lkd_task_get(lkd_task *t);
+ void lkd_task_put(lkd_task *t);
+ /* Thread of THIS host process with that tid, or NULL. ANY, takes the registry lock briefly. */
+ lkd_task *lkd_task_lookup(int32_t tid);
++/* t now runs on the calling host thread (lkd_set_current calls it): keep a send right to that thread and
++ * give it t's nice and scheduling policy. Cheap when the binding did not change. */
++void lkd_task_bind_host(lkd_task *t);
+ /* Any process of the family. Returns 0 and fills *out, or -LX_ESRCH. */
+ int lkd_proc_lookup(int32_t pid, lkd_proc_info *out);
+ int lkd_tid_lookup(int32_t tid, lkd_tid_info *out);
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+index e5271d6..9e2c915 100644
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -419,6 +419,7 @@ int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end)
+     uint64_t p = HP_DOWN(start), e = HP_UP(end);
+     struct prun r = { 0, 0, -1, 0 };
+     mm_watch_lock();
++    ready_mm_forget(p, e);
+     while (p < e) {
+         mm_vma *v = vt_first_end_after(&mm->vt, p);
+         uint64_t q;
+@@ -461,6 +462,7 @@ int mm_host_refresh(lkd_mm *mm, uint64_t start, uint64_t end)
+ int mm_temp_access(lkd_mm *mm, uint64_t s, uint64_t e, int write)
+ {
+     (void)mm;
++    if (write) ready_mm_forget(HP_DOWN(s), HP_UP(e));
+     return mm_host_protect(HP_DOWN(s), HP_UP(e) - HP_DOWN(s), PROT_READ | (write ? PROT_WRITE : 0));
+ }
+ 
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index b56b02e..2f386ca 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -338,6 +338,7 @@ void mm_remote_fork_child(void);         /* remote.c */
+ int mm_watch_init(void);
+ void mm_watch_lock(void);                /* recursive; before the VMA lock, never across guest code, */
+ void mm_watch_unlock(void);              /* ops->invalidate_code or a copy that may hit a watched page */
++void ready_mm_forget(uint64_t start, uint64_t end); /* under the watch lock */
+ int mm_watched(uint64_t host_page_gva);
+ int mm_unwatch_bit(uint64_t host_page_gva);
+ void mm_watch_clear_all(void);
+diff --git a/lkd/src/mm/remote.c b/lkd/src/mm/remote.c
+index b23c6fa..a017040 100644
+--- a/lkd/src/mm/remote.c
++++ b/lkd/src/mm/remote.c
+@@ -1,7 +1,7 @@
+ /* remote.c: cross-process guest memory service and process_vm_readv/writev. Owner: mm.
+  *
+  * Transport: every host process that owns a production address space runs one service thread that
+- * accepts requests on an AF_UNIX socket, $TMPDIR/lkdmm.<host pid>.sock. The target process performs the
++ * accepts requests on an AF_UNIX socket inside its private family directory. The target process performs the
+  * access itself, in its own window, so it can (1) open a read-only or PROT_NONE page for a forced
+  * access (ptrace PEEK/POKE and /proc/<pid>/mem use FOLL_FORCE) and (2) invalidate its own translated
+  * code after a write, before answering. No task port, no task_for_pid, no authorization prompt.
+@@ -10,10 +10,12 @@
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+ 
+ #include "mm_priv.h"
++#include "famsvc.h"
+ 
+ enum { OP_READ = 1, OP_WRITE = 2, OP_MAPS = 3 };
+ #define RF_FORCE 1u
+@@ -149,24 +151,33 @@ static void *serve(void *arg)
+     return NULL;
+ }
+ 
+-static void sock_path(pid_t hp, char *out, size_t cap)
++static int sock_path(pid_t hp, char *out, size_t cap)
+ {
+-    const char *d = getenv("TMPDIR");
+-    if (!d || !*d || strlen(d) > 70) d = "/tmp";
+-    size_t l = strlen(d);
+-    snprintf(out, cap, "%s%slkdmm.%d.sock", d, l && d[l - 1] == '/' ? "" : "/", (int)hp);
++    /* A Wine child can leave through _exit. Use the same private
++     * namespace and retirement sweep as the other family endpoints. */
++    const char *d = lkd_famsvc_dir();
++    if (!d || hp <= 0) return -LX_EINVAL;
++    if (hp == getpid() && mkdir(d, 0700) && errno != EEXIST) return (int)LKD_HOST_ERR();
++    struct stat st;
++    if (lstat(d, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))
++        return -LX_EACCES;
++    int n = snprintf(out, cap, "%s/%d.m", d, (int)hp);
++    return n > 0 && (size_t)n < cap ? 0 : -LX_ENAMETOOLONG;
+ }
+ 
+ int mm_remote_start(void)
+ {
+     if (srv_running) return 0;
+-    sock_path(getpid(), srv_path, sizeof srv_path);
++    int error = sock_path(getpid(), srv_path, sizeof srv_path);
++    if (error) return error;
+     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+     if (fd < 0) return (int)LKD_HOST_ERR();
+     fcntl(fd, F_SETFD, FD_CLOEXEC);
+     struct sockaddr_un sa = { .sun_family = AF_UNIX };
+     snprintf(sa.sun_path, sizeof sa.sun_path, "%s", srv_path);
+-    unlink(srv_path);
++    struct stat existing;
++    if (!lstat(srv_path, &existing) && S_ISSOCK(existing.st_mode) && existing.st_uid == geteuid())
++        unlink(srv_path);
+     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(fd, 16) < 0) {
+         int64_t e = LKD_HOST_ERR();
+         close(fd);
+@@ -219,7 +230,8 @@ void mm_remote_fork_child(void)
+ static int connect_host(pid_t hp)
+ {
+     char path[104];
+-    sock_path(hp, path, sizeof path);
++    int error = sock_path(hp, path, sizeof path);
++    if (error) return error;
+     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+     if (fd < 0) return (int)LKD_HOST_ERR();
+     int one = 1;
+diff --git a/lkd/src/mm/sys.c b/lkd/src/mm/sys.c
+index 61e2903..3e92e76 100644
+--- a/lkd/src/mm/sys.c
++++ b/lkd/src/mm/sys.c
+@@ -567,8 +567,11 @@ LKD_SYSCALL(mincore)
+         if (!v) { mm_unlock(mm); return -LX_ENOMEM; }
+         uint64_t vmax = (v->end - start) >> 12;
+         if (n > vmax) n = vmax;
+-        char hv[256 / 4 + 2];
++        /* A provisioned Darwin host has one host page per guest page.
++         * Keep space for the whole batch, including a partial boundary. */
++        char hv[sizeof out + 1];
+         uint64_t hs = HP_DOWN(start), he = HP_UP(start + n * GP);
++        if ((he - hs) / mm_hps > sizeof hv) { mm_unlock(mm); return -LX_EINVAL; }
+         int r = mincore(mm_h(hs), he - hs, hv);
+         mm_unlock(mm);
+         if (r < 0) return LKD_HOST_ERR();
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+index bdc8e30..4d26b15 100644
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -38,6 +38,38 @@ static uint64_t wbits_bytes;
+ static pthread_mutex_t wlk;
+ static int wlk_ready;
+ 
++/* Ready Vulkan shadow mappings. These hold ordinary guest data. Never
++ * mark them as translated code or put a driver address in guest memory.
++ * The native caller arms each cold range at most once per mapping.
++ * Each bit covers 512 KiB. Its first write restores that entire block. */
++#define READY_CHUNK (512ull * 1024)
++#define READY_WATCHES 64
++struct ready_watch { uint64_t id, start, end, mask; };
++static struct ready_watch ready_guards[READY_WATCHES];
++static _Atomic unsigned ready_count;
++static uint64_t ready_serial;
++
++static void ready_drop(struct ready_watch *w, uint64_t bits)
++{
++    if (!w->mask) return;
++    w->mask &= ~bits;
++    if (!w->mask) atomic_fetch_sub(&ready_count, 1);
++}
++
++/* Do not widen any permissions during a VMA change. The ordinary LKD
++ * stale-protection path restores any unaffected subpages on demand. */
++void ready_mm_forget(uint64_t start, uint64_t end)
++{
++    if (!atomic_load(&ready_count) || end <= start) return;
++    for (unsigned i = 0; i < READY_WATCHES; ++i) {
++        struct ready_watch *w = &ready_guards[i];
++        if (!w->mask || start >= w->end || end <= w->start) continue;
++        const unsigned lo = start <= w->start ? 0 : (unsigned)((start - w->start) / READY_CHUNK);
++        const unsigned hi = end >= w->end ? 63 : (unsigned)((end - 1 - w->start) / READY_CHUNK);
++        ready_drop(w, (UINT64_MAX << lo) & (UINT64_MAX >> (63 - hi)));
++    }
++}
++
+ static void wlk_init(void)
+ {
+     pthread_mutexattr_t a;
+@@ -107,6 +139,7 @@ int mm_unwatch_bit(uint64_t p)
+ void mm_unwatch_range(uint64_t p, uint64_t q)
+ {
+     if (!wbits || p >= q) return;
++    ready_mm_forget(p, q);
+     if (p < mm_win.g_lo) p = mm_win.g_lo;
+     if (q > mm_win.g_hi) q = mm_win.g_hi;
+     if (p >= q) return;
+@@ -149,9 +182,121 @@ uint64_t mm_next_watched(uint64_t p, uint64_t q)
+ /* Drop every watch (fork child, exec): a fresh zero bitmap at the same address. */
+ void mm_watch_clear_all(void)
+ {
++    memset(ready_guards, 0, sizeof(ready_guards));
++    atomic_store(&ready_count, 0);
+     if (wbits) bitmap_map((void *)wbits);
+ }
+ 
++/* Caller holds the watch lock and a VMA read lock. Never arm a file,
++ * shared object, stack, executable page, code watch, or partial page. */
++static int ready_private(lkd_mm *mm, uint64_t a, uint64_t b)
++{
++    mm_vma *v = vt_find(&mm->vt, a);
++    return v && v->end >= b && v->prot == (LX_PROT_READ | LX_PROT_WRITE) &&
++        !v->bk && v->lkind == LBL_NONE && !(v->vflags & (VF_SHARED | VF_HOSTSHARED)) &&
++        mm_next_watched(a, b) == b;
++}
++
++/* Verify the actual host VM as well as the Linux permission bits before
++ * telling the decoder it can skip a read. Any hole or uncertainty is dirty. */
++static int ready_readonly(uint64_t a, uint64_t b)
++{
++    mach_vm_address_t cursor = (uintptr_t)mm_h(a), end = cursor + (b - a);
++    while (cursor < end) {
++        mach_vm_address_t region = cursor;
++        mach_vm_size_t size = 0;
++        vm_region_basic_info_data_64_t info;
++        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
++        mach_port_t object = MACH_PORT_NULL;
++        kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
++                                          (vm_region_info_t)&info, &n, &object);
++        if (object) mach_port_deallocate(mach_task_self(), object);
++        if (kr != KERN_SUCCESS || region > cursor || region + size <= cursor ||
++            info.protection != VM_PROT_READ) return 0;
++        cursor = region + size;
++    }
++    return 1;
++}
++
++/* 0 arms the requested cold blocks and returns an opaque ticket.
++ * 1 checks its remaining mask. 2 releases the ticket. All operations
++ * are performed by the calling LKD thread in its own address space. */
++uint64_t ready_lkd_mapping(uint64_t a, uint64_t size, unsigned op, uint64_t arg)
++{
++    lkd_task *task = lkd_current();
++    lkd_mm *mm = task ? task->mm : NULL;
++    if (!mm || mm != mm_win.owner || !wbits || mm_hps != 4096 || mm_win.identity || !arg || op > 2 ||
++        !in_window(a) || a < mm_win.min_addr || HP_DOWN(a) != a || !size || size > 64 * READY_CHUNK ||
++        size % READY_CHUNK || size > mm_win.g_hi - a) return 0;
++    const uint64_t b = a + size;
++    uint64_t result = 0;
++    struct ready_watch *w = NULL;
++    mm_lock(mm);
++    mm_watch_lock();
++    mrw_rdlock(&mm->vlock);
++    for (unsigned i = 0; i < READY_WATCHES; ++i) {
++        struct ready_watch *r = &ready_guards[i];
++        if (!r->mask) { if (!op && !w) w = r; continue; }
++        if (a >= r->end || b <= r->start) continue;
++        if (!op || r->id != arg || r->start != a || r->end != b) goto out;
++        w = r;
++        break;
++    }
++    if (!w) goto out;
++    if (!ready_private(mm, a, b)) {
++        if (op) ready_drop(w, UINT64_MAX);
++        goto out;
++    }
++    if (!op) {
++        if (ready_serial == UINT64_MAX) goto out;
++        *w = (struct ready_watch){ ++ready_serial, a, b, 0 };
++    }
++    uint64_t bits = op ? w->mask : arg & (UINT64_MAX >> (64 - size / READY_CHUNK));
++    while (bits) {
++        unsigned lo = (unsigned)__builtin_ctzll(bits);
++        unsigned hi = lo;
++        while (hi < 63 && (bits & (1ull << (hi + 1)))) ++hi;
++        const uint64_t group = (UINT64_MAX << lo) & (UINT64_MAX >> (63 - hi));
++        uint64_t s = a + lo * READY_CHUNK, e = a + (hi + 1) * READY_CHUNK;
++        bits &= ~group;
++        if (!op) {
++            if (!mprotect(mm_h(s), e - s, PROT_READ)) w->mask |= group;
++        } else if (op == 2) {
++            ready_drop(w, group);
++            (void)mprotect(mm_h(s), e - s, PROT_READ | PROT_WRITE);
++        } else if (!ready_readonly(s, e)) ready_drop(w, group);
++    }
++    if (!op && w->mask) { atomic_fetch_add(&ready_count, 1); result = w->id; }
++    else if (op == 1) result = w->mask;
++out:
++    mrw_rdunlock(&mm->vlock);
++    mm_watch_unlock();
++    mm_unlock(mm);
++    return result;
++}
++
++static int ready_first_write(lkd_mm *mm, uint64_t p)
++{
++    if (!atomic_load(&ready_count)) return 0;
++    int handled = 0;
++    mm_watch_lock();
++    for (unsigned i = 0; i < READY_WATCHES; ++i) {
++        struct ready_watch *w = &ready_guards[i];
++        if (!w->mask || p < w->start || p >= w->end) continue;
++        const uint64_t n = (p - w->start) / READY_CHUNK;
++        const uint64_t s = w->start + n * READY_CHUNK;
++        if (!(w->mask & (1ull << n))) break;
++        ready_drop(w, 1ull << n);
++        mrw_rdlock(&mm->vlock);
++        if (ready_private(mm, s, s + READY_CHUNK))
++            handled = !mprotect(mm_h(s), READY_CHUNK, PROT_READ | PROT_WRITE);
++        mrw_rdunlock(&mm->vlock);
++        break;
++    }
++    mm_watch_unlock();
++    return handled;
++}
++
+ static lkd_mm *cur_mm(void)
+ {
+     lkd_task *t = lkd_current();
+@@ -393,6 +538,7 @@ int lkd_mm_code_write_fault(uint64_t gva)
+     lkd_mm *mm = mm_win.owner;
+     if (!mm || !wbits || !in_window(gva)) return 0;
+     uint64_t p = HP_DOWN(gva);
++    if (ready_first_write(mm, p)) { retry_page = ~0ull; return 1; }
+     int was_watched = mm_watched(p);
+     int r = mm_unwatch_for_write(mm, gva, 1, NULL);
+     if (!r) { retry_page = ~0ull; return 0; }
+@@ -627,3 +773,18 @@ void mm_guard_open_range(lkd_mm *mm, uint64_t gva, uint64_t len, int write)
+         if (guarded) lkd_mm_guard_fault(a, write, NULL);
+     }
+ }
++
++/* Ready calls this only after checking that the entire reservation still
++ * has current and maximum protection NONE and the process family is idle. */
++int ready_lkd_release(uint64_t address, uint64_t bytes)
++{
++    if (!mm_win.reserved || mm_win.identity || mm_win.owner || !address || !bytes ||
++        mm_win.host_lo != address || mm_win.size != bytes) return -LX_EBUSY;
++    if (mach_vm_deallocate(mach_task_self(), address, bytes) != KERN_SUCCESS) return -LX_EIO;
++    if (wbits) munmap((void *)wbits, wbits_bytes);
++    wbits = NULL;
++    wbits_bytes = 0;
++    memset(&mm_win, 0, sizeof mm_win);
++    lkd_guest_base = 0;
++    return 0;
++}
+diff --git a/lkd/src/mm/window.c b/lkd/src/mm/window.c
+index 11925e7..b1a313f 100644
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -38,12 +38,10 @@ static int try_fixed(uint64_t base, uint64_t size)
+     if (base & (mm_hps - 1)) return -1;
+     if (base + size < base || base + size > MACOS_USER_TOP) return -1;
+     mach_vm_address_t a = base;
+-    if (mach_vm_allocate(mach_task_self(), &a, size, VM_FLAGS_FIXED) != KERN_SUCCESS) return -1;
+-    if (empty_range(base, size) != 0) {
+-        mach_vm_deallocate(mach_task_self(), base, size);
+-        return -1;
+-    }
+-    return 0;
++    /* Empty from the start, and never over something that is there. Allocating the range first would make an entry for
++     * each 128 MiB of it, only to drop them all: 300 ms for each program that a title starts. */
++    return mach_vm_map(mach_task_self(), &a, size, 0, VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, FALSE, VM_PROT_NONE,
++                       VM_PROT_NONE, VM_INHERIT_COPY) == KERN_SUCCESS ? 0 : -1;
+ }
+ 
+ int mm_window_reserve(uint64_t want, uint64_t size, int identity)
+diff --git a/lkd/src/net/eventfd.c b/lkd/src/net/eventfd.c
+index 8fa8ff8..ba94566 100644
+--- a/lkd/src/net/eventfd.c
++++ b/lkd/src/net/eventfd.c
+@@ -1,7 +1,7 @@
+ /* eventfd.c: eventfd and eventfd2. Models fs/eventfd.c of Linux 6.12 (eventfd_read, eventfd_write,
+  * eventfd_poll, eventfd_show_fdinfo, do_eventfd).
+  *
+- * The counter lives in a 16 KiB POSIX shared memory object mapped MAP_SHARED, so a fork child and any
++ * The counter lives in a 16 KiB anonymous file mapped MAP_SHARED, so a fork child and any
+  * process that receives the eventfd through SCM_RIGHTS share it, as Linux shares the file. Updates are
+  * lock-free (compare and swap), which survives the death of any process (CONVENTIONS 3.4).
+  *
+@@ -183,17 +183,8 @@ static int wrap(int shm_fd, struct efd_region *r, int rd, int wr, uint32_t lx_fl
+ 
+ static int efd_create(uint64_t initval, int semaphore, uint32_t lx_flags, lkd_fdobj **out)
+ {
+-    char name[32];
+-    static _Atomic uint32_t seq;
+-    int shm = -1;
+-    for (int i = 0; i < 16 && shm < 0; i++) {
+-        snprintf(name, sizeof name, "/lkdefd.%d.%u", (int)getpid(), atomic_fetch_add(&seq, 1));
+-        shm = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+-        if (shm < 0 && errno != EEXIST) return (int)LKD_HOST_ERR();
+-    }
+-    if (shm < 0) return -LX_ENFILE;
+-    shm_unlink(name);
+-    fcntl(shm, F_SETFD, FD_CLOEXEC);
++    int shm = ready_lkd_anonymous_record();
++    if (shm < 0) return (int)LKD_HOST_ERR();
+     if (ftruncate(shm, EFD_REGION) < 0) { int e = (int)LKD_HOST_ERR(); close(shm); return e; }
+     struct efd_region *r = mmap(NULL, EFD_REGION, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
+     if (r == MAP_FAILED) { int e = (int)LKD_HOST_ERR(); close(shm); return e; }
+@@ -228,12 +219,10 @@ int net_eventfd_export(lkd_fdobj *o, int *hfds)
+     return 3;
+ }
+ 
+-/* A received descriptor is an LKD eventfd region when it is a POSIX shm object (MESURE: fstat shows no
+- * file type bits) of exactly 16 KiB that starts with the magic. */
++/* Accept only 16 KiB shared records with the eventfd magic and version. */
+ int net_eventfd_is_region(int fd)
+ {
+-    struct stat st;
+-    if (fstat(fd, &st) < 0 || (st.st_mode & S_IFMT) != 0 || st.st_size != EFD_REGION) return 0;
++    if (!ready_lkd_record_candidate(fd)) return 0;
+     struct efd_region *r = mmap(NULL, EFD_REGION, PROT_READ, MAP_SHARED, fd, 0);
+     if (r == MAP_FAILED) return 0;
+     int ok = !memcmp(r->magic, EFD_MAGIC, 8) && r->version == 1;
+diff --git a/lkd/src/net/net_priv.h b/lkd/src/net/net_priv.h
+index ab2ab1f..c245793 100644
+--- a/lkd/src/net/net_priv.h
++++ b/lkd/src/net/net_priv.h
+@@ -81,6 +81,10 @@ struct net_seq_shared {
+     _Atomic uint32_t passcred[2];
+ };
+ 
++/* A host re-exec (task/reexec.c): what this process knows of a socket and its host descriptor does not say. The new
++ * image is the same program, so the state goes as it is; what names this image's memory or descriptors stays its own. */
++void net_sock_restore(struct net_sock *sk, const struct net_sock *before);
++
+ extern const lkd_fd_ops net_sock_ops;
+ static inline struct net_sock *net_sk(lkd_fdobj *o) { return o && o->ops == &net_sock_ops ? o->priv : NULL; }
+ 
+diff --git a/lkd/src/net/scm.c b/lkd/src/net/scm.c
+index 9da5a46..f6333a7 100644
+--- a/lkd/src/net/scm.c
++++ b/lkd/src/net/scm.c
+@@ -19,6 +19,7 @@
+  * shared with the sender and left untouched.
+  */
+ #include <fcntl.h>
++#include <libproc.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <sys/un.h>
+@@ -143,9 +144,10 @@ static int import_socket(int fd, lkd_fdobj **out)
+     fcntl(fd, F_SETFD, FD_CLOEXEC);
+     int e = net_sock_wrap(fd, dom, lxty, proto, nb, 0, out);
+     if (e == 0) {
+-        int acc = 0;
+-        socklen_t al = sizeof acc;
+-        if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &al) == 0 && acc) atomic_store(&net_sk(*out)->listening, 1);
++        /* Darwin does not answer SO_ACCEPTCONN (ENOPROTOOPT), but says the option here. */
++        struct socket_fdinfo info;
++        if (proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof info) == (int)sizeof info &&
++            (info.psi.soi_options & SO_ACCEPTCONN)) atomic_store(&net_sk(*out)->listening, 1);
+     }
+     return e;
+ }
+@@ -165,7 +167,8 @@ int net_scm_import(lkd_task *t, const int *hfds, int n, lkd_fdobj **objs, int ca
+         }
+         if (S_ISSOCK(st.st_mode)) {
+             e = import_socket(fd, &o);
+-        } else if ((st.st_mode & S_IFMT) == 0) {
++        } else if ((st.st_mode & S_IFMT) == 0 ||
++                   (S_ISREG(st.st_mode) && !st.st_nlink && ready_lkd_record_candidate(fd))) {
+             if (i + 2 < n && net_eventfd_is_region(fd)) {
+                 struct stat a, b;
+                 if (fstat(hfds[i + 1], &a) == 0 && fstat(hfds[i + 2], &b) == 0 && S_ISFIFO(a.st_mode) && S_ISFIFO(b.st_mode)) {
+@@ -209,8 +212,10 @@ int net_scm_import(lkd_task *t, const int *hfds, int n, lkd_fdobj **objs, int ca
+                 if (rec > 0) objs[k++] = o;
+                 continue;
+             }
+-            e = wrap_shm(fd, &o);
+-        } else {
++            if ((st.st_mode & S_IFMT) == 0) e = wrap_shm(fd, &o);
++        }
++        // A regular file without a recognized header is still a normal fd.
++        if (!S_ISSOCK(st.st_mode) && (st.st_mode & S_IFMT) != 0) {
+             int fl = fcntl(fd, F_GETFL);
+             uint32_t acc = fl < 0 ? LX_O_RDWR : ((fl & O_ACCMODE) == O_RDONLY ? LX_O_RDONLY : (fl & O_ACCMODE) == O_WRONLY ? LX_O_WRONLY : LX_O_RDWR);
+             fcntl(fd, F_SETFD, FD_CLOEXEC);
+diff --git a/lkd/src/net/socket.c b/lkd/src/net/socket.c
+index 86d3d19..5096684 100644
+--- a/lkd/src/net/socket.c
++++ b/lkd/src/net/socket.c
+@@ -349,6 +349,18 @@ int net_sock_wrap(int hfd, int domain, int type, int protocol, uint32_t lx_flags
+     return 0;
+ }
+ 
++void net_sock_restore(struct net_sock *sk, const struct net_sock *before)
++{
++    struct net_sock now = *sk;
++    memcpy(sk, before, sizeof *sk);
++    sk->abs_lock_fd = now.abs_lock_fd;
++    sk->abs_host_path = now.abs_host_path;
++    sk->nl_peer = now.nl_peer;
++    sk->seq = now.seq;
++    sk->seq_fd = now.seq_fd;
++    sk->seq_side = now.seq_side;
++}
++
+ lkd_fdobj *net_sock_get(lkd_task *t, int fd, int *err)
+ {
+     lkd_fdobj *o = lkd_fd_get(t, fd, NULL);
+diff --git a/lkd/src/sig/famsvc.c b/lkd/src/sig/famsvc.c
+index 11c0c0d..fa88e22 100644
+--- a/lkd/src/sig/famsvc.c
++++ b/lkd/src/sig/famsvc.c
+@@ -50,6 +50,7 @@ static lkd_famsvc_handler g_handlers[LKD_FAMSVC_OP_MAX];
+ static pthread_mutex_t g_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+ static char g_dir[PATH_MAX];
+ static int g_dir_ok;
++static int ready_private_directory;
+ 
+ static pthread_mutex_t g_svc_lock = PTHREAD_MUTEX_INITIALIZER; /* start/stop */
+ static int g_listen = -1;
+@@ -231,6 +232,12 @@ static int has_suffix(const char *name, const char *suffix)
+     return n > k && !strcmp(name + n - k, suffix);
+ }
+ 
++static int family_endpoint(const char *name)
++{
++    size_t digits = strspn(name, "0123456789");
++    return digits && digits <= 10 && (!strcmp(name + digits, ".s") || !strcmp(name + digits, ".m"));
++}
++
+ /* Unlink the family files of d (every "*.shm": the shared tables of futex.c, ntsync.c and sem.c) and,
+  * with sockets, its socket files, then remove d. rmdir fails while anything else is left in it. */
+ static void remove_family_dir(const char *d, int sockets)
+@@ -239,7 +246,7 @@ static void remove_family_dir(const char *d, int sockets)
+     if (!x) return;
+     struct dirent *f;
+     while ((f = readdir(x))) {
+-        if (!has_suffix(f->d_name, ".shm") && !(sockets && has_suffix(f->d_name, ".s"))) continue;
++        if (!has_suffix(f->d_name, ".shm") && !(sockets && family_endpoint(f->d_name))) continue;
+         char q[PATH_MAX];
+         snprintf(q, sizeof q, "%s/%s", d, f->d_name);
+         unlink(q);
+@@ -268,7 +275,7 @@ static void gc_stale_dirs(const char *base)
+         struct dirent *f;
+         while (!keep && (f = readdir(x))) {
+             if (!strcmp(f->d_name, ".") || !strcmp(f->d_name, "..") || has_suffix(f->d_name, ".shm")) continue;
+-            int pid = has_suffix(f->d_name, ".s") ? atoi(f->d_name) : 0;
++            int pid = family_endpoint(f->d_name) ? atoi(f->d_name) : 0;
+             keep = pid <= 0 || kill(pid, 0) == 0 || errno == EPERM;
+         }
+         closedir(x);
+@@ -277,33 +284,77 @@ static void gc_stale_dirs(const char *base)
+     closedir(b);
+ }
+ 
++int ready_lkd_clear_nt(void);
++void ready_lkd_clear_futex(void);
++void ready_lkd_clear_sem(void);
++int ready_lkd_set_service_dir(const char *directory);
++int ready_lkd_set_service_dir(const char *directory)
++{
++    if (lkd_famsvc_running() || strlen(directory) >= sizeof g_dir || ready_lkd_clear_nt()) return -LX_EBUSY;
++    ready_lkd_clear_futex();
++    ready_lkd_clear_sem();
++    strcpy(g_dir, directory);
++    ready_private_directory = g_dir_ok = !!g_dir[0];
++    return 0;
++}
++
++/* A host re-exec of the runtime (task/reexec.c): the directory and the listening socket of this process go on
++ * in its new image. Set only right before the exec, so that no other process finds them in its environment. */
++void ready_lkd_service_handoff(void);
++void ready_lkd_service_handoff(void)
++{
++    const char *d = lkd_famsvc_dir();
++    if (d) setenv("LKD_FAMSVC_DIR", d, 1);
++    if (!atomic_load(&g_running) || g_owner != getpid() || g_listen < 0) return;
++    char env[64];
++    snprintf(env, sizeof env, "%d:%d", g_listen, (int)getpid());
++    if (!setenv("LKD_FAMSVC_FD", env, 1)) fcntl(g_listen, F_SETFD, 0);
++}
++
++int ready_lkd_service_resume(int owned);
++int ready_lkd_service_resume(int owned)
++{
++    const char *d = getenv("LKD_FAMSVC_DIR");
++    int error = d && d[0] == '/' ? ready_lkd_set_service_dir(d) : -LX_EINVAL;
++    if (!error) ready_private_directory = owned;
++    unsetenv("LKD_FAMSVC_DIR");
++    return error;
++}
++
++static int adopt_inherited(const char *path)
++{
++    const char *env = getenv("LKD_FAMSVC_FD");
++    int fd = -1, pid = 0, type = 0;
++    struct sockaddr_un a;
++    socklen_t al = sizeof a, tl = sizeof type;
++    memset(&a, 0, sizeof a);
++    if (!env) return -1;
++    const int named = sscanf(env, "%d:%d", &fd, &pid) == 2 && fd > 2 && pid == (int)getpid();
++    unsetenv("LKD_FAMSVC_FD");
++    if (!named) return -1;
++    if (getsockname(fd, (struct sockaddr *)&a, &al) || a.sun_family != AF_UNIX || strcmp(a.sun_path, path) ||
++        getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || type != SOCK_STREAM) return -1;
++    return fd;
++}
++
+ const char *lkd_famsvc_dir(void)
+ {
+     pthread_mutex_lock(&g_dir_lock);
+     if (!g_dir_ok) {
+-        const char *env = getenv("LKD_FAMSVC_DIR");
+-        if (env && env[0]) {
+-            if (strlen(env) < sizeof g_dir && (mkdir(env, 0700) == 0 || errno == EEXIST)) {
+-                snprintf(g_dir, sizeof g_dir, "%s", env);
+-                g_dir_ok = 1;
+-            }
+-        } else {
+-            /* sun_path holds 104 bytes: "<dir>/<10 digits>.s" must fit. */
+-            const char *tmp = getenv("TMPDIR");
+-            char base[PATH_MAX];
+-            snprintf(base, sizeof base, "%s", tmp && tmp[0] ? tmp : "/tmp");
+-            size_t bl = strlen(base);
+-            while (bl > 1 && base[bl - 1] == '/') base[--bl] = 0;
+-            if (bl + strlen("/lkdfam.XXXXXX") + 14 > sizeof(((struct sockaddr_un *)0)->sun_path))
+-                snprintf(base, sizeof base, "/tmp");
+-            char tmpl[PATH_MAX];
+-            snprintf(tmpl, sizeof tmpl, "%s/lkdfam.XXXXXX", base);
+-            gc_stale_dirs(base);
+-            if (mkdtemp(tmpl)) {
+-                snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+-                setenv("LKD_FAMSVC_DIR", g_dir, 1);
+-                g_dir_ok = 1;
+-            }
++        /* sun_path holds 104 bytes: "<dir>/<10 digits>.s" must fit. */
++        const char *tmp = getenv("TMPDIR");
++        char base[PATH_MAX];
++        snprintf(base, sizeof base, "%s", tmp && tmp[0] ? tmp : "/tmp");
++        size_t bl = strlen(base);
++        while (bl > 1 && base[bl - 1] == '/') base[--bl] = 0;
++        if (bl + strlen("/lkdfam.XXXXXX") + 14 > sizeof(((struct sockaddr_un *)0)->sun_path))
++            snprintf(base, sizeof base, "/tmp");
++        char tmpl[PATH_MAX];
++        snprintf(tmpl, sizeof tmpl, "%s/lkdfam.XXXXXX", base);
++        gc_stale_dirs(base);
++        if (mkdtemp(tmpl)) {
++            snprintf(g_dir, sizeof g_dir, "%s", tmpl);
++            g_dir_ok = 1;
+         }
+     }
+     const char *r = g_dir_ok ? g_dir : NULL;
+@@ -466,27 +517,6 @@ static void *service_main(void *arg)
+     return NULL;
+ }
+ 
+-/* Adopt the listening socket of the previous image after a host re-exec, if it is ours. */
+-static int adopt_inherited(const char *path)
+-{
+-    const char *env = getenv("LKD_FAMSVC_FD");
+-    if (!env) return -1;
+-    int fd = -1, pid = 0;
+-    if (sscanf(env, "%d:%d", &fd, &pid) != 2 || fd < 0 || pid != (int)getpid()) return -1;
+-    struct sockaddr_un a;
+-    socklen_t al = sizeof a;
+-    memset(&a, 0, sizeof a);
+-    int acc = 0; /* SO_ACCEPTCONN is not available on Darwin (ENOPROTOOPT, measured): check SO_TYPE */
+-    socklen_t accl = sizeof acc;
+-    if (getsockname(fd, (struct sockaddr *)&a, &al) != 0 || a.sun_family != AF_UNIX ||
+-        strcmp(a.sun_path, path) != 0 ||
+-        getsockopt(fd, SOL_SOCKET, SO_TYPE, &acc, &accl) != 0 || acc != SOCK_STREAM) {
+-        if (getenv("LKD_FAMSVC_DEBUG")) lkd_log("famsvc: not adopting fd %d: errno %d fam %d path '%s' want '%s' acc %d", fd, errno, a.sun_family, a.sun_path, path, acc);
+-        return -1;
+-    }
+-    return fd;
+-}
+-
+ static void atexit_shutdown(void) { lkd_famsvc_shutdown(); }
+ 
+ static int start_locked(void)
+@@ -497,7 +527,7 @@ static int start_locked(void)
+     (void)mkdir(lkd_famsvc_dir(), 0700); /* removed by the last shutdown: a restart recreates it */
+     int fd = adopt_inherited(path);
+     if (fd >= 0) atomic_fetch_add(&st_adopted, 1);
+-    if (fd < 0) {
++    else {
+         fd = socket(AF_UNIX, SOCK_STREAM, 0);
+         if (fd < 0) return (int)LKD_HOST_ERR();
+         struct sockaddr_un a;
+@@ -512,12 +542,10 @@ static int start_locked(void)
+         }
+         chmod(path, 0600);
+     }
+-    /* Not close-on-exec on purpose: a host re-exec adopts it (LKD_FAMSVC_FD). */
+-    fcntl(fd, F_SETFD, 0);
++    /* Do not export the Linux service descriptor or change the launcher's
++     * environment, except right before a host re-exec. */
++    set_cloexec(fd);
+     set_nonblock(fd);
+-    char env[64];
+-    snprintf(env, sizeof env, "%d:%d", fd, (int)getpid());
+-    setenv("LKD_FAMSVC_FD", env, 1);
+     if (pipe(g_stop) != 0) { int e = (int)LKD_HOST_ERR(); close(fd); return e; }
+     set_cloexec(g_stop[0]); set_cloexec(g_stop[1]);
+     g_listen = fd;
+@@ -565,7 +593,7 @@ static void sweep_dir(void)
+     int live = 0;
+     struct dirent *e;
+     while ((e = readdir(dir))) {
+-        if (!has_suffix(e->d_name, ".s")) continue;
++        if (!family_endpoint(e->d_name)) continue;
+         int pid = atoi(e->d_name);
+         char p[PATH_MAX];
+         snprintf(p, sizeof p, "%s/%s", d, e->d_name);
+@@ -589,11 +617,10 @@ void lkd_famsvc_shutdown(void)
+         close(g_listen);
+         g_listen = -1;
+         atomic_store(&g_running, 0);
+-        unsetenv("LKD_FAMSVC_FD");
+         pthread_mutex_lock(&g_pool_lock);
+         pool_drop_all();
+         pthread_mutex_unlock(&g_pool_lock);
+-        sweep_dir();
++        if (!ready_private_directory) sweep_dir();
+     }
+     pthread_mutex_unlock(&g_svc_lock);
+ }
+@@ -792,7 +819,6 @@ void lkd_famsvc_fork_child(void)
+     g_stop[0] = g_stop[1] = -1;
+     atomic_store(&g_running, 0);
+     g_in_service = 0;
+-    unsetenv("LKD_FAMSVC_FD");
+     if (was) {
+         int e = start_locked();
+         if (e < 0) lkd_log("famsvc: fork child could not start its service: %d", e);
+diff --git a/lkd/src/sig/futex.c b/lkd/src/sig/futex.c
+index 60d54bc..4c17380 100644
+--- a/lkd/src/sig/futex.c
++++ b/lkd/src/sig/futex.c
+@@ -87,6 +87,13 @@ static struct fx_priv g_priv;
+ static struct fx_tab g_ptab = { 0, g_priv.b, g_priv.e, FX_PRIV_ENTRIES };
+ static struct fx_shm *g_shm;
+ static struct fx_tab g_stab;
++void ready_lkd_clear_futex(void);
++void ready_lkd_clear_futex(void)
++{
++    if (g_shm) munmap(g_shm, sizeof *g_shm);
++    g_shm = NULL;
++    memset(&g_stab, 0, sizeof g_stab);
++}
+ static pthread_mutex_t g_shm_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint32_t g_mypid;
+ 
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index 6fbf681..7871f36 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -108,6 +108,14 @@ static struct nt_shm *g_nt;
+ /* The descriptors of this host process, released at its exit (sig_ntsync_host_exit). */
+ static pthread_mutex_t g_files_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct nt_file *g_files;
++int ready_lkd_clear_nt(void);
++int ready_lkd_clear_nt(void)
++{
++    if (g_files) return -LX_EBUSY;
++    if (g_nt) munmap(g_nt, sizeof *g_nt);
++    g_nt = NULL;
++    return 0;
++}
+ static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
+ static const lkd_fd_ops g_dev_ops, g_obj_ops;
+ 
+diff --git a/lkd/src/sig/sem.c b/lkd/src/sig/sem.c
+index 66aeb7e..8518502 100644
+--- a/lkd/src/sig/sem.c
++++ b/lkd/src/sig/sem.c
+@@ -142,6 +142,12 @@ struct sem_shm {
+ };
+ 
+ static struct sem_shm *g_sem;
++void ready_lkd_clear_sem(void);
++void ready_lkd_clear_sem(void)
++{
++    if (g_sem) munmap(g_sem, sizeof *g_sem);
++    g_sem = NULL;
++}
+ static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
+ 
+ /* ---- the shared file ---------------------------------------------------------------------------- */
+diff --git a/lkd/src/task/clone.c b/lkd/src/task/clone.c
+index ad743aa..6889e23 100644
+--- a/lkd/src/task/clone.c
++++ b/lkd/src/task/clone.c
+@@ -55,6 +55,8 @@ void lkd_task_fork_child(lkd_task *t)
+ {
+     tasks_fork_child_unlock_all(t);
+     tasks_reset_after_fork(t);
++    sched_fork_child();
++    lkd_task_bind_host(t); /* the only thread of the child; copy_process() keeps nice and policy */
+     wait_forget_host_children();
+     task_new_wake_pipe(t);
+     if (g_fctx.active && g_fctx.migrate) {
+diff --git a/lkd/src/task/family.c b/lkd/src/task/family.c
+index 56909df..f22f093 100644
+--- a/lkd/src/task/family.c
++++ b/lkd/src/task/family.c
+@@ -8,6 +8,7 @@
+  * run (Linux reuses pids after wrap; a run never gets near 2^30 ids).
+  */
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -16,7 +17,7 @@
+ #include "task_priv.h"
+ 
+ #define FAM_MAGIC 0x4c4b4446u /* 'LKDF' */
+-#define FAM_VERSION 2
++#define FAM_VERSION 3
+ 
+ struct fam_hdr {
+     uint32_t magic, version;
+@@ -34,6 +35,8 @@ static struct fam_proc *g_procs;
+ static struct fam_tid *g_tids;
+ static int g_fd = -1;
+ static size_t g_size;
++static char ready_directory[PATH_MAX];
++static int32_t ready_owner;
+ static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t g_create_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+@@ -64,11 +67,21 @@ int lkd_family_create(uint32_t first_pid)
+ {
+     pthread_mutex_lock(&g_create_mutex);
+     if (g_hdr) { pthread_mutex_unlock(&g_create_mutex); return 0; }
+-    const char *dir = getenv("TMPDIR");
++    const char *dir = ready_directory[0] ? ready_directory : getenv("TMPDIR");
+     char path[1024];
+     snprintf(path, sizeof path, "%s/lkd-family-XXXXXX", dir && *dir ? dir : "/tmp");
+     int fd = mkstemp(path);
+     if (fd < 0) { int e = (int)LKD_HOST_ERR(); pthread_mutex_unlock(&g_create_mutex); return e; }
++    if (ready_directory[0]) {
++        char target[PATH_MAX];
++        int n = snprintf(target, sizeof target, "%s/processes", ready_directory);
++        if (n < 0 || (size_t)n >= sizeof target || link(path, target)) {
++            unlink(path);
++            close(fd);
++            pthread_mutex_unlock(&g_create_mutex);
++            return -LX_EEXIST;
++        }
++    }
+     unlink(path);
+     fcntl(fd, F_SETFD, FD_CLOEXEC);
+     size_t op, ot, size = layout(&op, &ot);
+@@ -92,8 +105,7 @@ int lkd_family_create(uint32_t first_pid)
+ int fam_ready(void)
+ {
+     if (g_hdr) return 0;
+-    const char *env = getenv("LKD_FAMILY_FD");
+-    if (env && *env && lkd_family_attach(-1) == 0) return 0;
++    /* A resident image never adopts a registry from the parent environment. */
+     return lkd_family_create(lkd_config_get()->first_pid);
+ }
+ 
+@@ -123,19 +135,106 @@ int lkd_family_attach(int fd)
+     size_t op, ot, want = layout(&op, &ot);
+     if (!e && (size_t)st.st_size != want) e = -LX_EINVAL;
+     if (!e) e = map_fd(fd, want);
+-    if (!e && (g_hdr->magic != FAM_MAGIC || g_hdr->version != FAM_VERSION)) {
++    if (!e && (g_hdr->magic != FAM_MAGIC || g_hdr->version != FAM_VERSION ||
++               g_hdr->size != want || g_hdr->nprocs != FAM_MAX_PROCS || g_hdr->ntids != FAM_MAX_TIDS)) {
+         munmap(g_hdr, g_size);
+         g_hdr = NULL;
++        g_procs = NULL;
++        g_tids = NULL;
++        g_size = 0;
++        g_fd = -1;
+         e = -LX_EINVAL;
+     }
+     if (!e) {
+         fcntl(fd, F_SETFD, FD_CLOEXEC);
+-        unsetenv("LKD_FAMILY_FD");
++        if (!ready_directory[0]) unsetenv("LKD_FAMILY_FD");
+     }
+     pthread_mutex_unlock(&g_create_mutex);
+     return e;
+ }
+ 
++/* Only called before LKD starts a new image. A separate Wine client can
++ * share the Linux pid namespace without adopting or waiting for the
++ * provider's Darwin children. There is no guest mount of this directory. */
++int ready_lkd_owns(const struct fam_proc *p) { return p->ready_owner == ready_owner; }
++int ready_lkd_attached(void) { return g_hdr != NULL; }
++int ready_lkd_set_service_dir(const char *directory);
++int ready_lkd_select_family(const char *folder, unsigned mode)
++{
++    const char *next = folder ? folder : "";
++    if (!ready_owner) ready_owner = getpid();
++    if (ready_owner != getpid() || mode > 2 || (!!mode != !!next[0])) return -LX_EINVAL;
++    if (!strcmp(ready_directory, next) && mode && g_hdr) return 0;
++    if (mode) {
++        char resolved[PATH_MAX];
++        struct stat st;
++        if (strlen(next) > 85 || !realpath(next, resolved) || strcmp(next, resolved) || lstat(next, &st) ||
++            !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return -LX_EACCES;
++    }
++    if (g_hdr) {
++        fam_lock();
++        int busy = 0;
++        for (int i = 0; i < FAM_MAX_PROCS; i++)
++            if (g_procs[i].info.pid && ready_lkd_owns(&g_procs[i]) &&
++                !(atomic_load(&g_procs[i].flags) & RF_ZOMBIE)) { busy = 1; break; }
++        fam_unlock();
++        if (busy) return !mode && !strcmp(ready_directory, next) ? 0 : -LX_EBUSY;
++    }
++    int err = ready_lkd_set_service_dir(next);
++    if (err) return err;
++    if (g_hdr) {
++        munmap(g_hdr, g_size);
++        close(g_fd);
++        g_hdr = NULL;
++        g_procs = NULL;
++        g_tids = NULL;
++        g_fd = -1;
++        g_size = 0;
++    }
++    strcpy(ready_directory, next);
++    if (mode != 2) return lkd_family_create(lkd_config_get()->first_pid);
++    char file[PATH_MAX];
++    snprintf(file, sizeof file, "%s/processes", next);
++    int fd = open(file, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0) return (int)LKD_HOST_ERR();
++    struct stat record;
++    if (fstat(fd, &record) || !S_ISREG(record.st_mode) || record.st_uid != geteuid() ||
++        record.st_nlink != 1 || (record.st_mode & 077)) { close(fd); return -LX_EACCES; }
++    err = lkd_family_attach(fd);
++    if (err) close(fd);
++    return err;
++}
++
++/* A descendant goes on in a fresh host program (reexec.c). The registry travels by its descriptor, the service by
++ * its directory and socket. What else this runtime keeps about the family is the process that started it. */
++void ready_lkd_service_handoff(void);
++int ready_lkd_service_resume(int owned);
++int ready_lkd_handoff(void);
++int ready_lkd_handoff(void)
++{
++    char v[32];
++    snprintf(v, sizeof v, "%d:%d", (int)ready_owner, !!ready_directory[0]);
++    if (ready_owner <= 1 || ready_owner == getpid() || setenv("LKD_FAMILY_OWNER", v, 1)) return -LX_EINVAL;
++    ready_lkd_service_handoff();
++    return 0;
++}
++
++int ready_lkd_resume(void);
++int ready_lkd_resume(void)
++{
++    const char *v = getenv("LKD_FAMILY_OWNER"), *d = getenv("LKD_FAMSVC_DIR");
++    int owner = 0, owned = 0;
++    if (ready_owner || g_hdr || !v || sscanf(v, "%d:%d", &owner, &owned) != 2 || owner <= 1 || owner == getpid()) return -LX_EINVAL;
++    if (owned && (!d || strlen(d) >= sizeof ready_directory)) return -LX_EINVAL;
++    if (owned) strcpy(ready_directory, d);
++    unsetenv("LKD_FAMILY_OWNER");
++    ready_owner = owner;
++    int e = ready_lkd_service_resume(owned);
++    if (!e) e = lkd_family_attach(-1);
++    unsetenv("LKD_FAMILY_FD");
++    return e;
++}
++
+ int32_t lkd_pid_alloc(void)
+ {
+     if (fam_ready() < 0) return -LX_EAGAIN;
+@@ -187,6 +286,7 @@ struct fam_proc *fam_proc_new(int32_t pid)
+         if (g_procs[i].info.pid == 0) {
+             memset(&g_procs[i], 0, sizeof g_procs[i]);
+             g_procs[i].info.pid = pid;
++            g_procs[i].ready_owner = ready_owner;
+             return &g_procs[i];
+         }
+     return NULL;
+diff --git a/lkd/src/task/reexec.c b/lkd/src/task/reexec.c
+index a2fe3e7..6764fd4 100644
+--- a/lkd/src/task/reexec.c
++++ b/lkd/src/task/reexec.c
+@@ -13,6 +13,7 @@
+  *     adopts for a pid whose record has this host pid (execve keeps it);
+  *   - cwd, root and umask;
+  *   - the blocked mask, ignored dispositions and pending signals (lkd_sig_exec_export);
++ *   - the interval timers;
+  *   - every descriptor left after close-on-exec, carried as SCM_RIGHTS carries it to another process
+  *     (net_scm_export: by its host descriptor, a host twin, or a record), the host descriptors made inheritable;
+  *   - the new image: its guest path, AT_EXECFN, argv and envp.
+@@ -40,13 +41,15 @@
+ #include "../net/net_priv.h"
+ 
+ #define REEXEC_MAGIC 0x4c4b5258u /* "LKRX" */
+-#define REEXEC_VERSION 1
++#define REEXEC_VERSION 2
+ #define MAX_HOST_PER_FD 8
+ 
+ int32_t lkd_exec_old_tid(void);
+ int lkd_fsctx_snapshot(lkd_task *t, char **cwd, char **root, uint32_t *umask);
+ int lkd_fsctx_restore(lkd_task *t, const char *cwd, const char *root, uint32_t umask);
+ void lkd_ptrace_reexec_adopt(lkd_task *t);
++void lkd_itimers_export(struct lkd_proc *p, int64_t v[6]);
++int lkd_itimers_import(struct lkd_proc *p, const int64_t v[6]);
+ 
+ /* ---- the handoff's encoding: little-endian integers and length-prefixed strings ---------------------- */
+ 
+@@ -184,6 +187,9 @@ int lkd_reexec_export(lkd_task *t, const lkd_exec_image *img)
+     w_u64(&w, sb ? sl : 0);
+     if (sb) w_bytes(&w, sb, sl);
+     free(sb);
++    int64_t timers[6];
++    lkd_itimers_export(p, timers);
++    w_bytes(&w, timers, sizeof timers);
+ 
+     int fds[4096];
+     int nfd = lkd_fd_list(t, fds, 4096), carried = 0;
+@@ -193,8 +199,8 @@ int lkd_reexec_export(lkd_task *t, const lkd_exec_image *img)
+         lkd_fdobj *o = lkd_fd_get(t, fds[i], &cloexec);
+         if (!o) continue;
+         int k = cloexec ? 0 : net_scm_export(o, h, MAX_HOST_PER_FD, 1);
+-        lkd_fdobj_put(o);
+         if (k <= 0) {
++            lkd_fdobj_put(o);
+             if (!cloexec) lkd_log("reexec: fd %d of pid %d cannot cross the host exec (%d): closed", fds[i], p->pid, k);
+             continue;
+         }
+@@ -211,6 +217,13 @@ int lkd_reexec_export(lkd_task *t, const lkd_exec_image *img)
+             }
+             keep[nkeep++] = h[j];
+         }
++        /* The host descriptor of a socket is always non-blocking (net/socket.c): without its own flags every
++         * socket of the new image would be, the one to wineserver too. */
++        const struct net_sock *sk = net_sk(o);
++        w_u32(&list, atomic_load(&o->status_flags));
++        w_u32(&list, sk ? (uint32_t)sizeof *sk : 0);
++        if (sk) w_bytes(&list, sk, sizeof *sk);
++        lkd_fdobj_put(o);
+         carried++;
+     }
+     w_u32(&w, (uint32_t)carried);
+@@ -293,6 +306,8 @@ lkd_task *lkd_reexec_import(lkd_reexec_info *info)
+     uint64_t sl = r_u64(&r);
+     const void *sb = r.err || r.at + sl > r.n ? NULL : r.p + r.at;
+     r.at += sb ? sl : 0;
++    int64_t timers[6];
++    r_bytes(&r, timers, sizeof timers);
+     if (r.err || !info->guest_path || !info->argv || !info->envp) {
+         free(cwd);
+         free(root);
+@@ -322,6 +337,7 @@ lkd_task *lkd_reexec_import(lkd_reexec_info *info)
+     free(cwd);
+     free(root);
+     if (sb && sl) lkd_sig_exec_import(t, sb, (size_t)sl);
++    if (lkd_itimers_import(t->proc, timers)) lkd_log("reexec: the timers of pid %d were not restored", pid);
+ 
+     uint32_t carried = r_u32(&r);
+     for (uint32_t i = 0; i < carried && !r.err; i++) {
+@@ -330,10 +346,16 @@ lkd_task *lkd_reexec_import(lkd_reexec_info *info)
+         int h[MAX_HOST_PER_FD];
+         if (k == 0 || k > MAX_HOST_PER_FD) { r.err = 1; break; }
+         for (uint32_t j = 0; j < k; j++) h[j] = (int)r_u32(&r);
++        struct net_sock before;
++        const uint32_t flags = r_u32(&r), known = r_u32(&r);
++        if (known && known != sizeof before) r.err = 1;
++        if (known && !r.err) r_bytes(&r, &before, sizeof before);
+         if (r.err) break;
+         lkd_fdobj *objs[MAX_HOST_PER_FD] = {0};
+         int n = net_scm_import(t, h, (int)k, objs, MAX_HOST_PER_FD);
+         if (n >= 1) {
++            atomic_store(&objs[0]->status_flags, (atomic_load(&objs[0]->status_flags) & ~LX_O_NONBLOCK) | (flags & LX_O_NONBLOCK));
++            if (known && net_sk(objs[0])) net_sock_restore(net_sk(objs[0]), &before);
+             int e = lkd_fd_install_at(t, guest_fd, objs[0], 0);
+             if (e < 0) lkd_log("reexec: fd %d of pid %d not restored (%d)", guest_fd, pid, e);
+         } else {
+diff --git a/lkd/src/task/sys.c b/lkd/src/task/sys.c
+index 8754713..7df2d60 100644
+--- a/lkd/src/task/sys.c
++++ b/lkd/src/task/sys.c
+@@ -3,6 +3,7 @@
+  * that answer -EPERM for a user without capabilities. Behaviors follow kernel/sys.c, kernel/sched/
+  * syscalls.c, arch/x86/kernel/process_64.c and drivers/char/random.c of Linux v6.12. */
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
+ #include <pthread.h>
+ #include <sched.h>
+ #include <stdlib.h>
+@@ -369,36 +370,237 @@ LKD_SYSCALL(sched_setaffinity)
+ 
+ LKD_SYSCALL(sched_yield) { sched_yield(); return 0; }
+ 
++#define SCHED_RESET_ON_FORK 0x40000000
++#define LKD_CAP_SYS_NICE 23
++
++/* ---- Host scheduling ------------------------------------------------------------------------------ */
++/* A guest thread is a host thread, so its nice value and policy become Mach policies of that thread, the
++ * way Wine's macOS wineserver applies Windows priorities (server/thread.c, apply_thread_priority). None
++ * needs privileges, and only SCHED_FIFO/RR leave the timeshare band (XNU's fail-safe demotes a real-time
++ * thread that overruns its computation):
++ *   SCHED_OTHER, nice 0       untouched: a thread that never left it keeps the QoS it was created with
++ *   nice -1 .. -17            precedence importance -nice * 8 / 5 (+1 .. +27), timeshare, QoS tiers unlimited
++ *   nice -18 .. -20           importance +28 .. +32 and fixed priority (timeshare off). Wine for Linux gives
++ *                             nice -19 to THREAD_PRIORITY_TIME_CRITICAL (and to HIGHEST in HIGH_PRIORITY_CLASS),
++ *                             its macOS build turns timeshare off for that same level. The priority stays in
++ *                             the task's user band (63 at most: under the kernel, WindowServer and the audio
++ *                             real-time threads), one core per such thread.
++ *   nice 1 .. 4               importance -1 .. -6, throughput tier 2 (utility), latency tier 0
++ *   nice 5 .. 19, SCHED_IDLE  importance -8 .. -31, throughput tier 5 (background), latency tier 0
++ *   SCHED_BATCH               as its nice, never fixed priority
++ *   SCHED_FIFO/RR 1 .. 99     time constraint without period, 500 ms constraint, 3 .. 50 ms computation by
++ *                             priority, preemptible (Wine's real-time class), over fixed priority +32, which is
++ *                             what stays when XNU refuses or demotes it.
++ * A priority says who runs first, not how late a sleep may end: on Linux the timer slack of a thread does not follow
++ * its nice value. Latency tier 3 lets XNU end a timer up to 75 ms late (17 sleeps of 1 ms took 65 .. 85 ms instead of
++ * 19), and a thread at the bottom of the band gets that treatment unless a tier is named.
++ * LKD_HOST_SCHED=0 in the environment records the values without applying them (A/B measurements). */
++static pthread_mutex_t g_sched_lock = PTHREAD_MUTEX_INITIALIZER; /* leaf: no LKD lock is taken under it */
++
++static int host_sched_enabled(void)
++{
++    static _Atomic int on = -1;
++    int v = atomic_load(&on);
++    if (v < 0) {
++        const char *e = getenv("LKD_HOST_SCHED");
++        v = !(e && e[0] == '0');
++        atomic_store(&on, v);
++    }
++    return v;
++}
++
++static uint32_t mach_ticks_per_second(void)
++{
++    static _Atomic uint32_t tps;
++    uint32_t v = atomic_load(&tps);
++    if (!v) {
++        mach_timebase_info_data_t tb;
++        v = mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer ? (uint32_t)(1000000000ull * tb.denom / tb.numer)
++                                                                 : 24000000u;
++        atomic_store(&tps, v);
++    }
++    return v;
++}
++
++/* Give x's recorded nice and policy to its host thread. g_sched_lock held. */
++static void host_sched_apply(lkd_task *x)
++{
++    mach_port_t th = atomic_load(&x->host_thread);
++    int pol = x->sched_policy, nice = x->nice;
++    int rt = pol == LX_SCHED_FIFO || pol == LX_SCHED_RR;
++    int dflt = pol == LX_SCHED_OTHER && nice == 0;
++    if (!th || !host_sched_enabled() || (dflt && !x->host_sched)) return;
++    thread_latency_qos_policy_data_t lat = { LATENCY_QOS_TIER_UNSPECIFIED };
++    thread_throughput_qos_policy_data_t thr = { THROUGHPUT_QOS_TIER_UNSPECIFIED };
++    thread_extended_policy_data_t ext = { TRUE };
++    thread_precedence_policy_data_t prec = { 0 };
++    if (rt) {
++        ext.timeshare = FALSE;
++        prec.importance = 32;
++    } else {
++        if (pol == LX_SCHED_IDLE) nice = 20; /* Linux treats SCHED_IDLE as nice 20 */
++        prec.importance = -nice * 8 / 5;
++        if (prec.importance < -31) prec.importance = -31;
++        if (nice <= -18 && pol != LX_SCHED_BATCH) ext.timeshare = FALSE;
++        if (nice > 0) {
++            thr.thread_throughput_qos_tier = nice >= 5 ? THROUGHPUT_QOS_TIER_5 : THROUGHPUT_QOS_TIER_2;
++            lat.thread_latency_qos_tier = LATENCY_QOS_TIER_0;
++        }
++    }
++    /* Setting these clears a QoS class the thread had (XNU thread_policy_set): a thread at nice 0 that LKD
++     * never touched is left alone above. */
++    kern_return_t kr[4] = {
++        thread_policy_set(th, THREAD_LATENCY_QOS_POLICY, (thread_policy_t)&lat, THREAD_LATENCY_QOS_POLICY_COUNT),
++        thread_policy_set(th, THREAD_THROUGHPUT_QOS_POLICY, (thread_policy_t)&thr, THREAD_THROUGHPUT_QOS_POLICY_COUNT),
++        thread_policy_set(th, THREAD_EXTENDED_POLICY, (thread_policy_t)&ext, THREAD_EXTENDED_POLICY_COUNT),
++        thread_policy_set(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, THREAD_PRECEDENCE_POLICY_COUNT),
++    };
++    for (int i = 0; i < 4; i++)
++        if (kr[i] != KERN_SUCCESS && kr[i] != MACH_SEND_INVALID_DEST && kr[i] != KERN_TERMINATED)
++            lkd_log_once("host scheduling: thread_policy_set refused (%d): nice/policy only recorded", kr[i]);
++    if (rt) {
++        uint32_t constraint = mach_ticks_per_second() / 2, most = constraint / 10;
++        int prio = x->sched_priority < 1 ? 1 : x->sched_priority > 99 ? 99 : x->sched_priority;
++        thread_time_constraint_policy_data_t tc = { 0, most * (uint32_t)(1 + (prio - 1) * 15 / 98) / 16, constraint, TRUE };
++        kern_return_t k = thread_policy_set(th, THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
++                                            THREAD_TIME_CONSTRAINT_POLICY_COUNT);
++        if (k != KERN_SUCCESS && k != MACH_SEND_INVALID_DEST && k != KERN_TERMINATED)
++            lkd_log_once("host scheduling: no time constraint policy (%d): SCHED_FIFO/RR run at fixed priority", k);
++    }
++    x->host_sched = !dflt;
++}
++
++/* Fork child: the lock may have been held by a thread that is not copied. */
++void sched_fork_child(void) { lkd_fork_reinit_mutex(&g_sched_lock, 0); }
++
++void lkd_task_bind_host(lkd_task *t)
++{
++    mach_port_t self = pthread_mach_thread_np(pthread_self());
++    if (!self || atomic_load(&t->host_thread) == self) return;
++    mach_port_t mine = mach_thread_self(); /* a reference of ours, released by the last lkd_task_put */
++    pthread_mutex_lock(&g_sched_lock);
++    mach_port_t old = atomic_exchange(&t->host_thread, mine);
++    t->host_sched = 0; /* a thread LKD has not touched yet */
++    host_sched_apply(t);
++    pthread_mutex_unlock(&g_sched_lock);
++    if (old) mach_port_deallocate(mach_task_self(), old);
++}
++
++/* setpriority(), sched_setscheduler(), sched_setparam() and sched_setattr() on one thread, run by the host
++ * process that has it. */
++enum { SCHED_SET_NICE, SCHED_SET_POLICY, SCHED_SET_ATTR };
++struct sched_req {
++    int32_t tid;
++    int32_t kind;      /* SCHED_SET_* */
++    int32_t policy;    /* -1: the target's own (sched_setparam) */
++    int32_t prio;
++    int32_t nice;
++    uint32_t euid;     /* of the caller */
++    int32_t cap_nice;  /* the caller has CAP_SYS_NICE */
++    int32_t pad;
++};
++
++/* set_one_prio_perm(), check_same_owner(): the caller's euid is the target's uid or euid. */
++static int same_owner(const lkd_task *x, uint32_t euid) { return x->proc->cred.uid == euid || x->proc->cred.euid == euid; }
++
++/* can_nice(): 20 - nice within the TARGET's RLIMIT_NICE, or CAP_SYS_NICE. */
++static int can_nice(const lkd_task *x, int nice, int cap)
++{
++    return cap || (uint64_t)(20 - nice) <= x->proc->rlimits[LX_RLIMIT_NICE].rlim_cur;
++}
++
+ static int valid_policy(int pol)
+ {
+     return pol == LX_SCHED_OTHER || pol == LX_SCHED_FIFO || pol == LX_SCHED_RR || pol == LX_SCHED_BATCH ||
+            pol == LX_SCHED_IDLE || pol == LX_SCHED_DEADLINE;
+ }
+ 
+-#define SCHED_RESET_ON_FORK 0x40000000
++static int sched_set_local(lkd_task *x, const struct sched_req *q)
++{
++    int r = 0;
++    pthread_mutex_lock(&g_sched_lock);
++    if (q->kind == SCHED_SET_NICE) {
++        /* set_one_prio() */
++        if (!q->cap_nice && !same_owner(x, q->euid)) r = -LX_EPERM;
++        else if (q->nice < x->nice && !can_nice(x, q->nice, q->cap_nice)) r = -LX_EACCES;
++        else x->nice = q->nice;
++    } else {
++        /* __sched_setscheduler() for a user caller */
++        int policy = q->policy < 0 ? x->sched_policy : q->policy, prio = q->prio;
++        int rtp = policy == LX_SCHED_FIFO || policy == LX_SCHED_RR;
++        int nice = q->kind == SCHED_SET_ATTR && !rtp ? q->nice : x->nice;
++        if (!valid_policy(policy) || policy == LX_SCHED_DEADLINE) r = -LX_EINVAL;
++        else if (rtp ? (prio < 1 || prio > 99) : prio != 0) r = -LX_EINVAL;
++        else if (!q->cap_nice) {
++            uint64_t rlim = x->proc->rlimits[LX_RLIMIT_RTPRIO].rlim_cur;
++            if (!rtp && nice < x->nice && !can_nice(x, nice, 0)) r = -LX_EPERM;
++            else if (rtp && policy != x->sched_policy && !rlim) r = -LX_EPERM;
++            else if (rtp && prio > x->sched_priority && (uint64_t)prio > rlim) r = -LX_EPERM;
++            else if (x->sched_policy == LX_SCHED_IDLE && policy != LX_SCHED_IDLE && !can_nice(x, x->nice, 0))
++                r = -LX_EPERM;
++            else if (!same_owner(x, q->euid)) r = -LX_EPERM;
++        }
++        if (!r) {
++            x->sched_policy = policy;
++            x->sched_priority = rtp ? prio : 0;
++            x->nice = nice;
++        }
++    }
++    if (!r) host_sched_apply(x);
++    pthread_mutex_unlock(&g_sched_lock);
++    if (!r) lkd_registry_publish(x);
++    return r;
++}
++
++/* TASK_OP_SET_SCHED: from a caller in another host process. wineserver gives every Windows thread priority to
++ * the game's threads this way (setpriority on their unix tid). */
++static void op_set_sched(lkd_famsvc_msg *req, lkd_famsvc_msg *resp)
++{
++    struct sched_req q;
++    if (req->len != sizeof q) { resp->status = -LX_EPROTO; return; }
++    memcpy(&q, req->data, sizeof q);
++    q.euid = req->caller_uid; /* the service's record of the caller */
++    lkd_task *x = q.tid > 0 ? lkd_task_lookup(q.tid) : NULL;
++    if (!x) { resp->status = -LX_ESRCH; return; }
++    resp->status = sched_set_local(x, &q);
++    lkd_task_put(x);
++}
+ 
+-static int64_t set_sched(lkd_task *t, int32_t pid, int policy, int prio, int keep_policy)
++static int64_t sched_set(lkd_task *t, int32_t pid, struct sched_req *q)
+ {
+-    if (pid < 0) return -LX_EINVAL;
+     struct fam_tid remote;
+     int err;
+     lkd_task *x = find_target(t, pid, &remote, &err);
+     if (err) return err;
+-    if (!x) {
+-        lkd_log_once("sched_setscheduler on a thread of another host process is not supported");
+-        return -LX_ENOSYS;
++    q->euid = t->proc->cred.euid;
++    q->cap_nice = (int32_t)((t->proc->cred.cap_eff >> LKD_CAP_SYS_NICE) & 1);
++    if (x) {
++        int r = sched_set_local(x, q);
++        lkd_task_put(x);
++        return r;
+     }
+-    if (keep_policy) policy = x->sched_policy;
+-    policy &= ~SCHED_RESET_ON_FORK;
+-    int64_t r = 0;
+-    if (!valid_policy(policy) || policy == LX_SCHED_DEADLINE) r = -LX_EINVAL;
+-    else if ((policy == LX_SCHED_FIFO || policy == LX_SCHED_RR) ? (prio < 1 || prio > 99) : prio != 0) r = -LX_EINVAL;
+-    else if (policy == LX_SCHED_FIFO || policy == LX_SCHED_RR) {
+-        /* user_check_sched_setscheduler(): needs RLIMIT_RTPRIO >= prio without CAP_SYS_NICE */
+-        if ((uint64_t)prio > t->proc->rlimits[LX_RLIMIT_RTPRIO].rlim_cur) r = -LX_EPERM;
++    if (q->kind == SCHED_SET_NICE && q->nice == remote.nice && remote.sched_policy == LX_SCHED_OTHER) {
++        /* Nothing changes (wineserver sets nice 0 on every new thread): the permission check alone. */
++        int owner = 0;
++        fam_lock();
++        struct fam_proc *p = fam_proc_find(remote.info.tgid);
++        if (p) owner = p->info.uid == q->euid || p->info.euid == q->euid;
++        fam_unlock();
++        if (p && (owner || q->cap_nice)) return 0;
+     }
+-    if (!r) { x->sched_policy = policy; x->sched_priority = prio; }
+-    lkd_task_put(x);
++    /* A thread of another host process: the process that has it checks, records, applies and publishes. */
++    q->tid = remote.info.tid;
++    lkd_famsvc_msg req, resp;
++    memset(&req, 0, sizeof req);
++    memset(&resp, 0, sizeof resp);
++    req.op = TASK_OP_SET_SCHED;
++    req.target_pid = remote.info.tgid;
++    req.target_tid = remote.info.tid;
++    req.caller_uid = q->euid;
++    req.data = q;
++    req.len = sizeof *q;
++    int r = lkd_famsvc_call_pid(remote.info.tgid, &req, &resp, 0);
++    lkd_famsvc_msg_free(&resp);
+     return r;
+ }
+ 
+@@ -409,7 +611,8 @@ LKD_SYSCALL(sched_setscheduler)
+     struct lx_sched_param sp;
+     if (lkd_user_read(LKD_ARGP(2), &sp, sizeof sp)) return -LX_EFAULT;
+     if (policy < 0) return -LX_EINVAL;
+-    return set_sched(t, LKD_ARGI(0), policy, sp.sched_priority, 0);
++    struct sched_req q = { .kind = SCHED_SET_POLICY, .policy = policy & ~SCHED_RESET_ON_FORK, .prio = sp.sched_priority };
++    return sched_set(t, LKD_ARGI(0), &q);
+ }
+ 
+ LKD_SYSCALL(sched_setparam)
+@@ -417,7 +620,8 @@ LKD_SYSCALL(sched_setparam)
+     if (!LKD_ARGP(1) || LKD_ARGI(0) < 0) return -LX_EINVAL;
+     struct lx_sched_param sp;
+     if (lkd_user_read(LKD_ARGP(1), &sp, sizeof sp)) return -LX_EFAULT;
+-    return set_sched(t, LKD_ARGI(0), 0, sp.sched_priority, 1);
++    struct sched_req q = { .kind = SCHED_SET_POLICY, .policy = -1, .prio = sp.sched_priority };
++    return sched_set(t, LKD_ARGI(0), &q);
+ }
+ 
+ LKD_SYSCALL(sched_getscheduler)
+@@ -426,7 +630,7 @@ LKD_SYSCALL(sched_getscheduler)
+     int err;
+     lkd_task *x = find_target(t, LKD_ARGI(0), &remote, &err);
+     if (err) return err;
+-    int pol = x ? x->sched_policy : LX_SCHED_OTHER; /* remote threads: only their own changes exist */
++    int pol = x ? x->sched_policy : remote.sched_policy; /* remote threads: as their process published it */
+     if (x) lkd_task_put(x);
+     return pol;
+ }
+@@ -438,7 +642,7 @@ LKD_SYSCALL(sched_getparam)
+     int err;
+     lkd_task *x = find_target(t, LKD_ARGI(0), &remote, &err);
+     if (err) return err;
+-    struct lx_sched_param sp = { x ? x->sched_priority : 0 };
++    struct lx_sched_param sp = { x ? x->sched_priority : remote.sched_priority };
+     if (x) lkd_task_put(x);
+     return lkd_user_write(LKD_ARGP(1), &sp, sizeof sp) ? -LX_EFAULT : 0;
+ }
+@@ -493,21 +697,15 @@ LKD_SYSCALL(sched_getattr)
+     if (err) return err;
+     struct lx_sched_attr a;
+     memset(&a, 0, sizeof a);
+-    a.sched_policy = x ? (uint32_t)x->sched_policy : 0;
++    a.sched_policy = (uint32_t)(x ? x->sched_policy : remote.sched_policy);
+     a.sched_nice = x ? x->nice : remote.nice;
+-    a.sched_priority = x ? (uint32_t)x->sched_priority : 0;
++    a.sched_priority = (uint32_t)(x ? x->sched_priority : remote.sched_priority);
+     a.sched_util_max = 1024; /* SCHED_CAPACITY_SCALE: uclamp default */
+     if (x) lkd_task_put(x);
+     a.size = usize < sizeof a ? usize : (uint32_t)sizeof a;
+     return lkd_user_write(LKD_ARGP(1), &a, a.size) ? -LX_EFAULT : 0;
+ }
+ 
+-static int can_nice(lkd_task *t, int nice)
+-{
+-    /* can_nice(): 20 - nice must be within RLIMIT_NICE */
+-    return (uint64_t)(20 - nice) <= t->proc->rlimits[LX_RLIMIT_NICE].rlim_cur;
+-}
+-
+ LKD_SYSCALL(sched_setattr)
+ {
+     if (!LKD_ARGP(1) || LKD_ARGI(0) < 0 || LKD_ARGUI(2)) return -LX_EINVAL;
+@@ -526,25 +724,10 @@ LKD_SYSCALL(sched_setattr)
+     if (!valid_policy(pol)) return -LX_EINVAL;
+     if (pol == LX_SCHED_DEADLINE) return -LX_EPERM; /* needs CAP_SYS_NICE */
+     if (a.sched_flags & ~0x7full) return -LX_EINVAL;
+-    struct fam_tid remote;
+-    int err;
+-    lkd_task *x = find_target(t, LKD_ARGI(0), &remote, &err);
+-    if (err) return err;
+-    if (!x) {
+-        lkd_log_once("sched_setattr on a thread of another host process is not supported");
+-        return -LX_ENOSYS;
+-    }
+-    int64_t r;
+-    if (pol == LX_SCHED_FIFO || pol == LX_SCHED_RR) {
+-        lkd_task_put(x);
+-        return set_sched(t, LKD_ARGI(0), pol, (int)a.sched_priority, 0);
+-    }
+     int nice = a.sched_nice < -20 ? -20 : a.sched_nice > 19 ? 19 : a.sched_nice;
+-    if (a.sched_priority != 0) r = -LX_EINVAL;
+-    else if (nice < x->nice && !can_nice(t, nice)) r = -LX_EPERM;
+-    else { x->sched_policy = pol; x->sched_priority = 0; x->nice = nice; r = 0; }
+-    lkd_task_put(x);
+-    return r;
++    struct sched_req q = { .kind = SCHED_SET_ATTR, .policy = pol, .prio = (int32_t)a.sched_priority, .nice = nice };
++    if (a.sched_priority > 99) q.prio = 100; /* invalid either way, without wrapping */
++    return sched_set(t, LKD_ARGI(0), &q);
+ }
+ 
+ #define PRIO_PROCESS 0
+@@ -593,20 +776,10 @@ LKD_SYSCALL(setpriority)
+         lkd_log_once("setpriority(PRIO_PGRP/PRIO_USER) is not supported");
+         return -LX_ENOSYS;
+     }
+-    struct fam_tid remote;
+-    int err;
+-    lkd_task *x = find_target(t, who, &remote, &err);
+-    if (err) return err == -LX_EINVAL ? -LX_ESRCH : err;
+-    if (!x) {
+-        lkd_log_once("setpriority on a thread of another host process is not supported");
+-        return -LX_ENOSYS;
+-    }
+-    int64_t r = 0;
+-    if (nice < x->nice && !can_nice(t, nice)) r = -LX_EACCES; /* set_one_prio() */
+-    else x->nice = nice; /* recorded; not applied to the host thread (no per-thread nice on Darwin) */
+-    if (!r) lkd_registry_publish(x);
+-    lkd_task_put(x);
+-    return r;
++    /* PRIO_PROCESS names one thread (find_task_by_vpid), here or in another host process of the family. */
++    struct sched_req q = { .kind = SCHED_SET_NICE, .nice = nice };
++    int64_t r = sched_set(t, who, &q);
++    return r == -LX_EINVAL ? -LX_ESRCH : r;
+ }
+ 
+ LKD_SYSCALL(getcpu)
+@@ -1093,4 +1266,5 @@ void task_sys_register(void)
+     LKD_REGISTER(exit); LKD_REGISTER(exit_group); LKD_REGISTER(arch_prctl); LKD_REGISTER(prctl);
+     LKD_REGISTER(iopl); LKD_REGISTER(ioperm); LKD_REGISTER(unshare); LKD_REGISTER(setns);
+     lkd_famsvc_register(TASK_OP_SET_AFFINITY, op_set_affinity);
++    lkd_famsvc_register(TASK_OP_SET_SCHED, op_set_sched);
+ }
+diff --git a/lkd/src/task/task_priv.h b/lkd/src/task/task_priv.h
+index b53a7ec..df3c6f9 100644
+--- a/lkd/src/task/task_priv.h
++++ b/lkd/src/task/task_priv.h
+@@ -44,6 +44,7 @@ const lkd_config *lkd_config_get(void);
+ 
+ struct fam_proc {
+     lkd_proc_info info;            /* info.pid == 0: free slot */
++    int32_t ready_owner;           /* originating Darwin runtime, retained over fork */
+     _Atomic uint32_t flags;        /* RF_* */
+     int32_t creator_tid;           /* thread that created it (__WNOTHREAD, pdeathsig on thread exit) */
+     int32_t pdeathsig;             /* PR_SET_PDEATHSIG of the process (Linux: of its threads) */
+@@ -60,7 +61,12 @@ struct fam_tid {
+     uint64_t affinity;
+     uint64_t robust_head, robust_len;
+     int32_t nice;
++    /* In what was the tail padding, so the record keeps its size and FAM_VERSION: a build without these
++     * fields reads them as SCHED_OTHER, priority 0. */
++    int16_t sched_policy;
++    int16_t sched_priority;
+ };
++_Static_assert(sizeof(struct fam_tid) == offsetof(struct fam_tid, nice) + 8, "fam_tid layout changed");
+ 
+ int fam_ready(void);               /* creates the family on first use; 0 or -errno */
+ void fam_lock(void);               /* rank 51: local mutex then fcntl byte lock */
+@@ -83,6 +89,9 @@ int fam_count_children(int32_t ppid);         /* live (non-zombie) records with
+ int32_t fam_child_reaper(void);
+ void fam_set_child_reaper(int32_t pid);
+ int fam_count_live(void);
++int ready_lkd_owns(const struct fam_proc *p);
++int ready_lkd_attached(void);
++int ready_lkd_select_family(const char *folder, unsigned mode);
+ /* Shared UTS strings (sethostname is EPERM for the guest, the runtime sets them once). */
+ const char *fam_hostname(void);
+ const char *fam_domainname(void);
+@@ -149,6 +158,10 @@ void tasks_wake_waiters_local(int32_t pid);
+ /* famsvc opcodes of task (LKD_FAMSVC_OP_TASK_FIRST .. LAST), answered by the host process that owns the task. */
+ #define TASK_OP_WAKE_WAITERS (LKD_FAMSVC_OP_TASK_FIRST + 0) /* tasks.c: wake the wait4 callers of a process */
+ #define TASK_OP_SET_AFFINITY (LKD_FAMSVC_OP_TASK_FIRST + 1) /* sys.c: sched_setaffinity of one of its threads */
++#define TASK_OP_SET_SCHED (LKD_FAMSVC_OP_TASK_FIRST + 2)    /* sys.c: setpriority/sched_set* of one of its threads */
++
++/* ---- sys.c ------------------------------------------------------------------------------------ */
++void sched_fork_child(void);                /* re-arm the host scheduling lock in a fork child */
+ 
+ /* ---- wait.c ----------------------------------------------------------------------------------- */
+ void wait_note_host_child(pid_t host_pid, int32_t guest_pid);
+diff --git a/lkd/src/task/tasks.c b/lkd/src/task/tasks.c
+index 7ec3ecd..9e73bfa 100644
+--- a/lkd/src/task/tasks.c
++++ b/lkd/src/task/tasks.c
+@@ -7,6 +7,7 @@
+  * ("cohosted") until it calls execve, where it moves to a host fork() child (clone.c, exec.c).
+  */
+ #include <fcntl.h>
++#include <mach/mach.h>
+ #include <sys/resource.h>
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+@@ -85,7 +86,10 @@ static void rlimit_defaults(struct lx_rlimit *rl)
+     uint64_t maxproc = host_sysctl_u64("kern.maxproc", 4096);
+     rl[LX_RLIMIT_SIGPENDING].rlim_cur = rl[LX_RLIMIT_SIGPENDING].rlim_max = maxproc;
+     rl[LX_RLIMIT_MSGQUEUE].rlim_cur = rl[LX_RLIMIT_MSGQUEUE].rlim_max = 819200; /* MQ_BYTES_MAX */
+-    rl[LX_RLIMIT_NICE].rlim_cur = rl[LX_RLIMIT_NICE].rlim_max = 0;
++    /* The whole nice range, as a desktop distribution grants its users for games and audio (limits.conf
++     * "nice -20"): Wine's wineserver then maps Windows thread priorities to nice values. What nice means on
++     * the host is bounded in sys.c (host_sched_apply). */
++    rl[LX_RLIMIT_NICE].rlim_cur = rl[LX_RLIMIT_NICE].rlim_max = 40;
+     rl[LX_RLIMIT_RTPRIO].rlim_cur = rl[LX_RLIMIT_RTPRIO].rlim_max = 0;
+ }
+ 
+@@ -278,6 +282,8 @@ void lkd_task_put(lkd_task *t)
+     if (atomic_fetch_sub(&pr->refs, 1) == 1) proc_free(pr);
+     if (t->wake_rd >= 0) close(t->wake_rd);
+     if (t->wake_wr >= 0) close(t->wake_wr);
++    mach_port_t th = atomic_load(&t->host_thread);
++    if (th) mach_port_deallocate(mach_task_self(), th);
+     t->magic = 0;
+     free(t);
+ }
+@@ -345,6 +351,8 @@ void task_publish_locked(lkd_task *t)
+         r->robust_head = t->robust_list_head;
+         r->robust_len = t->robust_list_len;
+         r->nice = t->nice;
++        r->sched_policy = (int16_t)t->sched_policy;
++        r->sched_priority = (int16_t)t->sched_priority;
+     }
+     if (t->tid == t->proc->pid) proc_publish_locked(t->proc, t);
+ }
+@@ -844,6 +852,9 @@ void tasks_reset_after_fork(lkd_task *keep)
+     uint32_t keepx = 0;
+     for (int i = 0; i < g_ln; i++) {
+         lkd_task *x = g_ltab[i].t;
++        /* Mach port names are not inherited: the parent's host thread rights mean nothing here. */
++        atomic_store(&x->host_thread, 0);
++        x->host_sched = 0;
+         if (x == keep) { keepx = g_ltab[i].xflags; continue; }
+         /* Inherited copies of other threads' wake pipes: close them, the objects stay (other modules may
+          * still point at them; the memory is a private copy). */
+diff --git a/lkd/src/task/time.c b/lkd/src/task/time.c
+index 8a62468..96db366 100644
+--- a/lkd/src/task/time.c
++++ b/lkd/src/task/time.c
+@@ -553,6 +553,44 @@ static int itimer_set(lkd_task *t, int which, const struct lx_itimerval *n, stru
+     return e;
+ }
+ 
++/* execve keeps the interval timers (begin_new_exec() drops only the POSIX ones). For reexec.c: the deadline
++ * of ITIMER_REAL on the host's clock, what is left of the two that count CPU time, and the intervals. */
++void lkd_itimers_export(struct lkd_proc *p, int64_t v[6])
++{
++    memset(v, 0, 6 * sizeof *v);
++    struct itimer_state *st = p->wait->itimers;
++    if (!st) return;
++    pthread_mutex_lock(&st->lock);
++    v[0] = st->real_deadline;
++    v[1] = st->real_interval;
++    for (int w = 1; w <= 2; w++) {
++        if (!st->cpu_left[w]) continue;
++        const int64_t left = st->cpu_left[w] - (proc_cpu_ns(w) - st->cpu_last[w]);
++        v[2 * w] = left > 0 ? left : 1000;
++        v[2 * w + 1] = st->cpu_interval[w];
++    }
++    pthread_mutex_unlock(&st->lock);
++}
++
++int lkd_itimers_import(struct lkd_proc *p, const int64_t v[6])
++{
++    if (v[0] < 0 || v[1] < 0 || v[2] < 0 || v[3] < 0 || v[4] < 0 || v[5] < 0) return -LX_EINVAL;
++    if (!v[0] && !v[2] && !v[4]) return 0;
++    struct itimer_state *st = itimers_get(p);
++    if (!st) return -LX_ENOMEM;
++    pthread_mutex_lock(&st->lock);
++    st->real_deadline = v[0];
++    st->real_interval = v[1];
++    for (int w = 1; w <= 2; w++) {
++        st->cpu_left[w] = v[2 * w];
++        st->cpu_interval[w] = v[2 * w + 1];
++        st->cpu_last[w] = proc_cpu_ns(w);
++    }
++    const int e = itimers_start(st);
++    pthread_mutex_unlock(&st->lock);
++    return e;
++}
++
+ LKD_SYSCALL(getitimer)
+ {
+     int which = LKD_ARGI(0);
+diff --git a/lkd/src/task/wait.c b/lkd/src/task/wait.c
+index 1495cb2..2e703ab 100644
+--- a/lkd/src/task/wait.c
++++ b/lkd/src/task/wait.c
+@@ -555,3 +555,80 @@ void task_wait_register(void)
+     LKD_REGISTER(wait4);
+     LKD_REGISTER(waitid);
+ }
++
++/* Ready owns other Darwin children. Retire only children registered by LKD.
++ * wineserver -w can return just before the last service publishes its exit.
++ * Wait on those processes, never on a PID selected by the guest. */
++#include <sys/event.h>
++#include <time.h>
++
++int ready_lkd_drain_children(int (*cancelled)(void))
++{
++    if (!ready_lkd_attached()) return 0;
++    /* A joining Wine client has no server wait of its own. Its children
++     * are still running the title until they all exit or Ready cancels
++     * this particular session. Reserve the retirement timeout for cleanup. */
++    uint64_t deadline = cancelled ? 0 : clock_gettime_nsec_np(CLOCK_MONOTONIC) + 5000000000ull;
++    pid_t previous = 0;
++    int32_t previous_guest = 0;
++    for (;;) {
++        poll_host_children();
++        pid_t host = 0;
++        int32_t guest = 0;
++        pthread_mutex_lock(&g_kids_lock);
++        for (int i = 0; i < g_nkids;) {
++            if (g_kids[i].reaped) g_kids[i] = g_kids[--g_nkids];
++            else { host = g_kids[i].host; ++i; }
++        }
++        pthread_mutex_unlock(&g_kids_lock);
++        fam_lock();
++        for (int i = 0; !host && i < FAM_MAX_PROCS; i++) {
++            struct fam_proc *p = fam_proc_at(i);
++            if (p->info.pid && ready_lkd_owns(p) && !(atomic_load(&p->flags) & RF_ZOMBIE)) {
++                host = p->info.host_pid;
++                guest = p->info.pid;
++            }
++        }
++        fam_unlock();
++        if (!host) return 0;
++        if (previous == host && previous_guest == guest) return -1;
++        previous = host;
++        previous_guest = guest;
++        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++        if (!deadline && cancelled()) deadline = now + 5000000000ull;
++        if (host <= 1 || host == getpid() || (deadline && now >= deadline)) return -1;
++        int kq = kqueue();
++        if (kq < 0) return -1;
++        struct kevent change, event;
++        EV_SET(&change, host, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
++        uint64_t left = deadline ? deadline - now : 3000000000ull;
++        struct timespec timeout = { left / 1000000000, left % 1000000000 };
++        int n = kevent(kq, &change, 1, &event, 1, &timeout);
++        int error = errno;
++        close(kq);
++        if (!n && !deadline) { previous = 0; continue; }
++        /* kevent can report a failed registration as EV_ERROR with
++         * errno in data even when the syscall itself returned one event. */
++        int same = n == 1 && event.ident == (uintptr_t)host && event.filter == EVFILT_PROC;
++        int failure = n < 0 ? error : same && (event.flags & EV_ERROR) ? (int)event.data : 0;
++        if (failure == EINTR) { previous = 0; continue; }
++        int exited = same && !(event.flags & EV_ERROR) && (event.fflags & NOTE_EXIT);
++        if (failure == ESRCH)
++            exited = kill(host, 0) < 0 && errno == ESRCH;
++        if (!exited) return -1;
++        /* A direct child still has a Darwin wait status. The next
++         * poll_host_children consumes that status. An orphaned grandchild
++         * can disappear without updating the shared family table. After
++         * verified host exit, drop only the matching orphan record. There
++         * is no remaining parent to notify and no exit status to invent. */
++        if (guest) {
++            fam_lock();
++            struct fam_proc *p = fam_proc_find(guest);
++            if (p && p->info.host_pid == host && !fam_proc_find(p->info.ppid)) {
++                fam_proc_free(p);
++                fam_bump();
++            }
++            fam_unlock();
++        }
++    }
++}
+diff --git a/lkd/tests/test_procfs_self.c b/lkd/tests/test_procfs_self.c
+index 4207c0a..0d41c8f 100644
+--- a/lkd/tests/test_procfs_self.c
++++ b/lkd/tests/test_procfs_self.c
+@@ -659,7 +659,7 @@ LT_TEST(limits_format)
+     static const char hdr[] = "Limit                     Soft Limit           Hard Limit           Units     \n";
+     LT_CHECK(!strncmp(s, hdr, sizeof hdr - 1));
+     LT_CHECK(strstr(s, "Max cpu time              unlimited            unlimited            seconds   \n") != NULL);
+-    LT_CHECK(strstr(s, "Max nice priority         0                    0                    \n") != NULL);
++    LT_CHECK(strstr(s, "Max nice priority         40                   40                   \n") != NULL);
+     int lines = 0;
+     for (char *p = s; *p; p++) if (*p == '\n') lines++;
+     LT_EQ(lines, 17);
+diff --git a/lkd/tests/test_task_ids.c b/lkd/tests/test_task_ids.c
+index 9795358..339967a 100644
+--- a/lkd/tests/test_task_ids.c
++++ b/lkd/tests/test_task_ids.c
+@@ -1,6 +1,7 @@
+ /* test_task_ids.c: identity, uname, limits, scheduling, prctl, arch_prctl and thread bookkeeping
+  * syscalls of the task module. Each case cites the Linux v6.12 behavior it models. Guest pointers are
+  * host pointers (lkd_guest_base == 0, permissive range check). */
++#include <mach/mach.h>
+ #include <sys/sysctl.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+@@ -238,13 +239,19 @@ LT_TEST(affinity_and_sched)
+ }
+ 
+ /* getpriority(2) returns 20 - nice; raising priority (lower nice) needs RLIMIT_NICE (set_one_prio:
+- * EACCES); lowering it is always allowed. */
++ * EACCES); lowering it is always allowed. LKD's default RLIMIT_NICE is the whole range. */
+ LT_TEST(nice_values)
+ {
+     LT_EQ(SC2(getpriority, 0, 0), 20);
+     LT_EQ(SC3(setpriority, 0, 0, 5), 0);
+     LT_EQ(SC2(getpriority, 0, 0), 15);
+-    LT_ERRNO(SC3(setpriority, 0, 0, 0), LX_EACCES);
++    LT_EQ(SC3(setpriority, 0, 0, -20), 0);
++    LT_EQ(SC2(getpriority, 0, 0), 40);
++    struct lx_rlimit rl = { 20, 20 };                    /* nice 0 and above */
++    LT_EQ(SC2(setrlimit, LX_RLIMIT_NICE, P(&rl)), 0);
++    LT_EQ(SC3(setpriority, 0, 0, 5), 0);
++    LT_EQ(SC3(setpriority, 0, 0, 0), 0);
++    LT_ERRNO(SC3(setpriority, 0, 0, -1), LX_EACCES);
+     LT_EQ(SC3(setpriority, 0, 0, 40), 0);               /* clamped to 19 */
+     LT_EQ(SC2(getpriority, 0, 0), 1);
+     LT_ERRNO(SC2(getpriority, 3, 0), LX_EINVAL);
+@@ -255,6 +262,48 @@ LT_TEST(nice_values)
+     LT_EQ(node, 0);
+ }
+ 
++/* The nice value and policy of a task reach the host thread that runs it as Mach policies (sys.c,
++ * host_sched_apply): the time-critical band is fixed priority with the highest importance, positive nice
++ * values are timeshare with negative importance, nice 0 gives back the defaults. */
++static void host_policy(int *timeshare, int *importance)
++{
++    thread_extended_policy_data_t ext = { TRUE };
++    thread_precedence_policy_data_t prec = { 0 };
++    mach_msg_type_number_t n = THREAD_EXTENDED_POLICY_COUNT;
++    boolean_t dflt = FALSE;
++    mach_port_t th = mach_thread_self();
++    thread_policy_get(th, THREAD_EXTENDED_POLICY, (thread_policy_t)&ext, &n, &dflt);
++    n = THREAD_PRECEDENCE_POLICY_COUNT;
++    dflt = FALSE;
++    thread_policy_get(th, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&prec, &n, &dflt);
++    mach_port_deallocate(mach_task_self(), th);
++    *timeshare = ext.timeshare;
++    *importance = prec.importance;
++}
++
++LT_TEST(nice_reaches_host_thread)
++{
++    int ts, imp;
++    struct lx_rlimit rl = { 40, 40 };
++    T->proc->rlimits[LX_RLIMIT_NICE] = rl;
++    LT_EQ(SC3(setpriority, 0, 0, -19), 0);
++    host_policy(&ts, &imp);
++    LT_EQ(ts, 0);
++    LT_EQ(imp, 30);
++    LT_EQ(SC3(setpriority, 0, 0, -5), 0);
++    host_policy(&ts, &imp);
++    LT_EQ(ts, 1);
++    LT_EQ(imp, 8);
++    LT_EQ(SC3(setpriority, 0, 0, 10), 0);
++    host_policy(&ts, &imp);
++    LT_EQ(ts, 1);
++    LT_EQ(imp, -16);
++    LT_EQ(SC3(setpriority, 0, 0, 0), 0);
++    host_policy(&ts, &imp);
++    LT_EQ(ts, 1);
++    LT_EQ(imp, 0);
++}
++
+ /* getrandom(2): unknown flags and INSECURE|RANDOM are EINVAL, the full length is returned. */
+ LT_TEST(getrandom_flags_and_content)
+ {
+@@ -431,6 +480,7 @@ int main(void)
+     LT_RUN(usage_and_sysinfo);
+     LT_RUN(affinity_and_sched);
+     LT_RUN(nice_values);
++    LT_RUN(nice_reaches_host_thread);
+     LT_RUN(getrandom_flags_and_content);
+     LT_RUN(prctl_options);
+     LT_RUN(arch_prctl_bases);

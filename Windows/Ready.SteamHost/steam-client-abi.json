@@ -1,0 +1,318 @@
+{
+  "schema": 1,
+  "scope": "Exact selected Windows client ABI for official win64 package 1792618285. Independently inspected; not general private ABI compatibility.",
+  "files": {
+    "steamclient.dll": "a9b8b9905889888787f9da18aa91550814cc36708129b3956af66e5dc037dc3f",
+    "steamclient64.dll": "253e0a11a4415b38c78a42f7bdd6ecc426455f06c1ba6453a48090df3142dbbc",
+    "tier0_s.dll": "affcd9b94f5155b0fb3ecde614056559a8592935d2aa7b6eefc8772989b7cdb3",
+    "tier0_s64.dll": "8559e6bd32eb3fddd95079633272866deb292211ec4f7e69aeb0ec48fdafef72",
+    "vstdlib_s.dll": "8495e7c62a4ef4617d6abb990b4d987d266abf6d0b1d04d4290b36575d670c31",
+    "vstdlib_s64.dll": "f63f348bb18460b3046db5293a0646af593fc9a21e6a2b1743e7e5074722b564"
+  },
+  "images": [
+    {
+      "name": "steamclient.dll",
+      "sha256": "a9b8b9905889888787f9da18aa91550814cc36708129b3956af66e5dc037dc3f",
+      "bits": 32,
+      "tables": [
+        {
+          "class": "CSteamClient",
+          "vtableRVA": "0x1095610",
+          "count": 81,
+          "methods": [
+            {
+              "slot": 8,
+              "name": "GetIClientUser",
+              "RVA": "0x834d20",
+              "codeBytes": 120,
+              "codeSHA256": "b967eb8a40d4396788b1108877f0166ea2584585dfef97e17cc2f04cb0cf5e59"
+            },
+            {
+              "slot": 17,
+              "name": "GetIClientApps",
+              "RVA": "0x8333c0",
+              "codeBytes": 120,
+              "codeSHA256": "dbdd534f71d388b9e47c2fdb8c515ea3a9896ad0cc0ef16a4155d9dddfddc9de"
+            },
+            {
+              "slot": 19,
+              "name": "RunFrame",
+              "RVA": "0x835770",
+              "codeBytes": 290,
+              "codeSHA256": "2b7334882cbc4d4961dd85c0e6b9a4f68d81799eb49c5a7a70bae5fd1e90f9ba"
+            }
+          ]
+        },
+        {
+          "class": "IClientUserMap",
+          "vtableRVA": "0x106a43c",
+          "count": 259,
+          "methods": [
+            {
+              "slot": 4,
+              "name": "BLoggedOn",
+              "RVA": "0x649060",
+              "codeBytes": 572,
+              "codeSHA256": "cbadc45798b77e3c50393194ec3e7f60a61f70e4226c2499aaae775ae2056d62"
+            },
+            {
+              "slot": 10,
+              "name": "GetSteamID",
+              "RVA": "0x68d020",
+              "codeBytes": 436,
+              "codeSHA256": "d975fa2b78d487e65e96fcc96c3a39501286f339f803b1bceb215e336920296a"
+            },
+            {
+              "slot": 54,
+              "name": "SetLoginInformation",
+              "RVA": "0x75b0b0",
+              "codeBytes": 290,
+              "codeSHA256": "fb21facdb33bc86502db1791f5be83df3fe57109c908ca1ed5d14f0dda458dc8"
+            },
+            {
+              "slot": 56,
+              "name": "SetLoginToken",
+              "RVA": "0x75b1e0",
+              "codeBytes": 530,
+              "codeSHA256": "362e06d2d1dc76bdf64dca738b6938cf00c75eb571f70827af494a1cd16de50f"
+            },
+            {
+              "slot": 69,
+              "name": "BUpdateAppOwnershipTicket",
+              "RVA": "0x64c7a0",
+              "codeBytes": 314,
+              "codeSHA256": "d849751346e92859aa161e4255b68a5f2b5e602e60478d398d449984b423344b"
+            },
+            {
+              "slot": 181,
+              "name": "BIsSubscribedApp",
+              "RVA": "0x6488d0",
+              "codeBytes": 294,
+              "codeSHA256": "44c83e5c795ee6e742a4d7e827fc5fefcc87db70b2fb38e66d205973b500c142"
+            },
+            {
+              "slot": 182,
+              "name": "GetSubscribedApps",
+              "RVA": "0x68e580",
+              "codeBytes": 342,
+              "codeSHA256": "a396416ee68b65aad042f0e74cdbb522e0489c47cdd799c2b949939d3e17c1eb"
+            }
+          ]
+        },
+        {
+          "class": "CAdapterSteamClient023",
+          "vtableRVA": "0x1055998",
+          "count": 38,
+          "methods": [
+            {
+              "slot": 15,
+              "name": "GetISteamApps",
+              "RVA": "0x629210",
+              "codeBytes": 140,
+              "codeSHA256": "9058c7b8445c3df1c8f40d862ae7e758f7900a0602fe0d16aa5173e27fd75ccc"
+            },
+            {
+              "slot": 22,
+              "name": "BShutdownIfAllPipesClosed",
+              "RVA": "0x6293a0",
+              "codeBytes": 17,
+              "codeSHA256": "33f6e877b7599b60f02427d237792a22b33008dbb77e65c01ef86052f4e7cc32"
+            }
+          ]
+        },
+        {
+          "class": "CAdapterSteamApps009",
+          "vtableRVA": "0x1054dd8",
+          "count": 35,
+          "methods": [
+            {
+              "slot": 6,
+              "name": "BIsSubscribedApp",
+              "RVA": "0x627d50",
+              "codeBytes": 108,
+              "codeSHA256": "74ebfb16d7234fa445d0ee6f00f4372bbda4f70c72c33b07174472af94a8419d"
+            }
+          ]
+        },
+        {
+          "class": "IClientAppsMap",
+          "vtableRVA": "0x106fd6c",
+          "count": 16,
+          "methods": [
+            {
+              "slot": 0,
+              "name": "GetAppData",
+              "RVA": "0x661be0",
+              "codeBytes": 361,
+              "codeSHA256": "c6fa18154fd99a5bd142d008e6aa5156284b1e8cb3e1ae868cd227b62bdc2890"
+            },
+            {
+              "slot": 7,
+              "name": "RequestAppInfoUpdate",
+              "RVA": "0x745e90",
+              "codeBytes": 313,
+              "codeSHA256": "6573b5c33480dc8d4f8c7f945168b9624731798d49293908997913501f2ab1b6"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "steamclient64.dll",
+      "sha256": "253e0a11a4415b38c78a42f7bdd6ecc426455f06c1ba6453a48090df3142dbbc",
+      "bits": 64,
+      "tables": [
+        {
+          "class": "CSteamClient",
+          "vtableRVA": "0x1360960",
+          "count": 81,
+          "methods": [
+            {
+              "slot": 8,
+              "name": "GetIClientUser",
+              "RVA": "0x983670",
+              "codeBytes": 157,
+              "codeSHA256": "4a46ee286f7b48ff41c2f60e9b041ee2cdfc09bff44d1d4b0006175b57054197"
+            },
+            {
+              "slot": 17,
+              "name": "GetIClientApps",
+              "RVA": "0x981450",
+              "codeBytes": 157,
+              "codeSHA256": "2a562bb03721f738252ac47d333e7b5aede474ec81e936c289481078b4730e43"
+            },
+            {
+              "slot": 19,
+              "name": "RunFrame",
+              "RVA": "0x984550",
+              "codeBytes": 11,
+              "codeSHA256": "f013431a4c7e084e62fd4d857c076c32467c4952f343959c9b6b5606ad183177"
+            }
+          ]
+        },
+        {
+          "class": "IClientUserMap",
+          "vtableRVA": "0x13296e0",
+          "count": 259,
+          "methods": [
+            {
+              "slot": 4,
+              "name": "BLoggedOn",
+              "RVA": "0x747480",
+              "codeBytes": 379,
+              "codeSHA256": "8516f4196cf34fdc4cbd7728f84f3eb86d32fcba2a2fdaaf8f73ab270eadc6c2"
+            },
+            {
+              "slot": 10,
+              "name": "GetSteamID",
+              "RVA": "0x7a23c0",
+              "codeBytes": 383,
+              "codeSHA256": "fd5218945922954fa06a4667dccc212d5b6c682a6bf3a6e5e730e3045dab7a6d"
+            },
+            {
+              "slot": 54,
+              "name": "SetLoginInformation",
+              "RVA": "0x87c530",
+              "codeBytes": 417,
+              "codeSHA256": "cd8d4952b92e699c9f34d967edfede58e38651d705d761f917459ff6f43a7c11"
+            },
+            {
+              "slot": 56,
+              "name": "SetLoginToken",
+              "RVA": "0x87c6e0",
+              "codeBytes": 369,
+              "codeSHA256": "e3dc43243186336943d82c136af5fe79894a6635b8ee20c32e530549e86ccd19"
+            },
+            {
+              "slot": 69,
+              "name": "BUpdateAppOwnershipTicket",
+              "RVA": "0x74bfe0",
+              "codeBytes": 396,
+              "codeSHA256": "84c96e45b6560bb3e379a30337badcd29467b58ed88b4a39c0881c730cf54b6d"
+            },
+            {
+              "slot": 181,
+              "name": "BIsSubscribedApp",
+              "RVA": "0x7469e0",
+              "codeBytes": 412,
+              "codeSHA256": "29971e04ed3c21f3d681615c1d168b9fbb6d615ac531c2d8d3c50de4b0f200b2"
+            },
+            {
+              "slot": 182,
+              "name": "GetSubscribedApps",
+              "RVA": "0x7a3db0",
+              "codeBytes": 434,
+              "codeSHA256": "09e20dab1438c032e329cfcd5802af0c0002cde7e34713b321ecabe2470eba23"
+            }
+          ]
+        },
+        {
+          "class": "CAdapterSteamClient023",
+          "vtableRVA": "0x130ca80",
+          "count": 38,
+          "methods": [
+            {
+              "slot": 15,
+              "name": "GetISteamApps",
+              "RVA": "0x7201a0",
+              "codeBytes": 26,
+              "codeSHA256": "ea9bf2761c46941ceec3b1f63a820463d21220264fd0358ee37ebea0c2ace5ba"
+            },
+            {
+              "slot": 22,
+              "name": "BShutdownIfAllPipesClosed",
+              "RVA": "0x720390",
+              "codeBytes": 26,
+              "codeSHA256": "9aeb2ca22ea0f8b9d2b3907333a2c20ba46a5a822c0060bace26c2bab02ad79e"
+            }
+          ]
+        },
+        {
+          "class": "CAdapterSteamApps009",
+          "vtableRVA": "0x130b568",
+          "count": 35,
+          "methods": [
+            {
+              "slot": 6,
+              "name": "BIsSubscribedApp",
+              "RVA": "0x71e8d0",
+              "codeBytes": 129,
+              "codeSHA256": "ee3b00a394dfc32639d18bfa7edadef82784e3cfe102a3ab2a60f4354b1211cd"
+            }
+          ]
+        },
+        {
+          "class": "IClientAppsMap",
+          "vtableRVA": "0x1330ae8",
+          "count": 16,
+          "methods": [
+            {
+              "slot": 0,
+              "name": "GetAppData",
+              "RVA": "0x768f80",
+              "codeBytes": 462,
+              "codeSHA256": "dd6cbbe87cd6f3d3f7d5a0be61c4d21ed952be619a1a483d7f17a8f0d6a8553c"
+            },
+            {
+              "slot": 7,
+              "name": "RequestAppInfoUpdate",
+              "RVA": "0x860620",
+              "codeBytes": 437,
+              "codeSHA256": "21ef155a731e421b144b32671b88f6b5643404e0b527d30d68fa691e8055af25"
+            }
+          ]
+        }
+      ],
+      "diagnosticUser": {
+        "primaryVtableRVA": "0x1370030",
+        "secondaryVtableRVA": "0x1370180",
+        "secondaryOffset": 7792,
+        "fieldOffsets": [
+          9200,
+          9236
+        ],
+        "scope": "Read-only observations of two fields used by exact-image app ownership lookup; no memory patching or license emulation."
+      }
+    }
+  ]
+}

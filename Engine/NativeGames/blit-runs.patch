@@ -1,0 +1,2234 @@
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 81113a3..cc467f6 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -142,15 +142,19 @@ enum Way {
+     IntoBuffer(BlitOption),
+ }
+ 
+-/// `MTLBlitCommandEncoder`: records each copy into its command buffer at once and keeps buffer
+-/// fills pending until the encoder ends or a copy or a fill that does not extend them comes. The
+-/// barrier behind copies between buffers waits the same way, until a copy that meets one of them
+-/// or another command comes: copies apart may run at once.
++/// `MTLBlitCommandEncoder`: fills and copies that share no byte and no texel gather in a run,
++/// which may go on in the blit encoder that follows at once, and are recorded as it closes: one
++/// barrier ahead of them all and one behind, so that they run at once. One that meets what the run
++/// wrote, or writes what it reads, closes it first, and so does every other command. A copy that
++/// needs barriers of its own (overlapping regions, bytes that go aside, mipmaps), whose bytes
++/// another resource may reach by another name the run cannot tell, or that touches a heap
++/// resource that takes part (`crate::alias`) is recorded at once, between its own two.
+ ///
+-/// A copy runs after every earlier command of its command buffer, and every later command runs
+-/// after it, with the writes on either side visible across it: a blit needs no hazard tracking of
+-/// its own and leaves none for the encoders after it. Each texture's level and slice leaves its
+-/// home layout for the copy and comes back in the same call; no element of set 1 is rewritten.
++/// A copy runs after every earlier command of its command buffer it shares anything with, and
++/// every later command runs after it, with the writes on either side visible across it: a blit
++/// needs no hazard tracking of its own and leaves none for the encoders after it. Each texture's
++/// level and slice leaves its home layout ahead of the run's copies and comes back behind them; no
++/// element of set 1 is rewritten.
+ ///
+ /// Owned: one thread encodes at a time. Dropping it ends it, as
+ /// [`end_encoding`](Self::end_encoding) does.
+@@ -160,14 +164,322 @@ pub struct BlitCommandEncoder {
+     core: Arc<Core>,
+     /// What the command buffer records, held while the encoder is open.
+     building: Option<Box<Building>>,
+-    run: Option<Run>,
++    run: Option<Box<BlitRun>>,
+ }
+ 
+-/// The commands no barrier follows yet: every other command records it first, and the encoder's
+-/// end.
+-enum Run {
+-    Fills(FillRun),
+-    Copies(CopyRun),
++/// The most subresources of images, or regions of them, a run holds: one more ends it.
++pub(crate) const RUN_IMAGES: usize = 256;
++
++/// The most ranges of buffers' bytes a run tells apart, of those it reads and as many of those it
++/// writes: one more ends it.
++pub(crate) const RUN_RANGES: usize = 1024;
++
++/// Ranges of buffers' bytes, none of which meets or touches another of its buffer, in the order of
++/// their buffers and starts, which is that of their ends too.
++#[derive(Default)]
++struct Spans(Vec<(vk::Buffer, u64, u64)>);
++
++impl Spans {
++    /// Whether a range held shares a byte with bytes `start..end` of `buffer`.
++    fn meets(&self, buffer: vk::Buffer, start: u64, end: u64) -> bool {
++        let at = self
++            .0
++            .partition_point(|held| (held.0, held.2) <= (buffer, start));
++        (self.0.get(at)).is_some_and(|held| held.0 == buffer && held.1 < end)
++    }
++
++    /// Where the ranges held that bytes `start..end` of `buffer` meet or touch begin and end.
++    fn touched(&self, buffer: vk::Buffer, start: u64, end: u64) -> (usize, usize) {
++        let from = self
++            .0
++            .partition_point(|held| (held.0, held.2) < (buffer, start));
++        let more = self.0[from..].partition_point(|held| (held.0, held.1) <= (buffer, end));
++        (from, from + more)
++    }
++
++    /// Whether [`add`](Self::add) of the range keeps within [`RUN_RANGES`].
++    fn room(&self, buffer: vk::Buffer, start: u64, end: u64) -> bool {
++        let (from, to) = self.touched(buffer, start, end);
++        from < to || self.0.len() < RUN_RANGES
++    }
++
++    /// Takes in bytes `start..end` of `buffer`, as one range with those they meet or touch.
++    fn add(&mut self, buffer: vk::Buffer, start: u64, end: u64) {
++        match self.touched(buffer, start, end) {
++            (from, to) if from == to => self.0.insert(from, (buffer, start, end)),
++            (from, to) => {
++                let (first, last) = (self.0[from].1, self.0[to - 1].2);
++                self.0[from] = (buffer, start.min(first), end.max(last));
++                self.0.drain(from + 1..to);
++            }
++        }
++    }
++}
++
++/// What the commands of a run read and write of buffers. A command costs a search of each, and
++/// where its range touches none held, a move of those behind it.
++#[derive(Default)]
++struct RunBytes {
++    read: Spans,
++    written: Spans,
++}
++
++impl RunBytes {
++    /// Whether a command that reaches `sides`, one of them written at most and one read, may run
++    /// at once with those held, which hold them from here on: not where it writes bytes they read
++    /// or write, reads bytes they write, or is one range past [`RUN_RANGES`]. Nothing changes where
++    /// not.
++    fn admits(&mut self, sides: &[Reach]) -> bool {
++        let refused = sides.iter().any(|side| {
++            let (buffer, start, end) = (side.buffer, side.start, side.end);
++            let held = match side.written {
++                true => &self.written,
++                false => &self.read,
++            };
++            self.written.meets(buffer, start, end)
++                || side.written && self.read.meets(buffer, start, end)
++                || !held.room(buffer, start, end)
++        });
++        if refused {
++            return false;
++        }
++        for side in sides {
++            let held = match side.written {
++                true => &mut self.written,
++                false => &mut self.read,
++            };
++            held.add(side.buffer, side.start, side.end);
++        }
++        true
++    }
++}
++
++/// Commands of blit encoders that no barrier orders among themselves, not recorded yet: none
++/// writes a byte or a texel another reads or writes.
++pub(crate) struct BlitRun {
++    command: vk::CommandBuffer,
++    ops: Vec<Op>,
++    /// What they read and write of buffers.
++    bytes: RunBytes,
++    /// What they read and write of images, at most [`RUN_IMAGES`], in the order of the images.
++    images: Vec<Held>,
++    /// The layout moves ahead of them and behind them, one pair a subresource.
++    away: Vec<vk::ImageMemoryBarrier2<'static>>,
++    back: Vec<vk::ImageMemoryBarrier2<'static>>,
++    /// The barrier behind them names all memory: they write a buffer, or an image whose bytes
++    /// another resource may reach.
++    memory: bool,
++    /// The consumer's word that the run's copies are apart, so that it takes any number of them
++    /// ([`BlitCommandEncoder::copy_buffers_apart`]). What they reach is not kept then.
++    apart: bool,
++}
++
++/// One command of a run.
++enum Op {
++    Fill(FillRun),
++    Buffers(vk::Buffer, vk::Buffer, vk::BufferCopy),
++    /// Between two chunks of one copy ([`BufferChunks`]).
++    Between,
++    Images {
++        from: (vk::Image, vk::ImageLayout),
++        to: (vk::Image, vk::ImageLayout),
++        region: vk::ImageCopy,
++    },
++    IntoImage {
++        from: vk::Buffer,
++        to: (vk::Image, vk::ImageLayout),
++        region: vk::BufferImageCopy,
++    },
++    IntoBuffer {
++        from: (vk::Image, vk::ImageLayout),
++        to: vk::Buffer,
++        region: vk::BufferImageCopy,
++    },
++}
++
++/// The texels from the first up to the second, which is not one of them, of `range` of `image`,
++/// which commands of a run read, or write.
++#[derive(Clone, Copy)]
++pub(crate) struct Held {
++    image: vk::Image,
++    range: vk::ImageSubresourceRange,
++    written: bool,
++    texels: [[u32; 3]; 2],
++}
++
++impl Held {
++    /// Every texel.
++    const ALL: [[u32; 3]; 2] = [[0; 3], [u32::MAX; 3]];
++
++    fn of(barrier: &vk::ImageMemoryBarrier2, written: bool, texels: [[u32; 3]; 2]) -> Held {
++        Held {
++            image: barrier.image,
++            range: barrier.subresource_range,
++            written,
++            texels,
++        }
++    }
++
++    /// The texels of a region at `offset` of `extent`.
++    fn texels(offset: vk::Offset3D, extent: vk::Extent3D) -> [[u32; 3]; 2] {
++        // A region lies inside its image: nothing is negative.
++        let from = [offset.x, offset.y, offset.z].map(|at| at as u32);
++        let size = [extent.width, extent.height, extent.depth];
++        [from, std::array::from_fn(|axis| from[axis] + size[axis])]
++    }
++
++    /// Whether `self` may go beside `held` with one pair of layout moves for both: `None` where it
++    /// may not, else whether the moves are `held`'s already. Two uses of one subresource are both
++    /// reads, or writes of texels apart; ranges that only partly agree take moves of their own,
++    /// which one barrier cannot make of one subresource twice.
++    fn beside(&self, held: &Held) -> Option<bool> {
++        if held.image != self.image || !crate::unordered::meets(&held.range, &self.range) {
++            return Some(false);
++        }
++        let of = |r: &vk::ImageSubresourceRange| {
++            let levels = [r.base_mip_level, r.level_count];
++            let layers = [r.base_array_layer, r.layer_count];
++            (r.aspect_mask, levels, layers)
++        };
++        let apart = (0..3).any(|axis| {
++            held.texels[1][axis] <= self.texels[0][axis]
++                || self.texels[1][axis] <= held.texels[0][axis]
++        });
++        let agree = of(&held.range) == of(&self.range) && held.written == self.written;
++        (agree && (!self.written || apart)).then_some(true)
++    }
++}
++
++impl BlitRun {
++    fn new(command: vk::CommandBuffer) -> Box<BlitRun> {
++        Box::new(BlitRun {
++            command,
++            ops: Vec::new(),
++            bytes: RunBytes::default(),
++            images: Vec::new(),
++            away: Vec::new(),
++            back: Vec::new(),
++            memory: false,
++            apart: false,
++        })
++    }
++
++    /// Whether a command that reaches `reaches` of buffers and `images` may run at once with those
++    /// of the run, which holds what it reaches from here on: then, for each of `images`, whether
++    /// its layout moves are the run's already. `None`, and nothing changes, where one meets what
++    /// the run wrote, writes what it reads, or is one range too many. A run takes its first.
++    fn admits(&mut self, reaches: &[Reach], images: &[Held]) -> Option<[bool; 2]> {
++        let mut moved = [false; 2];
++        if self.apart {
++            return Some(moved);
++        }
++        if self.images.len() + images.len() > RUN_IMAGES {
++            return None;
++        }
++        for (image, moved) in images.iter().zip(&mut moved) {
++            let from = self.images.partition_point(|held| held.image < image.image);
++            for held in &self.images[from..] {
++                if held.image != image.image {
++                    break;
++                }
++                *moved |= image.beside(held)?;
++            }
++        }
++        if !self.bytes.admits(reaches) {
++            return None;
++        }
++        for &image in images {
++            let at = self
++                .images
++                .partition_point(|held| held.image <= image.image);
++            self.images.insert(at, image);
++        }
++        self.memory |= reaches.iter().any(|reach| reach.written);
++        Some(moved)
++    }
++
++    /// Adds the fill of `fill`'s range: with the last command where it is a fill of the bytes just
++    /// before with the same value and both are of whole words.
++    fn fill(&mut self, fill: FillRun) {
++        self.memory = true;
++        if let Some(Op::Fill(last)) = self.ops.last_mut() {
++            if last.buffer == fill.buffer
++                && last.end == fill.start
++                && last.value == fill.value
++                && last.source.is_none()
++                && fill.source.is_none()
++            {
++                last.end = fill.end;
++                last.id = fill.id;
++                return;
++            }
++        }
++        self.ops.push(Op::Fill(fill));
++    }
++}
++
++/// Records `run`: the barrier ahead of it, its commands, and the barrier behind.
++pub(crate) fn record_run(core: &Core, building: &mut Building, run: BlitRun) {
++    let command = run.command;
++    let device = &core.device;
++    // SAFETY: `command` is the current segment's, outside any render pass, since a run is recorded
++    // before anything else records or the segment ends. Each command was checked as it was encoded
++    // and the command buffer keeps what it names. No two of them share a byte or a texel one
++    // writes, but for the chunks of one copy, which have a barrier between them. Each image is in
++    // its home layout ahead of the run and in its copy layout between the run's barriers.
++    unsafe {
++        building.order(command, &run.away, Metric::BlitBarriers);
++        for op in run.ops {
++            match op {
++                Op::Fill(fill) => fill.record(device),
++                Op::Buffers(from, to, region) => {
++                    device.cmd_copy_buffer(command, from, to, &[region])
++                }
++                Op::Between => between(core, building, command),
++                Op::Images { from, to, region } => {
++                    device.cmd_copy_image(command, from.0, from.1, to.0, to.1, &[region])
++                }
++                Op::IntoImage { from, to, region } => {
++                    device.cmd_copy_buffer_to_image(command, from, to.0, to.1, &[region])
++                }
++                Op::IntoBuffer { from, to, region } => {
++                    device.cmd_copy_image_to_buffer(command, from.0, from.1, to, &[region])
++                }
++            }
++        }
++        // Images written alone are colors: no level beside one written is named (`written`).
++        close(
++            core,
++            building,
++            command,
++            &run.back,
++            (!run.memory).then_some(1),
++        );
++    }
++    let moved = home_moves(&run.away) + home_moves(&run.back);
++    building.count_by(Metric::HomeMoves, moved);
++}
++
++/// The bytes a copy between a buffer and an image reaches of the buffer in `region`, of texel
++/// blocks of `unit`: from the region's first to past its last.
++fn region_bytes(unit: &CopyUnit, region: &vk::BufferImageCopy) -> (u64, u64) {
++    let [bw, bh] = unit.block;
++    let extent = region.image_extent;
++    let length = match region.buffer_row_length {
++        0 => extent.width,
++        length => length,
++    };
++    let tall = match region.buffer_image_height {
++        0 => extent.height,
++        tall => tall,
++    };
++    let bytes = u64::from(unit.bytes);
++    let row = u64::from(length.div_ceil(bw)) * bytes;
++    let image = row * u64::from(tall.div_ceil(bh));
++    let last = u64::from(extent.depth - 1) * image
++        + u64::from(extent.height.div_ceil(bh) - 1) * row
++        + u64::from(extent.width.div_ceil(bw)) * bytes;
++    (region.buffer_offset, region.buffer_offset + last)
+ }
+ 
+ /// Copies between buffers, recorded, that no barrier orders among themselves: each writes no byte
+@@ -261,11 +573,11 @@ impl CopyRun {
+     }
+ }
+ 
+-/// The open recording keeps this buffer. Its pending fill is recorded when the next one cannot
+-/// extend it or the encoder ends.
++/// A fill of bytes `start..end` of a buffer the open recording keeps.
+ struct FillRun {
+     command: vk::CommandBuffer,
+     buffer: vk::Buffer,
++    /// The last buffer filled: others may lie in the same `VkBuffer`.
+     id: u32,
+     start: u64,
+     end: u64,
+@@ -275,7 +587,7 @@ struct FillRun {
+ 
+ impl FillRun {
+     fn record(&self, device: &ash::Device) {
+-        // SAFETY: the encoder closes the run before changing segments or releasing its
++        // SAFETY: the run is recorded before the segment changes or the command buffer releases its
+         // transfer destination. Each range passed fill_range. Joining only adjacent whole
+         // words preserves the result of zeros_for, whose source lives with the device.
+         unsafe {
+@@ -300,32 +612,77 @@ impl CommandBuffer {
+         let mut building = self.open_encoder()?;
+         building.shadow_levels = None;
+         building.count(Metric::Passes);
++        let run = building.take_blit_run();
+         Ok(BlitCommandEncoder {
+             command_buffer: self.clone(),
+             core: Arc::clone(building.device.core()),
+             building: Some(building),
+-            run: None,
++            run,
+         })
+     }
+ }
+ 
+ impl BlitCommandEncoder {
+-    /// Records the pending fill and the barrier behind the open run.
++    /// Records the open run.
+     fn finish_run(&mut self) {
+         if let Some(run) = self.run.take() {
+-            let command = match run {
+-                Run::Fills(run) => {
+-                    run.record(&self.core.device);
+-                    run.command
+-                }
+-                Run::Copies(run) => run.command,
+-            };
+             let building = self.building.as_deref_mut().expect("an open encoder");
+-            // SAFETY: parts and end close the run before any other recording or segment change.
+-            unsafe { close(&self.core, building, command, &[], None) };
++            record_run(&self.core, building, *run);
+         }
+     }
+ 
++    /// Puts a command that reaches `touched`, `reaches` of their buffers' bytes and `images`, into
++    /// a run, `beside` where it takes nothing recorded ahead of it: the open run where it may run
++    /// at once with that one's commands ([`BlitRun::admits`]), else a new one, behind what
++    /// [`Building::touch`] records. Answers the run and, for each of `images`, whether the run
++    /// moves its subresource already.
++    ///
++    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
++    fn enter(
++        &mut self,
++        touched: &[(Touched<'_>, Access)],
++        reaches: &[Reach],
++        images: &[Held],
++        beside: bool,
++    ) -> Result<(&mut BlitRun, [bool; 2]), Error> {
++        let joined = match &mut self.run {
++            Some(run) if beside => run.admits(reaches, images),
++            _ => None,
++        };
++        let moved = match joined {
++            Some(moved) => {
++                let building = self.building.as_deref_mut().expect("an open encoder");
++                building.beside(touched, reaches);
++                moved
++            }
++            None => {
++                let (_, building) = self.parts();
++                let command = match (reaches, images) {
++                    ([from, to], []) => {
++                        building.listing(&[*from, *to], |building| building.touch(touched))?
++                    }
++                    _ => building.touch(touched)?,
++                };
++                let run = self.run.insert(BlitRun::new(command));
++                run.admits(reaches, images).expect("a run takes its first")
++            }
++        };
++        Ok((self.run.as_mut().expect("a run"), moved))
++    }
++
++    /// Whether a copy may join a run as far as `buffer` goes: no texture over its device copy
++    /// owes copies of its own, and it is no heap buffer whose bytes a texture's meet. Heap buffers
++    /// that meet each other alone lie in one `VkBuffer`, where the run's ranges tell them apart.
++    fn joins_buffer(buffer: &Buffer) -> bool {
++        buffer.managed_overs().is_none() && !takes_part(buffer.object().placement())
++    }
++
++    /// Whether a copy may join a run as far as `texture` goes: a color image whose bytes no name
++    /// but its own reaches, nor another placement of its heap, and which owes no move.
++    fn joins_texture(texture: &Texture) -> bool {
++        texture.own_color_image() && !takes_part(texture.object().placement())
++    }
++
+     fn building(&mut self) -> &mut Building {
+         self.parts().1
+     }
+@@ -629,15 +986,52 @@ impl BlitCommandEncoder {
+         moves: &Moves,
+         commands: impl Iterator<Item = impl AsRef<[vk::ImageCopy]>>,
+     ) -> Result<(), Error> {
+-        let (core, building) = self.parts();
+-        samples_copied(core, source, destination)?;
+-        let command = building.touch(&[
++        samples_copied(&self.core, source, destination)?;
++        let touched = [
+             (
+                 Touched::Texture(source, Reached::Texture(source.object())),
+                 Access::Read,
+             ),
+             (Touched::Texture(destination, into), Access::Write),
+-        ])?;
++        ];
++        let building = recording(&mut self.building);
++        if source.image() != destination.image()
++            && !building.copies_over()
++            && Self::joins_texture(source)
++            && Self::joins_texture(destination)
++        {
++            let regions: Vec<vk::ImageCopy> = commands.flat_map(|c| c.as_ref().to_vec()).collect();
++            let (away, back) = (moves.away(), moves.back());
++            // One region of one level says which texels; more are taken for all of theirs.
++            let texels = match regions[..] {
++                [r] if away[1].subresource_range.level_count == 1 => [
++                    Held::texels(r.src_offset, r.extent),
++                    Held::texels(r.dst_offset, r.extent),
++                ],
++                _ => [Held::ALL; 2],
++            };
++            let images = [
++                Held::of(&away[0], false, texels[0]),
++                Held::of(&away[1], true, texels[1]),
++            ];
++            let named = [source.copy_layout(read), destination.copy_layout(write)];
++            let (from, to) = (source.image(), destination.image());
++            let alone = destination.levels_alone().is_some();
++            let (run, moved) = self.enter(&touched, &[], &images, true)?;
++            run.memory |= !alone;
++            for n in (0..away.len()).filter(|&n| !moved[n]) {
++                run.away.push(away[n]);
++                run.back.push(back[n]);
++            }
++            run.ops.extend(regions.into_iter().map(|region| Op::Images {
++                from: (from, named[0]),
++                to: (to, named[1]),
++                region,
++            }));
++            return Ok(());
++        }
++        let (core, building) = self.parts();
++        let command = building.touch(&touched)?;
+         let (away, back) = (moves.away(), moves.back());
+         attach_copied(core, building, command, destination, away)?;
+         let device = &core.device;
+@@ -784,12 +1178,12 @@ impl BlitCommandEncoder {
+             return self.copy_through_a_texture(sides[0], sides[1], (slice_count, level_count));
+         }
+         // A copy of each level and slice: within one image, where one barrier would move a slice
+-        // both read and written to two layouts, and, for a texture of a heap, while heap resources
+-        // share memory, where each copy marks its own use of it (`crate::alias`).
+-        let placed = [source, destination]
++        // both read and written to two layouts, and, for a heap texture that takes part
++        // (`crate::alias`), where each copy marks its own use of it.
++        let met = [source, destination]
+             .into_iter()
+-            .any(|texture| TextureObject::object(texture).placement().is_some());
+-        if same || placed && self.building().aliased() {
++            .any(|texture| takes_part(TextureObject::object(texture).placement()));
++        if same || met {
+             // One image's slices onto its own: the last first where they move up, so that none is
+             // written before it is read.
+             let up = same && first.to.layer > first.from.layer;
+@@ -1160,10 +1554,6 @@ impl BlitCommandEncoder {
+         if unsafe { self.copy_ahead(source, destination, &sides, chunks) }? {
+             return Ok(());
+         }
+-        // SAFETY: as below.
+-        if unsafe { self.copy_beside(source, destination, &sides, chunks) } {
+-            return Ok(());
+-        }
+         // SAFETY: each chunk's region lies in each buffer's device range and its source and
+         // destination share no byte (`buffer_to_buffer`).
+         unsafe { self.copy_into(Some(source), destination, &sides, chunks) }
+@@ -1181,15 +1571,19 @@ impl BlitCommandEncoder {
+         copies: &[(&Buffer, u64, &Buffer, u64, u64)],
+     ) -> Result<(), Error> {
+         self.finish_run();
+-        for &(source, from, destination, to, size) in copies {
+-            self.copy_from_buffer_to_buffer(source, from, destination, to, size)?;
+-            if let Some(Run::Copies(run)) = &mut self.run {
+-                run.apart = true;
+-            }
+-        }
+-        // Such a run keeps no record of its ranges: nothing else may join it.
++        let copied = copies
++            .iter()
++            .try_for_each(|&(source, from, destination, to, size)| {
++                self.copy_from_buffer_to_buffer(source, from, destination, to, size)?;
++                if let Some(run) = &mut self.run {
++                    run.apart = true;
++                }
++                Ok(())
++            });
++        // Such a run keeps no record of its ranges: nothing else may join it, after a refused
++        // range too.
+         self.finish_run();
+-        Ok(())
++        copied
+     }
+ 
+     /// Records the copy `chunks` from `source` to `destination`, which reaches `sides` of them,
+@@ -1231,61 +1625,9 @@ impl BlitCommandEncoder {
+         Ok(true)
+     }
+ 
+-    /// Records the copy `chunks` from `source` to `destination`, which reaches `sides` of them,
+-    /// into the open run of copies, with no barrier, where it may run at once with them
+-    /// ([`CopyRun::takes`]); false, and nothing is recorded, where it may not, where it takes more
+-    /// than one command, and where a texture over a buffer or a heap's alias may need commands of
+-    /// its own first, which [`copy_into`](Self::copy_into) records. What a run's first copy did
+-    /// for the segment holds for this one.
+-    ///
+-    /// # Safety
+-    ///
+-    /// As [`copy_into`](Self::copy_into).
+-    unsafe fn copy_beside(
+-        &mut self,
+-        source: &Buffer,
+-        destination: &Buffer,
+-        sides: &[Reach; 2],
+-        chunks: BufferChunks,
+-    ) -> bool {
+-        let Some(Run::Copies(run)) = &mut self.run else {
+-            return false;
+-        };
+-        let building = self.building.as_deref_mut().expect("an open encoder");
+-        let apart = chunks.chunk == chunks.size
+-            && !building.aliased()
+-            && !building.copies_over()
+-            && source.managed_overs().is_none()
+-            && destination.managed_overs().is_none();
+-        if !apart || !run.takes(*sides) {
+-            return false;
+-        }
+-        building.keep(source);
+-        building.keep(destination);
+-        if destination.is_shared() {
+-            building.wrote_host();
+-        }
+-        building.wrote_buffer(destination);
+-        for region in chunks.regions() {
+-            // SAFETY: the run's command buffer records outside any render pass and keeps both
+-            // buffers until it retires; the rest is the caller's.
+-            unsafe {
+-                (self.core.device).cmd_copy_buffer(
+-                    run.command,
+-                    sides[0].buffer,
+-                    sides[1].buffer,
+-                    &[region],
+-                );
+-            }
+-        }
+-        building.wrote_memory();
+-        true
+-    }
+-
+-    /// Records `chunks` from the first of `buffers` into the second, `destination`'s, behind a
+-    /// fill's first barrier: from `source`, or, where that is none, from a block the command
+-    /// buffer keeps already. It keeps both buffers until it retires. The barrier behind it is its
+-    /// run's, which it opens.
++    /// Puts `chunks` from the first of `buffers` into the second, `destination`'s, into a run:
++    /// from `source`, or, where that is none, from a block the command buffer keeps already, which
++    /// then begins a run of its own. It keeps both buffers until it retires.
+     ///
+     /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+     ///
+@@ -1300,27 +1642,37 @@ impl BlitCommandEncoder {
+         sides: &[Reach; 2],
+         chunks: BufferChunks,
+     ) -> Result<(), Error> {
+-        let (core, building) = self.parts();
++        let building = recording(&mut self.building);
++        let beside = source.is_some_and(|source| {
++            chunks.chunk == chunks.size
++                && !building.copies_over()
++                && Self::joins_buffer(source)
++                && Self::joins_buffer(destination)
++        });
+         let into = (Touched::Buffer(destination), Access::Write);
+-        let command = building.listing(sides, |building| match source {
+-            Some(source) => building.touch(&[(Touched::Buffer(source), Access::Read), into]),
+-            None => building.touch(&[into]),
+-        })?;
+-        let device = &core.device;
+-        // SAFETY: the command buffer records outside any render pass and keeps both buffers until
+-        // it retires; the rest is the caller's.
+-        unsafe {
+-            building.order(command, &[], Metric::BlitBarriers);
+-            for (n, region) in chunks.regions().enumerate() {
+-                if n > 0 {
+-                    between(core, building, command);
+-                }
+-                device.cmd_copy_buffer(command, sides[0].buffer, sides[1].buffer, &[region]);
++        let run = match source {
++            Some(source) => {
++                let touched = [(Touched::Buffer(source), Access::Read), into];
++                self.enter(&touched, sides, &[], beside)?.0
+             }
++            None => {
++                let (_, building) = self.parts();
++                let command = building.listing(sides, |building| building.touch(&[into]))?;
++                let run = self.run.insert(BlitRun::new(command));
++                run.admits(sides, &[]).expect("a run takes its first");
++                run
++            }
++        };
++        for (n, region) in chunks.regions().enumerate() {
++            if n > 0 {
++                run.ops.push(Op::Between);
++            }
++            run.ops
++                .push(Op::Buffers(sides[0].buffer, sides[1].buffer, region));
++        }
++        if !beside {
++            self.finish_run();
+         }
+-        // Until the run closes.
+-        building.wrote_memory();
+-        self.run = Some(Run::Copies(CopyRun::of(command, *sides)));
+         Ok(())
+     }
+ 
+@@ -1439,13 +1791,23 @@ impl BlitCommandEncoder {
+         aside: Option<&Arc<Block>>,
+         into_image: bool,
+     ) -> Result<(), Error> {
+-        let (core, building) = self.parts();
+         let vk_buffer = buffer.device_range().0;
+         // A copy into the texture may write it whole.
+         let reached = match into_image {
+             true => texture.copied_into(&copy.placed, copy.unit.aspect),
+             false => Reached::Texture(texture.object()),
+         };
++        let building = recording(&mut self.building);
++        if aside.is_none()
++            && !building.copies_over()
++            && Self::joins_buffer(buffer)
++            && Self::joins_texture(texture)
++            && copy.slabs().count() == 1
++        {
++            let touched = sides((texture, reached), buffer, into_image);
++            return self.copy_in_run(&touched, texture, vk_buffer, copy, into_image);
++        }
++        let (core, building) = self.parts();
+         let command = building.touch(&sides((texture, reached), buffer, into_image))?;
+         let (layout, access) = match into_image {
+             true => (
+@@ -1552,6 +1914,80 @@ impl BlitCommandEncoder {
+         Ok(())
+     }
+ 
++    /// [`record_buffer_copy`](Self::record_buffer_copy) of a copy of one slab with nothing
++    /// aside, into a run, `touched` what it touches.
++    fn copy_in_run(
++        &mut self,
++        touched: &[(Touched<'_>, Access)],
++        texture: &Texture,
++        buffer: vk::Buffer,
++        copy: &BufferCopy,
++        into_image: bool,
++    ) -> Result<(), Error> {
++        let mut regions: Vec<vk::BufferImageCopy> = copy.slabs().flatten().collect();
++        let (first, last) = regions
++            .iter()
++            .map(|region| region_bytes(&copy.unit, region))
++            .fold((u64::MAX, 0), |all, one| {
++                (all.0.min(one.0), all.1.max(one.1))
++            });
++        if !into_image {
++            regions = (regions.into_iter())
++                .flat_map(|region| copy_out::regions(&copy.unit, region).as_slice().to_vec())
++                .collect();
++        }
++        let layout = match into_image {
++            true => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
++            false => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
++        };
++        let away = match into_image {
++            true => texture.away_into(&copy.placed, copy.unit.aspect),
++            false => texture.away(&copy.placed, layout, vk::AccessFlags2::TRANSFER_READ),
++        };
++        let back = texture.back(&copy.placed, layout);
++        let whole = Held::texels(
++            vk::Offset3D {
++                x: copy.placed.origin[0] as i32,
++                y: copy.placed.origin[1] as i32,
++                z: copy.placed.origin[2] as i32,
++            },
++            vk::Extent3D {
++                width: copy.placed.size[0],
++                height: copy.placed.size[1],
++                depth: copy.placed.size[2],
++            },
++        );
++        let images = [Held::of(&away, into_image, whole)];
++        let reaches = [Reach {
++            buffer,
++            start: first,
++            end: last,
++            written: !into_image,
++        }];
++        let (image, named) = (texture.image(), texture.copy_layout(layout));
++        let alone = texture.levels_alone().is_some();
++        let (run, moved) = self.enter(touched, &reaches, &images, true)?;
++        run.memory |= into_image && !alone;
++        if !moved[0] {
++            run.away.push(away);
++            run.back.push(back);
++        }
++        run.ops
++            .extend(regions.into_iter().map(|region| match into_image {
++                true => Op::IntoImage {
++                    from: buffer,
++                    to: (image, named),
++                    region,
++                },
++                false => Op::IntoBuffer {
++                    from: (image, named),
++                    to: buffer,
++                    region,
++                },
++            }));
++        Ok(())
++    }
++
+     /// `fillBuffer:range:value:`: `value` in every byte of `range` of `buffer`, at any byte
+     /// offset and length, as Metal fills: one `vkCmdFillBuffer` of the byte four times over in
+     /// each whole 4-byte word of the bytes shaders reach, and one `vkCmdCopyBuffer` of the up to 3
+@@ -1561,9 +1997,9 @@ impl BlitCommandEncoder {
+     /// `VkBuffer` the bytes lie in, one `vkCmdUpdateBuffer` of four inline bytes writes the first
+     /// word, and the fill the rest. The command buffer keeps the buffer until it retires.
+     ///
+-    /// Ascending disjoint fills of one buffer share a barrier pair unless the buffer is
+-    /// placed in a heap or its device copy lies under a texture in an image of its own.
+-    /// Adjacent ranges of whole words filled with the same value are recorded together.
++    /// Fills join the encoder's run unless the buffer is a heap buffer whose bytes a texture's meet
++    /// or its device copy lies under a texture in an image of its own. Adjacent ranges of whole words filled with the same
++    /// value are recorded together.
+     ///
+     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::FillRange`] for an
+     /// empty range or one past the buffer's end; what making the device's source of the bytes
+@@ -1581,32 +2017,25 @@ impl BlitCommandEncoder {
+         let (vk_buffer, base) = buffer.device_range();
+         let (offset, end) = fill_range(base, buffer.length(), range)?;
+         let source = crate::fill::zeros_for(&self.core, offset, end)?;
++        let reaches = [Reach {
++            buffer: vk_buffer,
++            start: offset,
++            end,
++            written: true,
++        }];
++        let single = takes_part(buffer.object().placement()) || buffer.managed_overs().is_some();
+         // Keeping the buffer, marking its writes (for the textures over its bytes in images of
+-        // their own too) and recording its coherence range apply to the entire buffer. Recheck
+-        // for textures made over its device copy since the previous call.
+-        if let Some(Run::Fills(run)) = &mut self.run {
+-            if run.id == buffer.id() && offset >= run.end && buffer.managed_overs().is_none() {
+-                if offset != run.end
+-                    || value != run.value
+-                    || source.is_some()
+-                    || run.source.is_some()
+-                {
+-                    run.record(&self.core.device);
+-                    run.start = offset;
+-                    run.value = value;
+-                    run.source = source;
+-                }
+-                run.end = end;
+-                return Ok(());
+-            }
+-        }
+-        let (_, building) = self.parts();
+-        let command = building.touch(&[(Touched::Buffer(buffer), Access::Write)])?;
+-        building.order(command, &[], Metric::BlitBarriers);
+-        // Until the run of fills closes.
+-        building.wrote_memory();
+-        let single = buffer.object().placement().is_some() || buffer.managed_overs().is_some();
+-        self.run = Some(Run::Fills(FillRun {
++        // their own too) and recording its coherence range apply to the entire buffer, so a fill
++        // of the buffer the last fill wrote takes nothing new. Recheck for textures made over its
++        // device copy since the previous call.
++        let again = self.run.as_ref().is_some_and(
++            |run| matches!(run.ops.last(), Some(Op::Fill(last)) if last.id == buffer.id()),
++        );
++        let beside = !single && (again || !recording(&mut self.building).copies_over());
++        let touched = [(Touched::Buffer(buffer), Access::Write)];
++        let (run, _) = self.enter(&touched, &reaches, &[], beside)?;
++        let command = run.command;
++        run.fill(FillRun {
+             command,
+             buffer: vk_buffer,
+             id: buffer.id(),
+@@ -1614,7 +2043,7 @@ impl BlitCommandEncoder {
+             end,
+             value,
+             source,
+-        }));
++        });
+         if single {
+             self.finish_run();
+         }
+@@ -2252,7 +2681,7 @@ impl BlitCommandEncoder {
+ 
+     /// `barrierAfterQueueStages:beforeStages:`, which takes no stages here: the encoder's later
+     /// commands run after the queue's work encoded before the encoder, whatever its stages. It
+-    /// closes a run of fills or of copies. Each run and every other command that reads or writes memory
++    /// closes a run, one an earlier blit encoder left included. Each run and every other command that reads or writes memory
+     /// begins with a global barrier after every earlier command, and each of the command buffer's
+     /// Vulkan command buffers ends with one, so the work of earlier command buffers, of this
+     /// queue or another (each goes to the device's one `VkQueue`), runs before it. Metal's stage
+@@ -2261,14 +2690,17 @@ impl BlitCommandEncoder {
+         self.finish_run();
+     }
+ 
+-    /// `endEncoding`. Records the last pending fill and closes its barrier pair.
++    /// `endEncoding`. The open run stays for a blit encoder that follows at once; any other command
++    /// records it first ([`Building::settle_pass`]).
+     pub fn end_encoding(mut self) {
+         self.end();
+     }
+ 
+     fn end(&mut self) {
+-        self.finish_run();
+-        if let Some(building) = self.building.take() {
++        if let Some(mut building) = self.building.take() {
++            if let Some(run) = self.run.take() {
++                building.leave_blit_run(run);
++            }
+             self.command_buffer.close_encoder(building);
+         }
+     }
+@@ -2280,9 +2712,15 @@ impl Drop for BlitCommandEncoder {
+     }
+ }
+ 
++/// Whether a heap placement, where `place` is one, takes part (`crate::alias`): its bytes meet
++/// another's that a write of either may stale, or it owes a move.
++fn takes_part(place: Option<&Arc<Placement>>) -> bool {
++    place.is_some_and(|place| place.linked())
++}
++
+ /// A resource a copy command touches ([`Building::touch`]).
+ #[derive(Clone, Copy)]
+-enum Touched<'a> {
++pub(crate) enum Touched<'a> {
+     Buffer(&'a Buffer),
+     /// A texture, and how the copy reaches it, as the copies over buffers read it.
+     Texture(&'a Texture, Reached<'a>),
+@@ -2365,12 +2803,38 @@ impl Building {
+         // buffer, or into a texture in place over it, owes them their copies in, and one into such
+         // a texture in an image of its own its copy back (`crate::over::ManagedOvers`).
+         let through = (touched.iter()).map(|&(resource, access)| (resource.through(), access));
+-        let sides = self.managed_before(through.clone());
++        let sides = self.managed_before(through);
+         self.managed_sides(sides)?;
+         let overs = || (touched.iter()).map(|&(resource, access)| (resource.reached(), access));
+         self.overs_before(overs(), false)?;
+         let command = self.paying_command()?;
+         self.overs_after(overs(), false);
++        self.notes_writes(touched);
++        Ok(command)
++    }
++
++    /// [`touch`](Self::touch) of a command that records nothing ahead of itself: keeps each
++    /// resource and notes its writes.
++    pub(crate) fn notes(&mut self, touched: &[(Touched<'_>, Access)]) {
++        for &(resource, _) in touched {
++            match resource {
++                Touched::Buffer(buffer) => self.keep(buffer),
++                Touched::Texture(texture, _) => self.keep_texture(texture),
++            }
++        }
++        // A use made before a link exists is found by the number it left (`crate::alias`). None
++        // of these takes part, so there is nothing to mark, check or move.
++        if self.aliased() {
++            let places = (touched.iter()).map(|&(resource, access)| (resource.placement(), access));
++            self.heap_uses_moved(places);
++        }
++        let overs = (touched.iter()).map(|&(resource, access)| (resource.reached(), access));
++        self.overs_after(overs, false);
++        self.notes_writes(touched);
++    }
++
++    fn notes_writes(&mut self, touched: &[(Touched<'_>, Access)]) {
++        let through = (touched.iter()).map(|&(resource, access)| (resource.through(), access));
+         self.wrote_through(through);
+         // The host reads a texture over a Shared buffer's bytes in the buffer.
+         if (touched.iter()).any(|&(resource, access)| {
+@@ -2382,7 +2846,6 @@ impl Building {
+         }) {
+             self.wrote_host();
+         }
+-        Ok(command)
+     }
+ }
+ 
+@@ -3796,3 +4259,89 @@ pub(crate) fn makes_levels(
+ ) -> bool {
+     format == image && filtered(pf, emulation) && core.format_features(image).1.contains(blits)
+ }
++
++#[cfg(test)]
++mod run_bytes_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    fn reach(buffer: u64, start: u64, end: u64, written: bool) -> Reach {
++        Reach {
++            buffer: vk::Buffer::from_raw(buffer),
++            start,
++            end,
++            written,
++        }
++    }
++
++    /// A run's ranges admit what a note of every byte read and written would, and nothing else.
++    #[test]
++    fn a_run_admits_what_shares_no_byte_with_a_write() {
++        const BYTES: usize = 600;
++        let mut state = 11u64;
++        let mut below = |n: u64| {
++            state = state
++                .wrapping_mul(6_364_136_223_846_793_005)
++                .wrapping_add(1);
++            (state >> 33) % n
++        };
++        let mut refused = 0;
++        for _ in 0..2000 {
++            let mut held = RunBytes::default();
++            // Bit 0 where a byte was read, bit 1 where written.
++            let mut bytes = [[0u8; BYTES]; 3];
++            for _ in 0..below(60) {
++                let mut side = |written| {
++                    let start = below(BYTES as u64 - 32);
++                    reach(1 + below(3), start, start + 1 + below(24), written)
++                };
++                let sides = [side(false), side(true)];
++                let sides = &sides[below(2) as usize..];
++                let at = |side: &Reach| {
++                    let buffer = side.buffer.as_raw() as usize - 1;
++                    (buffer, side.start as usize..side.end as usize)
++                };
++                let may = sides.iter().all(|side| {
++                    let (buffer, range) = at(side);
++                    let meets = if side.written { 3 } else { 2 };
++                    bytes[buffer][range].iter().all(|&byte| byte & meets == 0)
++                });
++                assert_eq!(held.admits(sides), may);
++                refused += u32::from(!may);
++                if may {
++                    for side in sides {
++                        let (buffer, range) = at(side);
++                        let bit = if side.written { 2 } else { 1 };
++                        (bytes[buffer][range].iter_mut()).for_each(|byte| *byte |= bit);
++                    }
++                }
++                for spans in [&held.read, &held.written] {
++                    let apart = |w: &[(vk::Buffer, u64, u64)]| {
++                        (w[0].0, w[0].2) < (w[1].0, w[1].1) && w[0].1 < w[0].2
++                    };
++                    assert!(spans.0.windows(2).all(apart));
++                }
++            }
++        }
++        assert!(refused > 1000, "{refused}");
++    }
++
++    /// Past its bound a run takes no new range, and still one that goes on one it holds.
++    #[test]
++    fn a_run_s_ranges_stay_within_their_bound() {
++        let mut held = RunBytes::default();
++        for n in 0..RUN_RANGES as u64 {
++            let sides = [
++                reach(1, 8 * n, 8 * n + 4, false),
++                reach(2, 8 * n, 8 * n + 4, true),
++            ];
++            assert!(held.admits(&sides));
++        }
++        assert!(!held.admits(&[reach(3, 0, 4, true)]));
++        assert!(!held.admits(&[reach(3, 0, 4, false)]));
++        assert!(held.admits(&[reach(1, 4, 6, false)]));
++        assert!(held.admits(&[reach(2, 4, 6, true)]));
++        assert_eq!(held.read.0.len(), RUN_RANGES);
++        assert_eq!(held.written.0.len(), RUN_RANGES);
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 02e441e..f4e7e7c 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -403,6 +403,8 @@ pub(crate) struct Building {
+     /// A rendering may be open or images may wait in the feedback layout, with no render encoder
+     /// open: what the next command settles ([`settle_pass`](Self::settle_pass)).
+     pub(crate) unsettled: bool,
++    /// The run of blit commands an encoder's end left not recorded (`crate::blit`).
++    pub(crate) blit_run: Option<Box<crate::blit::BlitRun>>,
+     /// The copies recorded ahead of the current segment's commands ([`Segment::ahead`]), none
+     /// while it has none.
+     pub(crate) ahead: Option<CopyRun>,
+@@ -1189,6 +1191,7 @@ impl CommandBuffer {
+                         reads_unbound: false,
+                         open_pass: None,
+                         unsettled: false,
++                        blit_run: None,
+                         ahead: None,
+                         uses: Uses::default(),
+                         gpu,
+diff --git a/crates/metal2vulkan-runtime/src/joined.rs b/crates/metal2vulkan-runtime/src/joined.rs
+index cbe04ec..00b36b9 100644
+--- a/crates/metal2vulkan-runtime/src/joined.rs
++++ b/crates/metal2vulkan-runtime/src/joined.rs
+@@ -29,7 +29,7 @@
+ //! A copy that goes ahead shares its segment's end: a segment withdrawn from its submission, or
+ //! one whose end fails, runs neither.
+ 
+-use crate::blit::{CopyRun, Reach};
++use crate::blit::{BlitRun, CopyRun, Reach, Touched};
+ use crate::buffer::{Buffer, BufferInner, BufferObject};
+ use crate::command::Building;
+ use crate::counters::Metric;
+@@ -347,6 +347,44 @@ impl Building {
+         self.unsettled = true;
+     }
+ 
++    /// Keeps `run`, which a blit encoder's end leaves not recorded, for a blit encoder that
++    /// follows at once.
++    pub(crate) fn leave_blit_run(&mut self, run: Box<BlitRun>) {
++        debug_assert!(self.open_pass.is_none(), "a blit settled the pass");
++        self.blit_run = Some(run);
++        self.unsettled = true;
++    }
++
++    /// The run a blit encoder left, for the one beginning: none behind a signal, whose later
++    /// commands go in a new segment, where it is recorded instead.
++    pub(crate) fn take_blit_run(&mut self) -> Option<Box<BlitRun>> {
++        if !self.last().signals.is_empty() {
++            self.record_blit_run();
++        }
++        self.blit_run.take()
++    }
++
++    /// Records the run a blit encoder left, if one is.
++    #[inline]
++    pub(crate) fn record_blit_run(&mut self) {
++        if let Some(run) = self.blit_run.take() {
++            let core = Arc::clone(self.device.core());
++            crate::blit::record_run(&core, self, *run);
++        }
++    }
++
++    /// What [`touch`](Self::touch) notes of a command that joins a run of blit commands, which
++    /// records nothing of its own: keeps what it `touched`, notes its writes and the `reaches` of
++    /// buffers' bytes no later copy may go ahead of.
++    pub(crate) fn beside(&mut self, touched: &[(Touched<'_>, Access)], reaches: &[Reach]) {
++        self.notes(touched);
++        let (uses, kept) = self.uses();
++        for reach in reaches {
++            let bytes = (reach.buffer, reach.start, reach.end);
++            uses.add(&mut kept.ranges, bytes, reach.written);
++        }
++    }
++
+     /// Ends the rendering an encoder's end left open, if one is, and takes home the images passes
+     /// left in the feedback layout (`crate::loops`), but within a render encoder, whose own that
+     /// is.
+@@ -365,6 +403,7 @@ impl Building {
+     #[inline(never)]
+     fn settle(&mut self) {
+         self.unsettled = false;
++        self.record_blit_run();
+         self.end_open_pass();
+         if self.loops().wait() {
+             self.loops_home();
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index b5598c3..c3eff7f 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1832,6 +1832,7 @@ impl CommandBuffer {
+             }
+             None => {
+                 // What earlier passes left in the feedback layout stays there for this one.
++                building.record_blit_run();
+                 building.end_open_pass();
+                 building.loops().pass();
+                 let mut pass = building.gpu_kept().pass.take().unwrap_or_default();
+diff --git a/crates/metal2vulkan-runtime/src/tests/blit.rs b/crates/metal2vulkan-runtime/src/tests/blit.rs
+index 087edb1..d23c36e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/blit.rs
++++ b/crates/metal2vulkan-runtime/src/tests/blit.rs
+@@ -3085,13 +3085,12 @@ pub(crate) mod on_device {
+             }
+             encoder.end_encoding();
+             ran(name, &command_buffer);
+-            // Each copy ends on one barrier. Of the copy out of a texture, whose bytes a buffer
+-            // takes, it holds one global memory barrier beside its image barrier.
+-            let copies = 3 + u64::from(bc1.is_some());
++            // The copies are apart and end on one barrier. For the copy out of a texture, whose
++            // bytes a buffer takes, it holds one global memory barrier beside its image barriers.
+             let closed = device.counters().closings();
+             assert_eq!(
+                 (closed.0 - closings.0, closed.1 - closings.1),
+-                (copies, 1),
++                (1, 1),
+                 "{name}: the copies' closing barriers and their global memory barriers"
+             );
+             let rows = (0..2).map(|y| (16 + y * 32, ((1 + y) * 6 + 1) * 4));
+@@ -3260,8 +3259,8 @@ pub(crate) mod on_device {
+         });
+     }
+ 
+-    /// Contiguous whole-word fills of one value join. Disjoint fills can share the
+-    /// barriers even where the values differ or a partial word needs a copy.
++    /// Contiguous whole-word fills of one value join. Disjoint fills share the barriers, in any
++    /// order and of any buffers, even where the values differ or a partial word needs a copy.
+     #[test]
+     fn every_device_orders_a_run_of_buffer_fills() {
+         each_device(|name, _, device| {
+@@ -3273,13 +3272,14 @@ pub(crate) mod on_device {
+                 .expect("a buffer");
+             let queue = device.new_command_queue(4).expect("a queue");
+             let counters = device.counters();
+-            // Ascending fills share the barrier after them, the one before the first having
++            // Disjoint fills share the barrier after them, the one before the first having
+             // nothing to order. Joining equal values keeps gaps and partial words intact. An
+-            // overlap or a return to earlier bytes ends the run with a barrier of its own.
++            // overlap ends the run with a barrier of its own.
+             for (ranges, values, barriers, records) in [
+                 ([(1, 7), (7, 13), (16, 32)], [0x19, 0xf3, 0x47], 1, 3),
+                 ([(1, 9), (7, 13), (16, 32)], [0x19, 0xf3, 0x47], 2, 3),
+-                ([(16, 32), (1, 7), (6, 13)], [0x19, 0xf3, 0x47], 3, 3),
++                ([(16, 32), (1, 7), (6, 13)], [0x19, 0xf3, 0x47], 2, 3),
++                ([(16, 32), (1, 7), (8, 13)], [0x19, 0xf3, 0x47], 1, 3),
+                 ([(4, 12), (12, 20), (20, 32)], [0x19; 3], 1, 1),
+                 ([(4, 12), (12, 20), (20, 32)], [0x19, 0x19, 0xf3], 1, 2),
+                 ([(4, 12), (16, 20), (24, 32)], [0x19; 3], 1, 3),
+@@ -3337,8 +3337,10 @@ pub(crate) mod on_device {
+                 want[4..20].fill(0x19);
+                 assert_eq!(bytes_of(&buffer), want, "{name}: {start}..{end}");
+             }
+-            // A queue barrier closes the run even between adjacent whole words. A placed
+-            // buffer always records each fill separately, including through an alias.
++            // A queue barrier closes the run even between adjacent whole words. Placed buffers that
++            // meet no texture's bytes join as any other, through an alias too: they lie in one
++            // `VkBuffer`, where the run compares their bytes, and nothing of the heap is marked or
++            // moved for them.
+             let heap = HeapRange {
+                 block: block.id,
+                 offset: 1024,
+@@ -3348,10 +3350,10 @@ pub(crate) mod on_device {
+                 .new_heap_buffer(heap, 0, 64)
+                 .expect("a placed buffer");
+             let alias = device.new_heap_buffer(heap, 0, 64).expect("an alias");
+-            for (target, other, barrier) in [
+-                (&buffer, &buffer, true),
+-                (&placed, &placed, false),
+-                (&placed, &alias, false),
++            for (target, other, barrier, ended, filled) in [
++                (&buffer, &buffer, true, 2, 2),
++                (&placed, &placed, false, 1, 1),
++                (&placed, &alias, false, 1, 1),
+             ] {
+                 settled(&device);
+                 let before = counters.metrics().blit_barriers;
+@@ -3365,12 +3367,13 @@ pub(crate) mod on_device {
+                 encoder.fill_buffer(other, 32..64, 0x57).expect("fill");
+                 encoder.end_encoding();
+                 ran(name, &cb);
+-                assert_eq!(counters.metrics().blit_barriers - before, 2, "{name}");
+-                assert_eq!(crate::fill::record_calls() - recorded, 2, "{name}");
++                assert_eq!(counters.metrics().blit_barriers - before, ended, "{name}");
++                assert_eq!(crate::fill::record_calls() - recorded, filled, "{name}");
+                 assert_eq!(bytes_of(target), [0x57; 64], "{name}");
+             }
+-            // A fence and a switch of buffer each close a run. The copy must see both
+-            // writes to its source, even when the encoder ends by being dropped.
++            // A fence closes a run and a switch of buffer does not. The copy must see the
++            // writes to its source, even when the encoder ends by being dropped, and the fill
++            // behind it must wait for its reads.
+             let other = device
+                 .new_buffer(block.id, 512, 64, Some(1))
+                 .expect("a buffer");
+@@ -3390,7 +3393,7 @@ pub(crate) mod on_device {
+             encoder.fill_buffer(&buffer, 4..64, 0x55).expect("fill");
+             drop(encoder);
+             ran(name, &cb);
+-            assert_eq!(counters.metrics().blit_barriers - before, 5, "{name}");
++            assert_eq!(counters.metrics().blit_barriers - before, 4, "{name}");
+             let mut want = vec![0x44; 64];
+             want[..4].fill(0x11);
+             want[4..12].fill(0x22);
+@@ -3400,6 +3403,803 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// Fills and copies of blit encoders that share no byte and no texel end on one barrier, one
++    /// ahead of them where images move; each that meets what the run wrote, or writes what it
++    /// reads, in either order, has a barrier of its own ahead of it. Encoders that follow at once
++    /// share the run, one past a signal does not.
++    #[test]
++    fn every_device_runs_blit_commands_apart_and_orders_the_rest() {
++        each_device(|name, _, device| {
++            let block = device
++                .take_block(MemoryClass::Shared, 8192)
++                .expect("a Shared block");
++            let buffer =
++                |n: u64| (device.new_buffer(block.id, 256 * n, 256, Some(n))).expect("a buffer");
++            let held: [Buffer; 6] = std::array::from_fn(|n| buffer(n as u64));
++            let heap = HeapRange {
++                block: block.id,
++                offset: 4096,
++                len: 1024,
++            };
++            let placed = device
++                .new_heap_buffer(heap, 0, 256)
++                .expect("a placed buffer");
++            let alias = device.new_heap_buffer(heap, 128, 256).expect("an alias");
++            let queue = device.new_command_queue(4).expect("a queue");
++            let counters = device.counters();
++            type Encode<'a> = &'a dyn Fn(&mut BlitCommandEncoder);
++            // The barriers of the blit encoders, one a closure, of one command buffer.
++            let barriers = |signal: bool, encoders: &[Encode]| {
++                settled(&device);
++                let before = counters.metrics().blit_barriers;
++                let cb = queue.command_buffer().expect("a command buffer");
++                for (n, encode) in encoders.iter().enumerate() {
++                    if signal && n > 0 {
++                        let event = device.new_event().expect("an event");
++                        cb.encode_signal_event(&event, 1).expect("a signal");
++                    }
++                    let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++                    encode(&mut blit);
++                    blit.end_encoding();
++                }
++                ran(name, &cb);
++                counters.metrics().blit_barriers - before
++            };
++            // 1 where images move for their copies on this device, which takes the barrier ahead
++            // of a run.
++            let mut moves = 0;
++            let fill = |b: &mut BlitCommandEncoder, to: &Buffer, range, value| {
++                b.fill_buffer(to, range, value).expect("a fill")
++            };
++            let copy = |b: &mut BlitCommandEncoder, from: &Buffer, at, to: &Buffer, into, size| {
++                (b.copy_from_buffer_to_buffer(from, at, to, into, size)).expect("a copy")
++            };
++            let reset = || {
++                for (n, buffer) in held.iter().enumerate() {
++                    write(buffer, &pattern(256, n as u8));
++                }
++            };
++            let [a, b, c, d, e, f] = &held;
++
++            // Apart: fills of any buffers in any order, copies beside them, one source twice.
++            reset();
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    fill(z, b, 128..256, 2);
++                    fill(z, a, 0..256, 1);
++                    copy(z, c, 0, d, 0, 64);
++                    copy(z, c, 0, e, 64, 64);
++                    fill(z, b, 0..128, 3);
++                    copy(z, f, 0, d, 64, 64);
++                }],
++            );
++            assert_eq!(recorded, 1, "{name}: apart");
++            assert_eq!(bytes_of(a), [1; 256], "{name}");
++            assert_eq!(bytes_of(b), [[3; 128], [2; 128]].concat(), "{name}");
++            let third = pattern(256, 2);
++            assert_eq!(bytes_of(d)[..64], third[..64], "{name}");
++            assert_eq!(bytes_of(d)[64..128], pattern(256, 5)[..64], "{name}");
++            assert_eq!(bytes_of(e)[64..128], third[..64], "{name}");
++
++            // Each meets the one before it: read after write, write after read and write after
++            // write, fills and copies, in both orders.
++            let meeting: [(&str, Encode, Encode); 6] = [
++                (
++                    "a fill then a copy of it",
++                    &|z| fill(z, a, 0..64, 1),
++                    &|z| copy(z, a, 32, b, 0, 64),
++                ),
++                (
++                    "a fill over a copy's source",
++                    &|z| copy(z, a, 0, b, 0, 64),
++                    &|z| fill(z, a, 63..96, 1),
++                ),
++                (
++                    "a copy over a copy's source",
++                    &|z| copy(z, a, 0, b, 0, 64),
++                    &|z| copy(z, c, 0, a, 63, 64),
++                ),
++                (
++                    "a copy of a copy's destination",
++                    &|z| copy(z, a, 0, b, 0, 64),
++                    &|z| copy(z, b, 63, c, 0, 64),
++                ),
++                (
++                    "a fill over a copy's destination",
++                    &|z| copy(z, a, 0, b, 0, 64),
++                    &|z| fill(z, b, 0..4, 1),
++                ),
++                ("a copy over a fill", &|z| fill(z, b, 0..64, 1), &|z| {
++                    copy(z, a, 0, b, 32, 64)
++                }),
++            ];
++            for (what, first, second) in meeting {
++                reset();
++                let one = barriers(
++                    false,
++                    &[&|z| {
++                        first(z);
++                        second(z);
++                    }],
++                );
++                assert_eq!(one, 2, "{name}: {what}");
++                reset();
++                let two = barriers(false, &[first, second]);
++                assert_eq!(two, 2, "{name}: {what}, in two encoders");
++            }
++            // The first of them leaves what the fill wrote, the second what the source held.
++            reset();
++            barriers(
++                false,
++                &[&|z| fill(z, a, 0..64, 1), &|z| copy(z, a, 32, b, 0, 64)],
++            );
++            assert_eq!(bytes_of(b)[..32], [1; 32], "{name}");
++            reset();
++            barriers(
++                false,
++                &[&|z| copy(z, a, 0, b, 0, 64), &|z| fill(z, a, 0..64, 1)],
++            );
++            assert_eq!(bytes_of(b)[..64], pattern(256, 0)[..64], "{name}");
++
++            // Encoders that follow at once share the run; one past a signal starts another.
++            let apart: [Encode; 3] = [
++                &|z| fill(z, a, 0..64, 1),
++                &|z| copy(z, b, 0, c, 0, 64),
++                &|z| fill(z, d, 0..64, 1),
++            ];
++            assert_eq!(barriers(false, &apart), 1, "{name}: three encoders");
++            assert_eq!(barriers(true, &apart), 3, "{name}: past signals");
++
++            // Buffers placed over each other in a heap take no part while no texture meets them,
++            // and lie in one `VkBuffer`: fills and copies through two of them join a run, and
++            // meet where their bytes do.
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    fill(z, &placed, 128..256, 1);
++                    copy(z, &alias, 0, a, 0, 64);
++                }],
++            );
++            assert_eq!(
++                recorded, 2,
++                "{name}: a copy of a placed fill through an alias"
++            );
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    fill(z, &placed, 0..64, 1);
++                    copy(z, &alias, 0, a, 0, 64);
++                }],
++            );
++            assert_eq!(recorded, 1, "{name}: a placed fill apart");
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    copy(z, a, 0, &placed, 128, 64);
++                    copy(z, &alias, 0, b, 0, 64);
++                }],
++            );
++            assert_eq!(recorded, 2, "{name}: a copy of an alias");
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    copy(z, a, 0, &placed, 0, 64);
++                    copy(z, &alias, 0, b, 0, 64);
++                }],
++            );
++            assert_eq!(recorded, 1, "{name}: aliases apart");
++
++            // Textures: each region moves its image ahead of the run and back behind it.
++            device
++                .grant_indices(IndexClass::Texture, 4096, 8)
++                .expect("a grant");
++            let make = |index| {
++                let usage = TextureUsage::SHADER_READ;
++                (texture(
++                    &device,
++                    TextureType::Type2DArray,
++                    PixelFormat::RGBA8Unorm,
++                    [8, 8, 1],
++                    usage,
++                    index,
++                ))
++                .unwrap_or_else(|error| panic!("{name}: {error}"))
++            };
++            let (one, two) = (make(4096), make(4097));
++            let level = |texture| Level {
++                texture,
++                slice: 0,
++                level: 0,
++                unit: 4,
++                block: 1,
++            };
++            let [first, second] = [level(&one), level(&two)];
++            let layout = |offset| BufferLayout {
++                offset,
++                bytes_per_row: 16,
++                bytes_per_image: 64,
++            };
++            let at = |slice, x, y| TexturePlace {
++                slice,
++                level: 0,
++                origin: [x, y, 0],
++            };
++            let into = |z: &mut BlitCommandEncoder, offset, to: &Texture, place| {
++                (z.copy_from_buffer(a, layout(offset), [4, 4, 1], to, place)).expect("a copy")
++            };
++            let out = |z: &mut BlitCommandEncoder, from: &Texture, place, offset| {
++                (z.copy_from_texture_to_buffer(from, place, [4, 4, 1], f, layout(offset)))
++                    .expect("a copy")
++            };
++            let between = |z: &mut BlitCommandEncoder, from: &Texture, a, to: &Texture, b| {
++                (z.copy_from_texture(from, a, [4, 4, 1], to, b)).expect("a copy")
++            };
++            // Images moved home before the counts.
++            barriers(
++                false,
++                &[&|z| {
++                    into(z, 0, &one, at(0, 0, 0));
++                    into(z, 0, &two, at(0, 0, 0));
++                }],
++            );
++            let homes = counters.metrics().home_moves;
++            barriers(false, &[&|z| into(z, 0, &one, at(0, 0, 0))]);
++            moves += u64::from(counters.metrics().home_moves > homes);
++            reset();
++            let (mut left, mut right) = (first.write(31), second.write(47));
++            // Regions that touch, another slice, another texture, and one source twice.
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    into(z, 0, &one, at(0, 0, 0));
++                    into(z, 64, &one, at(0, 4, 0));
++                    into(z, 0, &one, at(1, 0, 0));
++                    into(z, 128, &two, at(0, 0, 4));
++                }],
++            );
++            assert_eq!(recorded, 1 + moves, "{name}: regions apart");
++            let source = pattern(256, 0);
++            let put = |into: &mut Vec<u8>, from: usize, x: usize, y: usize| {
++                for row in 0..4 {
++                    let to = ((y + row) * 8 + x) * 4;
++                    into[to..to + 16].copy_from_slice(&source[from + 16 * row..][..16]);
++                }
++            };
++            put(&mut left, 0, 0, 0);
++            put(&mut left, 64, 4, 0);
++            put(&mut right, 128, 0, 4);
++            assert_eq!(first.read(), left, "{name}: regions apart");
++            assert_eq!(second.read(), right, "{name}: regions apart");
++            let recorded = barriers(
++                false,
++                &[&|z| {
++                    out(z, &one, at(0, 0, 0), 0);
++                    out(z, &one, at(0, 4, 0), 64);
++                    out(z, &one, at(0, 0, 0), 128);
++                    between(z, &two, at(0, 0, 4), &two, at(1, 0, 0));
++                }],
++            );
++            // The copy within one image records its own behind the run's one.
++            assert_eq!(recorded, 2 + 2 * moves, "{name}: reads of one subresource");
++            let recorded = barriers(
++                false,
++                &[
++                    &|z| into(z, 0, &one, at(0, 2, 2)),
++                    &|z| between(z, &two, at(0, 0, 0), &one, at(2, 0, 0)),
++                    &|z| out(z, &one, at(1, 0, 0), 0),
++                ],
++            );
++            assert_eq!(
++                recorded,
++                1 + moves,
++                "{name}: distinct subresources in three encoders"
++            );
++            type Pair<'a> = (&'a str, Encode<'a>, Encode<'a>);
++            let meeting: [Pair; 5] = [
++                (
++                    "regions that overlap",
++                    &|z| into(z, 0, &one, at(0, 0, 0)),
++                    &|z| into(z, 64, &one, at(0, 3, 3)),
++                ),
++                (
++                    "a read of what was written",
++                    &|z| into(z, 0, &one, at(0, 0, 0)),
++                    &|z| between(z, &one, at(0, 4, 4), &two, at(0, 0, 0)),
++                ),
++                (
++                    "a write of what was read",
++                    &|z| out(z, &one, at(0, 0, 0), 0),
++                    &|z| into(z, 64, &one, at(0, 4, 4)),
++                ),
++                (
++                    "a fill of a copy's buffer source",
++                    &|z| into(z, 0, &one, at(0, 0, 0)),
++                    &|z| fill(z, a, 60..64, 1),
++                ),
++                (
++                    "a copy into a copy's destination bytes",
++                    &|z| out(z, &one, at(0, 0, 0), 0),
++                    &|z| out(z, &two, at(0, 0, 0), 32),
++                ),
++            ];
++            for (what, first, second) in meeting {
++                // Each image copy moves, so a run of its own has a barrier ahead and behind.
++                let alone = barriers(false, &[first]) + barriers(false, &[second]);
++                let together = barriers(
++                    false,
++                    &[&|z| {
++                        first(z);
++                        second(z);
++                    }],
++                );
++                // Behind the first run nothing is unordered: a fill adds its closing one alone.
++                assert_eq!(together, alone, "{name}: {what}");
++            }
++        });
++    }
++
++    /// A range refused among ranges apart leaves no run that takes commands unasked: a fill over
++    /// what an earlier one wrote has a barrier ahead of it.
++    #[test]
++    fn every_device_orders_a_fill_behind_ranges_apart_that_were_refused() {
++        each_device(|name, _, device| {
++            let block = device
++                .take_block(MemoryClass::Shared, 512)
++                .expect("a Shared block");
++            let [a, b] = [0, 1]
++                .map(|n| (device.new_buffer(block.id, 256 * n, 256, Some(n))).expect("a buffer"));
++            write(&a, &pattern(256, 0));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let counters = device.counters();
++            settled(&device);
++            let before = counters.metrics().blit_barriers;
++            let cb = queue.command_buffer().expect("a command buffer");
++            let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++            let refused = blit.copy_buffers_apart(&[(&a, 0, &b, 0, 64), (&a, 0, &b, 0, 512)]);
++            assert!(refused.is_err(), "{name}: the range past the end");
++            blit.fill_buffer(&b, 0..64, 7).expect("a fill");
++            blit.end_encoding();
++            ran(name, &cb);
++            assert_eq!(counters.metrics().blit_barriers - before, 2, "{name}");
++            assert_eq!(bytes_of(&b)[..64], [7; 64], "{name}");
++        });
++    }
++
++    /// A heap texture of 16 by 16 `RGBA8Unorm` render target texels at `offset` of `heap`, and the
++    /// bytes it takes, a multiple of its alignment.
++    fn heap_target(
++        name: &str,
++        device: &Device,
++        heap: HeapRange,
++        offset: u64,
++        index: u32,
++    ) -> Texture {
++        stored_target(name, device, (heap, offset), StorageMode::Private, index)
++    }
++
++    /// [`heap_target`] in a heap of `storage`.
++    fn stored_target(
++        name: &str,
++        device: &Device,
++        (heap, offset): (HeapRange, u64),
++        storage: StorageMode,
++        index: u32,
++    ) -> Texture {
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
++        d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
++        d.storage_mode = storage;
++        let fit = (device.heap_texture_size_and_align(&d))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        assert!(
++            fit.size <= SLOT && offset % fit.align == 0,
++            "{name}: {fit:?}"
++        );
++        (device.new_heap_texture(&d, Some(index), heap, offset))
++            .unwrap_or_else(|error| panic!("{name}: {error}"))
++    }
++
++    /// The bytes between two resources placed apart in the heaps of the tests below.
++    const SLOT: u64 = 1 << 16;
++
++    /// The bytes of [`heap_target`]'s texels.
++    const TARGET_BYTES: u64 = 16 * 16 * 4;
++
++    const ROWS: BufferLayout = BufferLayout {
++        offset: 0,
++        bytes_per_row: 64,
++        bytes_per_image: TARGET_BYTES,
++    };
++
++    /// Copies the texels `from` holds at `offset` into the whole of `to`.
++    fn fill_target(z: &mut BlitCommandEncoder, from: &Buffer, offset: u64, to: &Texture) {
++        let layout = BufferLayout { offset, ..ROWS };
++        (z.copy_from_buffer(from, layout, [16, 16, 1], to, super::at(0, 0, [0; 3])))
++            .expect("a copy");
++    }
++
++    /// Copies the texels of `from` into `to` at `offset`.
++    fn read_target(z: &mut BlitCommandEncoder, from: &Texture, to: &Buffer, offset: u64) {
++        let layout = BufferLayout { offset, ..ROWS };
++        let whole = [16, 16, 1];
++        (z.copy_from_texture_to_buffer(from, super::at(0, 0, [0; 3]), whole, to, layout))
++            .expect("a copy");
++    }
++
++    /// The whole of a [`heap_target`]'s texels.
++    fn whole(texture: &Texture) -> Level<'_> {
++        Level {
++            texture,
++            slice: 0,
++            level: 0,
++            unit: 4,
++            block: 1,
++        }
++    }
++
++    fn takes_part_of(texture: &Texture) -> bool {
++        (crate::texture::TextureObject::object(texture).placement())
++            .expect("a heap texture's placement")
++            .linked()
++    }
++
++    /// Heap buffers and textures whose bytes no other resource's meet join runs, fills and copies
++    /// alike, while others of the device take part. A texture placed over another, a buffer a
++    /// texture lies over, and a texture that owes its move are recorded between barriers of their
++    /// own, and hold what Metal's order of the copies leaves.
++    #[test]
++    fn every_device_joins_heap_resources_that_take_no_part() {
++        each_device(|name, _, device| {
++            let _grant = (device.grant_indices(IndexClass::Texture, 4200, 16))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let private = (device.take_block(MemoryClass::Private, 16 * SLOT))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let heap = HeapRange {
++                block: private.id,
++                offset: 0,
++                len: 16 * SLOT,
++            };
++            let shared = (device.take_block(MemoryClass::Shared, 4 * SLOT))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let [src, out] = [0, 1].map(|n| {
++                (device.new_buffer(shared.id, n * SLOT, SLOT, Some(n))).expect("a buffer")
++            });
++            let held = pattern(SLOT as usize, 9);
++            write(&src, &held);
++            let buffer = |slot: u64| {
++                (device.new_heap_buffer(heap, slot * SLOT, SLOT))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"))
++            };
++            let target = |slot: u64, index| heap_target(name, &device, heap, slot * SLOT, index);
++            // Apart: two buffers and two textures.
++            let (m, n) = (buffer(0), buffer(1));
++            let (t, u) = (target(2, 4200), target(3, 4201));
++            // Meeting: two textures at one place, and a buffer a texture lies over.
++            let (p, q) = (target(4, 4202), target(4, 4203));
++            let (under, over) = (buffer(5), target(5, 4204));
++            for texture in [&t, &u] {
++                assert!(!takes_part_of(texture), "{name}: a texture apart");
++            }
++            for texture in [&p, &q, &over] {
++                assert!(takes_part_of(texture), "{name}: a texture that meets");
++            }
++            let queue = device.new_command_queue(4).expect("a queue");
++            let counters = device.counters();
++            type Encode<'a> = &'a dyn Fn(&mut BlitCommandEncoder);
++            let barriers = |encode: &[Encode]| {
++                settled(&device);
++                let before = counters.metrics().blit_barriers;
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++                encode.iter().for_each(|encode| encode(&mut blit));
++                blit.end_encoding();
++                ran(name, &cb);
++                counters.metrics().blit_barriers - before
++            };
++            // Each meeting texture is written once first: its later writes move nothing.
++            for texture in [&p, &over] {
++                barriers(&[&|z| fill_target(z, &src, 0, texture)]);
++            }
++
++            let apart: [Encode; 6] = [
++                &|z| z.fill_buffer(&m, 0..SLOT, 7).expect("a fill"),
++                &|z| {
++                    (z.copy_from_buffer_to_buffer(&src, 0, &n, 0, SLOT)).expect("a copy");
++                },
++                &|z| fill_target(z, &src, 0, &t),
++                &|z| fill_target(z, &src, TARGET_BYTES, &u),
++                &|z| z.fill_buffer(&out, 0..64, 1).expect("a fill"),
++                &|z| {
++                    (z.copy_from_buffer_to_buffer(&src, 64, &out, 64, 64)).expect("a copy");
++                },
++            ];
++            let together = barriers(&apart);
++            assert!(
++                together <= 2,
++                "{name}: {together} barriers for resources apart"
++            );
++            // What they left, read through the same resources, in one run again.
++            write(&out, &vec![0; SLOT as usize]);
++            let together = barriers(&[
++                &|z| read_target(z, &t, &out, 0),
++                &|z| read_target(z, &u, &out, TARGET_BYTES),
++                &|z| {
++                    (z.copy_from_buffer_to_buffer(&m, 0, &out, 2048, 512)).expect("a copy");
++                },
++                &|z| {
++                    (z.copy_from_buffer_to_buffer(&n, 0, &out, 4096, 512)).expect("a copy");
++                },
++            ]);
++            assert!(together <= 2, "{name}: {together} barriers to read them");
++            let got = bytes_of(&out);
++            let size = TARGET_BYTES as usize;
++            assert_eq!(got[..2 * size], held[..2 * size], "{name}: the textures");
++            assert_eq!(got[2048..2560], [7; 512], "{name}: the filled buffer");
++            assert_eq!(got[4096..4608], held[..512], "{name}: the copied buffer");
++
++            // A command that takes part stays separate from a run on either side.
++            let beside: Encode = &|z| {
++                (z.copy_from_buffer_to_buffer(&src, 0, &n, 0, 64)).expect("a copy");
++            };
++            let after: Encode = &|z| z.fill_buffer(&m, 0..64, 3).expect("a fill");
++            let meeting: [(&str, Encode); 5] = [
++                ("a copy into a texture over another", &|z| {
++                    fill_target(z, &src, 0, &p)
++                }),
++                ("a copy out of a texture over a buffer", &|z| {
++                    read_target(z, &over, &out, 0)
++                }),
++                ("a copy between such textures", &|z| {
++                    let origin = super::at(0, 0, [0; 3]);
++                    (z.copy_from_texture(&p, origin, [16, 16, 1], &u, origin)).expect("a copy")
++                }),
++                ("a fill of a buffer under a texture", &|z| {
++                    z.fill_buffer(&under, 0..64, 5).expect("a fill")
++                }),
++                ("a copy into a buffer under a texture", &|z| {
++                    (z.copy_from_buffer_to_buffer(&src, 0, &under, 0, 64)).expect("a copy");
++                }),
++            ];
++            for (what, one) in meeting {
++                let alone = barriers(&[beside]) + barriers(&[one]);
++                assert_eq!(barriers(&[beside, one]), alone, "{name}: before {what}");
++                assert_eq!(barriers(&[one, beside]), alone, "{name}: after {what}");
++            }
++
++            // Textures at one place copied between copies apart: each read finds what was
++            // written before it.
++            write(&out, &vec![0; SLOT as usize]);
++            let before = counters.metrics().heap_moves;
++            barriers(&[
++                beside,
++                &|z| fill_target(z, &src, 0, &p),
++                &|z| read_target(z, &p, &out, 0),
++                after,
++                &|z| fill_target(z, &src, TARGET_BYTES, &q),
++                &|z| read_target(z, &q, &out, TARGET_BYTES),
++                &|z| fill_target(z, &src, 2 * TARGET_BYTES, &t),
++                &|z| read_target(z, &t, &out, 2 * TARGET_BYTES),
++            ]);
++            assert!(counters.metrics().heap_moves > before, "{name}: moves");
++            assert_eq!(
++                bytes_of(&out)[..3 * size],
++                held[..3 * size],
++                "{name}: aliases"
++            );
++
++            // A texture left alone by a release owes its move until it is written, on the GPU or
++            // by the host: until then it is recorded alone. The host writes a Shared one.
++            let visible = (device.take_block(MemoryClass::Shared, 8 * SLOT))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let visible_heap = HeapRange {
++                block: visible.id,
++                offset: 0,
++                len: 8 * SLOT,
++            };
++            let shared_target = |slot: u64, index| {
++                let at = (visible_heap, slot * SLOT);
++                stored_target(name, &device, at, StorageMode::Shared, index)
++            };
++            for by_host in [false, true] {
++                let gone = shared_target(0, 4205);
++                let left = shared_target(0, 4206);
++                drop(gone);
++                within("the release", || {
++                    crate::texture::TextureObject::object(&left)
++                        .placement()
++                        .is_some_and(|place| place.links() == 0)
++                });
++                assert!(takes_part_of(&left), "{name}: a move owed");
++                let write_it: Encode = &|z| fill_target(z, &src, 0, &left);
++                if by_host {
++                    whole(&left).write(5);
++                } else {
++                    let together = barriers(&[beside, write_it, after]);
++                    assert!(
++                        together > 2,
++                        "{name}: {together} barriers while a move is owed"
++                    );
++                }
++                within("the move", || !takes_part_of(&left));
++                let together = barriers(&[beside, write_it, after]);
++                assert!(together <= 2, "{name}: {together} barriers once moved");
++            }
++
++            // A host write of a texture apart is read by a run.
++            let apart = shared_target(1, 4207);
++            assert!(!takes_part_of(&apart), "{name}: a texture apart");
++            let bytes = whole(&apart).write(77);
++            barriers(&[beside, &|z| read_target(z, &apart, &out, 0), after]);
++            assert_eq!(bytes_of(&out)[..size], bytes[..], "{name}: a host write");
++            drop(apart);
++
++            drop((t, u, p, q, over, under, m, n, src, out, queue));
++            for block in [private, shared, visible] {
++                (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
++            }
++        });
++    }
++
++    /// A texture placed over a buffer's bytes after a run joined a copy of them, in the encoder or
++    /// behind it: the copy kept its number on the buffer, so the segment ends before the
++    /// texture's check, whose move from undefined then runs behind the copy. A linked pair
++    /// elsewhere keeps the device's commands looking all the while.
++    #[test]
++    fn every_device_ends_a_segment_before_a_texture_placed_over_bytes_a_run_copied() {
++        each_device(|name, _, device| {
++            let _grant = (device.grant_indices(IndexClass::Texture, 4220, 8))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let private = (device.take_block(MemoryClass::Private, 8 * SLOT))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let heap = HeapRange {
++                block: private.id,
++                offset: 0,
++                len: 8 * SLOT,
++            };
++            let shared = (device.take_block(MemoryClass::Shared, 4 * SLOT))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let [src, out] = [0, 1].map(|n| {
++                (device.new_buffer(shared.id, n * SLOT, SLOT, Some(n))).expect("a buffer")
++            });
++            let held = pattern(SLOT as usize, 3);
++            write(&src, &held);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let buffer = |slot: u64| {
++                (device.new_heap_buffer(heap, slot * SLOT, SLOT))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"))
++            };
++            let pair = [0, 1].map(|n| heap_target(name, &device, heap, 0, 4220 + n));
++            for (turn, encoders) in [false, true].into_iter().enumerate() {
++                let slot = 2 + 2 * turn as u64;
++                let (under, aside) = (buffer(slot), buffer(slot + 1));
++                let copy = |z: &mut BlitCommandEncoder, from: &Buffer, to: &Buffer, at| {
++                    (z.copy_from_buffer_to_buffer(from, 0, to, at, 1024)).expect("a copy");
++                };
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++                copy(&mut blit, &src, &under, 0);
++                blit.end_encoding();
++                ran(name, &cb);
++                write(&out, &vec![0; SLOT as usize]);
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++                // The run's first command marks what it touches as any other does.
++                copy(&mut blit, &src, &aside, 0);
++                copy(&mut blit, &under, &out, 0);
++                if encoders {
++                    blit.end_encoding();
++                    blit = cb.blit_command_encoder().expect("a blit encoder");
++                }
++                let t = heap_target(name, &device, heap, slot * SLOT, 4222 + turn as u32);
++                fill_target(&mut blit, &src, TARGET_BYTES, &t);
++                blit.end_encoding();
++                assert_eq!(
++                    cb.alias_checks_for_test(),
++                    [0, 1],
++                    "{name}: turn {turn}: split"
++                );
++                ran(name, &cb);
++                assert_eq!(bytes_of(&out)[..1024], held[..1024], "{name}: turn {turn}");
++                drop((t, under, aside));
++            }
++            drop((pair, src, out, queue));
++            for block in [private, shared] {
++                (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
++            }
++        });
++    }
++
++    /// A run holds as many copies apart as its bounds say, between buffers and into the texels of
++    /// images, and one more starts another.
++    #[test]
++    fn every_device_holds_a_run_to_its_bounds() {
++        use crate::blit::{RUN_IMAGES, RUN_RANGES};
++        each_device(|name, _, device| {
++            let _grant = (device.grant_indices(IndexClass::Texture, 4230, 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let shared = (device.take_block(MemoryClass::Shared, 4 * SLOT))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let [src, out] = [0, 1].map(|n| {
++                (device.new_buffer(shared.id, n * SLOT, SLOT, Some(n))).expect("a buffer")
++            });
++            let held = pattern(SLOT as usize, 21);
++            write(&src, &held);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let counters = device.counters();
++            let barriers = |encode: &dyn Fn(&mut BlitCommandEncoder)| {
++                settled(&device);
++                let before = counters.metrics().blit_barriers;
++                let cb = queue.command_buffer().expect("a command buffer");
++                let mut blit = cb.blit_command_encoder().expect("a blit encoder");
++                encode(&mut blit);
++                blit.end_encoding();
++                ran(name, &cb);
++                counters.metrics().blit_barriers - before
++            };
++            // Ranges a word apart, in an order that lands each among those held.
++            let scattered = |z: &mut BlitCommandEncoder, count: u64| {
++                for n in 0..count {
++                    let at = 8 * ((n * 643) % count);
++                    (z.copy_from_buffer_to_buffer(&src, at, &out, at, 4)).expect("a copy");
++                }
++            };
++            for (count, runs) in [(200, 1), (RUN_RANGES as u64, 1), (RUN_RANGES as u64 + 1, 2)] {
++                write(&out, &vec![0; SLOT as usize]);
++                assert_eq!(
++                    barriers(&|z| scattered(z, count)),
++                    runs,
++                    "{name}: {count} copies"
++                );
++                let got = bytes_of(&out);
++                for n in 0..count as usize {
++                    assert_eq!(got[8 * n..][..4], held[8 * n..][..4], "{name}: copy {n}");
++                }
++            }
++            let t = texture(
++                &device,
++                TextureType::Type2DArray,
++                PixelFormat::RGBA8Unorm,
++                [128, 128, 1],
++                TextureUsage::SHADER_READ,
++                4230,
++            )
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let regions = |z: &mut BlitCommandEncoder, count: usize| {
++                for n in 0..count {
++                    let origin = [4 * (n % 32) as u32, 4 * (n / 32) as u32, 0];
++                    let layout = BufferLayout {
++                        offset: 64 * (n as u64 % 64),
++                        bytes_per_row: 16,
++                        bytes_per_image: 64,
++                    };
++                    (z.copy_from_buffer(&src, layout, [4, 4, 1], &t, super::at(0, 0, origin)))
++                        .expect("a copy");
++                }
++            };
++            barriers(&|z| regions(z, 1));
++            let one = barriers(&|z| regions(z, 1));
++            assert_eq!(barriers(&|z| regions(z, 200)), one, "{name}: 200 regions");
++            assert_eq!(
++                barriers(&|z| regions(z, RUN_IMAGES)),
++                one,
++                "{name}: the bound"
++            );
++            assert_eq!(
++                barriers(&|z| regions(z, RUN_IMAGES + 1)),
++                2 * one,
++                "{name}: past it"
++            );
++            // A region written again is found among them all.
++            let again = barriers(&|z| {
++                regions(z, 200);
++                regions(z, 1);
++            });
++            assert_eq!(again, 2 * one, "{name}: a region again");
++            drop((t, src, out, queue));
++            (device.release_block(shared)).unwrap_or_else(|error| panic!("{name}: {error}"));
++        });
++    }
++
+     /// A copy between two buffers of one block and one within a buffer land where they name,
+     /// everything around them kept, at one submission and two barriers alone, copying nothing
+     /// of the runtime's own; a copy into a Managed buffer lands in the bytes shaders reach, which a
+diff --git a/crates/metal2vulkan-runtime/src/tests/copy_over.rs b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+index ef8b516..6523a8f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/copy_over.rs
++++ b/crates/metal2vulkan-runtime/src/tests/copy_over.rs
+@@ -381,6 +381,44 @@ pub(crate) mod on_device {
+         });
+     }
+ 
++    /// A fill behind a fill of another buffer of the same block takes what it owes the texture over
++    /// its own: the copy back of what a blit wrote goes before the fill, not behind it.
++    #[test]
++    fn every_device_fills_a_buffer_under_a_written_texture_behind_a_fill_of_another() {
++        each_device(|name, _, device| {
++            let pitch = pitch(&device);
++            let cpu = (device.take_block(MemoryClass::Shared, 4 * LEN))
++                .unwrap_or_else(|e| panic!("{name}: {e}"));
++            let [other, under] = [0, 1].map(|n| {
++                (device.new_buffer(cpu.id, n * LEN, LEN, Some(n)))
++                    .unwrap_or_else(|e| panic!("{name}: {e}"))
++            });
++            write(&under, &vec![0; LEN as usize]);
++            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
++            let texture = (under.new_texture(&descriptor(), Some(4096), 0, pitch))
++                .unwrap_or_else(|e| panic!("{name}: {e}"));
++            assert!(
++                texture.copied_over().is_some(),
++                "{name}: an image of its own"
++            );
++            let source = plain(name, &device, &texels(0x2D));
++            let queue = device.new_command_queue(4).expect("a queue");
++            run(name, &queue, |cb| {
++                blit(cb, &source, &texture);
++                let mut encoder = cb.blit_command_encoder().expect("an encoder");
++                encoder.fill_buffer(&other, 0..LEN, 0x11).expect("a fill");
++                encoder.fill_buffer(&under, 0..LEN, 0x22).expect("a fill");
++                encoder.end_encoding();
++            });
++            assert!(
++                bytes_of(&under) == vec![0x22; LEN as usize],
++                "{name}: the fill behind the texture's copy back"
++            );
++            drop((texture, source, other, under, queue));
++            (device.release_block(cpu)).unwrap_or_else(|e| panic!("{name}: {e}"));
++        });
++    }
++
+     /// A Managed buffer whose device copy the device keeps, a texture over it in an image of its
+     /// own, and two queues with an event between them.
+     struct Between {
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index d9ecf1e..8f2031d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2884,6 +2884,8 @@ mod on_device {
+                 result.unwrap_or_else(|error| panic!("{name}: {error}"))
+             };
+             done(blit.copy_from_buffer(&source, packed, [WIDTH, HEIGHT, 1], &texture, level(0)));
++            // Each copy's barriers apart, where the recorder reads its move.
++            blit.barrier_after_queue_stages();
+             let short = [WIDTH / 2 - 1, HEIGHT / 2, 1];
+             done(blit.copy_from_buffer(&source, packed, short, &texture, level(1)));
+             blit.end_encoding();
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+index 09a5eac..a19c419 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_barriers.rs
+@@ -472,9 +472,8 @@ const WRITES: &[(&str, &str, Ordered)] = &[
+     ("blit.rs", "copy_through_a_block", Ordered::Ended),
+     // A rendering that stores nothing: the copy behind it orders its load.
+     ("blit.rs", "attach_copied", Ordered::Caller),
+-    // A run of copies between buffers, which the encoder closes with its barrier.
+-    ("blit.rs", "copy_beside", Ordered::Marked),
+-    ("blit.rs", "copy_into", Ordered::Marked),
++    // A run of blit commands, between its own two barriers.
++    ("blit.rs", "record_run", Ordered::Ended),
+     // Ahead of the segment, whose copies there end in a barrier (`crate::joined`).
+     ("blit.rs", "copy_ahead", Ordered::Caller),
+     ("blit.rs", "record_buffer_copy", Ordered::Ended),
+@@ -931,7 +930,8 @@ mod on_device {
+                 3,
+             ),
+             ("a hundred that go on", scattered(64, 100), 2),
+-            ("forty with gaps", scattered(128, 40), 3),
++            // A run tells as many ranges apart (`crate::blit::RUN_RANGES`).
++            ("forty with gaps", scattered(128, 40), 2),
+             (
+                 "a Managed buffer written twice, then read",
+                 vec![
+@@ -1295,16 +1295,23 @@ mod on_device {
+             let cb = queue.command_buffer().expect("a command buffer");
+             let mut blit = cb.blit_command_encoder().expect("a blit encoder");
+             let mut globals = Vec::new();
+-            let mut ended = |result| {
++            // Each copy's run is closed, whether or not the next one meets it.
++            let mut ended = |blit: &mut crate::BlitCommandEncoder, result| {
+                 done(name, result);
++                blit.barrier_after_queue_stages();
+                 globals.push(device.counters().closings());
+             };
+-            ended(Ok(()));
+-            ended(blit.copy_from_buffer(&from, layout, size, &own[0], at));
+-            ended(blit.copy_from_texture(&own[0], at, size, &own[1], at));
+-            ended(blit.copy_from_texture(&own[1], at, size, &placed, at));
+-            ended(blit.copy_from_texture(&placed, at, size, &own[2], at));
+-            ended(blit.copy_from_texture_to_buffer(&own[2], at, size, &out, layout));
++            ended(&mut blit, Ok(()));
++            let result = blit.copy_from_buffer(&from, layout, size, &own[0], at);
++            ended(&mut blit, result);
++            let result = blit.copy_from_texture(&own[0], at, size, &own[1], at);
++            ended(&mut blit, result);
++            let result = blit.copy_from_texture(&own[1], at, size, &placed, at);
++            ended(&mut blit, result);
++            let result = blit.copy_from_texture(&placed, at, size, &own[2], at);
++            ended(&mut blit, result);
++            let result = blit.copy_from_texture_to_buffer(&own[2], at, size, &out, layout);
++            ended(&mut blit, result);
+             blit.end_encoding();
+             ran(name, &cb);
+             let each: Vec<_> = (globals.windows(2))
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index be6bfaa..bf0bd1d 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -12741,6 +12741,17 @@ pub(crate) trait TextureObject {
+         TextureInner::away_into(self.object(), placed, aspect)
+     }
+ 
++    /// Whether it is a color image whose bytes are reached by its name alone, but through a
++    /// heap's aliases: no texture over a buffer, a surface's plane or memory another API shares.
++    fn own_color_image(&self) -> bool {
++        self.object().named.is_none()
++            && self.object().plane_texture().is_none()
++            && (self.object().image_of()).is_some_and(|image| {
++                image.aspects == vk::ImageAspectFlags::COLOR
++                    && matches!(image._under, None | Some(Under::Heap { .. }))
++            })
++    }
++
+     /// How a copy of `aspect` into `placed`, from another texture or a buffer, reaches the
+     /// texture, as the copies over buffers read it (`crate::over`): whole where it writes every
+     /// texel (`TextureInner::writes_whole`), but not a texture of two planes, whose second plane
+diff --git a/crates/metal2vulkan-runtime/src/unordered.rs b/crates/metal2vulkan-runtime/src/unordered.rs
+index 5feeb27..f6878b2 100644
+--- a/crates/metal2vulkan-runtime/src/unordered.rs
++++ b/crates/metal2vulkan-runtime/src/unordered.rs
+@@ -594,7 +594,7 @@ fn readable(barrier: &vk::ImageMemoryBarrier2<'static>) -> bool {
+ }
+ 
+ /// Whether two ranges of an image share a subresource.
+-fn meets(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> bool {
++pub(crate) fn meets(a: &vk::ImageSubresourceRange, b: &vk::ImageSubresourceRange) -> bool {
+     let share = |[a, a_count]: [u32; 2], [b, b_count]: [u32; 2]| {
+         a < b.saturating_add(b_count) && b < a.saturating_add(a_count)
+     };

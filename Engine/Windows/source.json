@@ -1,0 +1,85 @@
+{
+  "dxvk": {
+    "description": "D3D8/9/10/11 and DXGI on Vulkan",
+    "git": "https://github.com/doitsujin/dxvk.git", "tag": "v3.2.1",
+    "commit": "83247ae03db742faee609d31619a86dcdbfe0a3e",
+    "patches": [
+      {
+        "path": "patches/dxvk-descriptor-heap-uploads.patch",
+        "sha256": "68c0b8ce5278f180a6dfa81cde9712f9c643c45941c8d5165a6f31ab81d9cfb0"
+      },
+      {
+        "path": "patches/dxvk-descriptor-set-reuse.patch",
+        "sha256": "ed53ca57ec33a1efed8b5d2c943a15e58cb119086cbbea4b3943e69e5f73394d"
+      },
+      {
+        "path": "patches/dxvk-system-memory-cache.patch",
+        "sha256": "711e899561c54024616b3a168d105e4ea13200706cea71f75f743a9e0dc3875a"
+      },
+      {
+        "path": "patches/dxvk-shader-cache-writer.patch",
+        "sha256": "4341c745788c146edfa6c6d812faf7d0d6024164d8f7f114b7fbaf9f3902d3b5"
+      },
+      {
+        "path": "patches/dxvk-dynamic-buffer-uploads.patch",
+        "sha256": "1a84bef34bd6e85eaf8e6ac2f245424c21f8de859114ec71ac9d175ed61479f6"
+      },
+      {
+        "path": "patches/dxvk-stream-output-key.patch",
+        "sha256": "fc833712a5480ba83980c644b0df2cafbbb07d80cb74d735090c4164bda648c6"
+      }
+    ],
+    "dlls": ["d3d8", "d3d9", "d3d10core", "d3d11", "dxgi"], "meson": ["-Dbuild_id=false"]
+  },
+  "vkd3d-proton": {
+    "description": "D3D12 on Vulkan",
+    "git": "https://github.com/HansKristian-Work/vkd3d-proton.git", "tag": "v3.2",
+    "commit": "16ff748bd71a8662ac993fdf66f79370357608c4",
+    "patches": [
+      {
+        "path": "patches/prefer-private-local-heap.patch",
+        "sha256": "70ffceacc21f1bb5b7f6147d36ea4681acd70d01479004df5d74427086207ca1"
+      },
+      {
+        "path": "patches/adapter-shader-archives.patch",
+        "sha256": "9138f2bed9a25a7c907b97f718ade2d8c3d1a1342b63c7bf9be0d7de7cbe7701"
+      },
+      {
+        "path": "patches/descriptor-heap-mirror.patch",
+        "sha256": "54b6a7de5d28d49929d1e124e9bd4162aac7a0c56cf095c75086190d0d8a5c75"
+      },
+      {
+        "path": "patches/upload-staging.patch",
+        "sha256": "60fac03d4cf3e710f23a366494b30c03022b385dc28937ad568798602894a968"
+      },
+      {
+        "path": "patches/cached-upload-staging.patch",
+        "sha256": "9aa2a43312bc1d20c6f82fb9e7907c72b07fa32f1678d63b57835d912dfa55ba"
+      },
+      {
+        "path": "patches/explicit-upload-ranges.patch",
+        "sha256": "1fd4a655dd538d089e9255667fc7bf1c90b4f7ac16a602235897157c43d050de"
+      },
+      {
+        "path": "patches/sparse-upload-coverage.patch",
+        "sha256": "d90114a5fa3163be3655d08a8bf269e2a477bbeeb87d4d3a58cc9d2ffe863140"
+      },
+      {
+        "path": "patches/vkd3d-apple-gpu-levels.patch",
+        "sha256": "f368f7e88984f5bd7c768d3b3a58e15143219eaa376bcf6f4907791537ad127b"
+      },
+      {
+        "path": "patches/vkd3d-32-bit-layered-properties.patch",
+        "sha256": "ff7757dca15617eb475d0d15dc3a42ad552a53d80a340618001ac5503f7e249d"
+      }
+    ],
+    "dlls": ["d3d12", "d3d12core"], "meson": ["-Denable_tests=false", "-Denable_extras=false"]
+  },
+  "nvapi": {
+    "description": "NVAPI on Vulkan (DLSS, Reflex) for NVIDIA GPUs",
+    "git": "https://github.com/jp7677/dxvk-nvapi.git", "tag": "v0.9.3",
+    "commit": "9c0f214cb66b543ed6604ef04c29fde98832dc77",
+    "why": "The library's globals clear one another when they are destroyed, in an order nobody fixes: a game that ends without NvAPI_Unload wrote to address 0. They stay whole until the process is gone; NvAPI_Unload still frees them.",
+    "dlls": ["nvapi64", "nvofapi64", "nvapi"], "meson": ["-Dcpp_args=-fno-c++-static-destructors"]
+  }
+}

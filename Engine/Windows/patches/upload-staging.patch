@@ -1,0 +1,374 @@
+Subject: Stage large UPLOAD buffers on discrete RADV devices with limited host memory
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://github.com/HansKristian-Work/vkd3d-proton.git
+Revision: 16ff748bd71a8662ac993fdf66f79370357608c4
+
+Keep the CPU address of large dynamic uploads independent of the GTT.
+The card reads a private local buffer. Before each ExecuteCommandLists,
+copy pages written since the previous submission through a bounded ring
+owned by the existing transfer queue. Each staging slot uses the same
+timeline and lifetime as its command buffer. The queue lock also protects
+registration and retirement of the destination buffers.
+
+Preserve the upstream copyright and license in both files.
+
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -875,6 +875,7 @@
+
+ struct vkd3d_memory_allocation
+ {
++    struct vkd3d_upload_shadow *upload;
+     struct vkd3d_unique_resource resource;
+     struct vkd3d_device_memory_allocation device_allocation;
+     VkDeviceSize offset;
+@@ -953,8 +954,29 @@
+     UINT64 semaphore_value;
+ };
+
++struct vkd3d_upload_shadow
++{
++    struct vkd3d_upload_shadow *next;
++    VkBuffer buffer;
++    uint8_t *base;
++    size_t size;
++    uint64_t last_copy;
++};
++
++struct vkd3d_upload_slot
++{
++    struct vkd3d_device_memory_allocation memory;
++    VkBuffer buffer;
++    uint8_t *base;
++};
++
+ struct vkd3d_memory_transfer_queue
+ {
++    struct vkd3d_upload_shadow *uploads;
++    struct vkd3d_upload_slot upload_slots[VKD3D_MEMORY_TRANSFER_COMMAND_BUFFER_COUNT];
++    struct vkd3d_upload_shadow *upload_targets[512];
++    VkBufferCopy2 upload_copies[512];
++    size_t upload_count, upload_size;
+     struct d3d12_device *device;
+     struct vkd3d_queue *vkd3d_queue;
+
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -122,6 +122,15 @@
+
+     VK_CALL(vkDestroyCommandPool(queue->device->vk_device, queue->vk_command_pool, NULL));
+     VK_CALL(vkDestroySemaphore(queue->device->vk_device, queue->vk_semaphore, NULL));
++
++    for (unsigned int i = 0; i < ARRAY_SIZE(queue->upload_slots); i++)
++    {
++        struct vkd3d_upload_slot *slot = &queue->upload_slots[i];
++        if (slot->buffer)
++            VK_CALL(vkDestroyBuffer(queue->device->vk_device, slot->buffer, NULL));
++        if (slot->memory.vk_memory)
++            vkd3d_free_device_memory(queue->device, &slot->memory);
++    }
+
+     vkd3d_free(queue->tracked_resources);
+     vkd3d_free(queue->transfers);
+@@ -342,7 +351,7 @@
+     VkQueue vk_queue;
+     VkResult vr;
+
+-    if (!queue->transfer_count && !vkd3d_descriptor_mirror_state_is_dirty(&queue->device->descriptor_mirror))
++    if (!queue->upload_size && !queue->transfer_count && !vkd3d_descriptor_mirror_state_is_dirty(&queue->device->descriptor_mirror))
+         return S_OK;
+
+     /* Record commands late so that we can simply remove allocations from
+@@ -485,6 +494,25 @@
+         }
+     }
+
++    if (queue->upload_size)
++    {
++        struct vkd3d_upload_slot *slot = &queue->upload_slots[queue->command_buffer_index];
++        size_t first, next;
++        for (first = 0; first < queue->upload_count; first = next)
++        {
++            struct vkd3d_upload_shadow *target = queue->upload_targets[first];
++            VkCopyBufferInfo2 copy = {VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, NULL,
++                    slot->buffer, target->buffer, 0, &queue->upload_copies[first]};
++            next = first + 1;
++            while (next < queue->upload_count && queue->upload_targets[next] == target)
++                next++;
++            copy.regionCount = next - first;
++            VK_CALL(vkCmdCopyBuffer2(vk_cmd_buffer, &copy));
++        }
++        vk_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
++        vk_barrier.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    }
++
+     if (vkd3d_descriptor_mirror_state_record(&queue->device->descriptor_mirror, queue->device,
+             vk_cmd_buffer, queue->next_signal_value))
+     {
+@@ -550,12 +578,133 @@
+     return S_OK;
+ }
+
++#ifdef _WIN32
++#define VKD3D_UPLOAD_BYTES (4u << 20)
++
++static HRESULT vkd3d_upload_submit(struct vkd3d_memory_transfer_queue *queue)
++{
++    size_t i;
++    HRESULT hr;
++    if (!queue->upload_count)
++        return S_OK;
++    hr = vkd3d_memory_transfer_queue_flush_locked(queue);
++    if (SUCCEEDED(hr))
++        for (i = 0; i < queue->upload_count; i++)
++            queue->upload_targets[i]->last_copy = queue->next_signal_value - 1;
++    queue->upload_count = queue->upload_size = 0;
++    return hr;
++}
++
++static HRESULT vkd3d_upload_copy(struct vkd3d_memory_transfer_queue *queue, struct vkd3d_upload_shadow *shadow,
++        size_t start, size_t size)
++{
++    struct d3d12_device *device = queue->device;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    struct vkd3d_upload_slot *slot;
++    VkBufferCopy2 *region;
++    HRESULT hr;
++    VkResult vr;
++
++    if (queue->upload_count == ARRAY_SIZE(queue->upload_targets) || queue->upload_size + size > VKD3D_UPLOAD_BYTES)
++        if (FAILED(hr = vkd3d_upload_submit(queue)))
++            return hr;
++
++    /* Each staging buffer follows one command buffer. Wait before the CPU
++     * overwrites its bytes, not just before resetting the command buffer. */
++    slot = &queue->upload_slots[queue->command_buffer_index];
++    if (!queue->upload_count && !vkd3d_memory_transfer_queue_wait_semaphore(queue,
++            queue->next_signal_value - VKD3D_MEMORY_TRANSFER_COMMAND_BUFFER_COUNT, UINT64_MAX))
++        return E_FAIL;
++    if (!slot->base)
++    {
++        if (slot->buffer)
++            return E_FAIL;
++        if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
++                VKD3D_UPLOAD_BYTES, "upload-ring", &slot->buffer)))
++            return hr;
++        if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, slot->buffer,
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, &slot->memory)))
++            return hr;
++        if ((vr = VK_CALL(vkMapMemory(device->vk_device, slot->memory.vk_memory,
++                0, VK_WHOLE_SIZE, 0, (void **)&slot->base))))
++            return hresult_from_vk_result(vr);
++    }
++    region = &queue->upload_copies[queue->upload_count];
++    queue->upload_targets[queue->upload_count++] = shadow;
++    region->sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++    region->pNext = NULL;
++    region->srcOffset = queue->upload_size;
++    region->dstOffset = start;
++    region->size = size;
++    memcpy(slot->base + queue->upload_size, shadow->base + start, size);
++    queue->upload_size += size;
++    return S_OK;
++}
++
++/* The queue mutex covers the list, the dirty-page snapshot and submission.
++ * Applications may keep UPLOAD buffers mapped. GetWriteWatch resets the
++ * observed pages and reports later writes on the next ExecuteCommandLists.
++ * Split long runs at the staging limit and continue beyond a full page list. */
++static HRESULT vkd3d_flush_uploads(struct vkd3d_memory_transfer_queue *queue)
++{
++    struct vkd3d_upload_shadow *shadow;
++    ULONG_PTR count, i;
++    ULONG granule;
++    void *pages[512];
++    size_t offset, start, end;
++    HRESULT hr;
++
++    for (shadow = queue->uploads; shadow; shadow = shadow->next)
++    {
++        for (offset = 0; offset < shadow->size; )
++        {
++            count = ARRAY_SIZE(pages);
++            if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, shadow->base + offset,
++                    shadow->size - offset, pages, &count, &granule) || !granule || granule > VKD3D_UPLOAD_BYTES)
++            {
++                ERR("Failed to query UPLOAD writes.\n");
++                return E_FAIL;
++            }
++            if (!count)
++                break;
++            for (i = 0; i < count;)
++            {
++                start = (uintptr_t)pages[i++] - (uintptr_t)shadow->base;
++                if (start < offset || start >= shadow->size || granule > shadow->size - start)
++                    return E_FAIL;
++                end = start + granule;
++                while (i < count && granule <= shadow->size - end && pages[i] == shadow->base + end &&
++                        end - start + granule <= VKD3D_UPLOAD_BYTES)
++                {
++                    end += granule;
++                    i++;
++                }
++                if (FAILED(hr = vkd3d_upload_copy(queue, shadow, start, end - start)))
++                    return hr;
++                offset = end;
++            }
++            if (count < ARRAY_SIZE(pages))
++                break;
++        }
++    }
++    return vkd3d_upload_submit(queue);
++}
++#endif
++
+ HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue)
+ {
+     HRESULT hr;
+
+     pthread_mutex_lock(&queue->mutex);
+     hr = vkd3d_memory_transfer_queue_flush_locked(queue);
++#ifdef _WIN32
++    if (SUCCEEDED(hr) && queue->uploads)
++    {
++        hr = vkd3d_flush_uploads(queue);
++        if (FAILED(hr))
++            queue->upload_count = queue->upload_size = 0;
++    }
++#endif
+     pthread_mutex_unlock(&queue->mutex);
+     return hr;
+ }
+@@ -1386,6 +1535,23 @@
+
+     vkd3d_descriptor_debug_unregister_cookie(device->descriptor_qa_global_info, allocation->resource.cookie);
+
++    if (allocation->upload)
++    {
++        struct vkd3d_memory_transfer_queue *queue = &device->memory_transfers;
++        struct vkd3d_upload_shadow *shadow = allocation->upload;
++        struct vkd3d_upload_shadow **link;
++        pthread_mutex_lock(&queue->mutex);
++        link = &queue->uploads;
++        while (*link && *link != shadow)
++            link = &(*link)->next;
++        if (*link)
++            *link = shadow->next;
++        pthread_mutex_unlock(&queue->mutex);
++        if (shadow->last_copy)
++            vkd3d_memory_transfer_queue_wait_semaphore(queue, shadow->last_copy, UINT64_MAX);
++        vkd3d_free_write_watch_pointer(shadow->base);
++        vkd3d_free(shadow);
++    }
+     if (allocation->flags & VKD3D_ALLOCATION_FLAG_ALLOW_WRITE_WATCH)
+         vkd3d_free_write_watch_pointer(allocation->cpu_address);
+
+@@ -1432,6 +1598,61 @@
+      */
+     return device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_TURNIP;
+ }
++
++#ifdef _WIN32
++/* RADV on a discrete GPU behind a small DMA aperture: mapped memory is
++ * system memory and large CPU-writable heaps can exhaust it before the
++ * first submission. Keep the CPU mapping independent of the GPU buffer.
++ * Only consider native UPLOAD buffers, which the GPU can read but cannot
++ * write. Do not change the placement of shared, imported or custom heaps. */
++static void vkd3d_try_shadow_upload(struct d3d12_device *device,
++        struct vkd3d_memory_allocation *allocation, const VkMemoryRequirements *requirements,
++        VkMemoryAllocateFlagsInfo *flags)
++{
++    const VkPhysicalDeviceMemoryProperties *props = &device->memory_properties;
++    struct vkd3d_upload_shadow *shadow;
++    uint32_t mask = 0, i;
++    bool limited = false;
++
++    if (device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_RADV)
++        return;
++
++    for (i = 0; i < props->memoryTypeCount; i++)
++    {
++        const VkMemoryType *type = &props->memoryTypes[i];
++        const VkMemoryHeap *heap = &props->memoryHeaps[type->heapIndex];
++        if (!(requirements->memoryTypeBits & (1u << i)))
++            continue;
++        if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++        {
++            if ((heap->flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || heap->size > (2ull << 30))
++                return;
++            limited = true;
++        }
++        else if (type->propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
++            mask |= 1u << i;
++    }
++    if (!limited || !mask || !(shadow = vkd3d_calloc(1, sizeof(*shadow))))
++        return;
++
++    shadow->size = allocation->resource.size;
++    shadow->base = VirtualAlloc(NULL, shadow->size, MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);
++    if (!shadow->base || FAILED(vkd3d_try_allocate_device_memory(device, requirements->size,
++            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mask, flags, false, &allocation->device_allocation)))
++    {
++        if (shadow->base)
++            vkd3d_free_write_watch_pointer(shadow->base);
++        vkd3d_free(shadow);
++        return;
++    }
++    shadow->buffer = allocation->resource.vk_buffer;
++    allocation->upload = shadow;
++    allocation->cpu_address = shadow->base;
++    allocation->flags |= VKD3D_ALLOCATION_FLAG_CPU_ACCESS;
++    if (VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
++        INFO("Mapped %zu KiB of UPLOAD through the transfer queue.\n", shadow->size / 1024);
++}
++#endif
+
+ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allocation, struct d3d12_device *device,
+         struct vkd3d_memory_allocator *allocator, const struct vkd3d_allocate_memory_info *info)
+@@ -1634,7 +1855,20 @@
+         vk_prepend_struct(&flags_info, &priority_info);
+     }
+
+-    if (host_ptr)
++#ifdef _WIN32
++    if (!host_ptr && !info->pNext && !info->explicit_global_buffer_usage && !padded_bda &&
++            allocation->resource.vk_buffer && info->heap_properties.Type == D3D12_HEAP_TYPE_UPLOAD &&
++            !(info->flags & (VKD3D_ALLOCATION_FLAG_NO_FALLBACK | VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH)) &&
++            !(info->heap_flags & (D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) &&
++            allocation->resource.size >= VKD3D_VA_BLOCK_SIZE && allocation->resource.size <= (256u << 20) &&
++            !(allocation->resource.size & (D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1)))
++    {
++        vkd3d_try_shadow_upload(device, allocation, &memory_requirements, &flags_info);
++    }
++#endif
++    if (allocation->upload)
++        hr = S_OK;
++    else if (host_ptr)
+     {
+         hr = vkd3d_import_host_memory(device, host_ptr, memory_requirements.size,
+                 type_flags, type_mask, &flags_info, &allocation->device_allocation);
+@@ -1665,7 +1899,7 @@
+         allocation->flags |= VKD3D_ALLOCATION_FLAG_CPU_ACCESS;
+         allocation->cpu_address = host_ptr;
+     }
+-    else if (type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
++    else if (!allocation->upload && (type_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+     {
+         allocation->flags |= VKD3D_ALLOCATION_FLAG_CPU_ACCESS;
+
+@@ -1751,6 +1985,13 @@
+         vkd3d_memory_transfer_queue_fill_allocation(&device->memory_transfers, allocation, 0xff);
+     }
+
++    if (allocation->upload)
++    {
++        pthread_mutex_lock(&device->memory_transfers.mutex);
++        allocation->upload->next = device->memory_transfers.uploads;
++        device->memory_transfers.uploads = allocation->upload;
++        pthread_mutex_unlock(&device->memory_transfers.mutex);
++    }
+     TRACE("Created allocation %p on memory type %u (%"PRIu64" bytes).\n",
+             allocation, allocation->device_allocation.vk_memory_type, allocation->resource.size);
+     return S_OK;

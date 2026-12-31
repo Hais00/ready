@@ -1,0 +1,897 @@
+From: Ready maintainers
+Subject: Keep shader visible descriptor heaps in device memory without a CPU window to it
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://github.com/HansKristian-Work/vkd3d-proton.git
+Revision: 16ff748bd71a8662ac993fdf66f79370357608c4
+
+vkd3d-proton keeps shader visible descriptor heaps in memory that is both
+on the card and writable by the CPU. A card without that kind of memory (an
+NVIDIA card without a resizable BAR behind Ready's driver, an AMD card behind
+an external link) got its heaps in the Mac's memory instead: every descriptor
+a shader misses in its caches crossed the link, 4.2 us instead of 0.33 us, and
+what the shader does next depends on it.
+
+Keep the heap in device-only memory and let the CPU write to a copy in its
+own memory. What changed is sent on the internal transfer queue before each
+submission, which waits for it. Descriptors that are written again with the
+same content are not sent. Upstream's path stays in use when the card has
+memory the CPU can write, and with VKD3D_CONFIG=no_descriptor_mirror.
+
+Keep the upstream notices in each file. Original authors include Philip
+Rebohle for Valve Corporation, Józef Kucia and Conor McCarthy for CodeWeavers.
+
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -75,4 +75,6 @@
+ VKD3D_DECL_CONFIG("adreno_7xx_extra_compat", ADRENO_7XX_EXTRA_COMPAT)
+ VKD3D_DECL_CONFIG("descriptor_heap_robustness", DESCRIPTOR_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
++VKD3D_DECL_CONFIG("no_descriptor_mirror", NO_DESCRIPTOR_MIRROR)
++VKD3D_DECL_CONFIG("force_descriptor_mirror", FORCE_DESCRIPTOR_MIRROR)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 20;
++	uint32_t reserved0 : 18;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -3415,6 +3415,9 @@
+                          heap_index * list->device->bindless_state.cbv_srv_uav_size;
+     desc_range.size = list->device->bindless_state.cbv_srv_uav_size;
+     VK_CALL(vkWriteResourceDescriptorsEXT(list->device->vk_device, 1, &desc_info, &desc_range));
++    vkd3d_descriptor_mirror_mark_range(&heap->descriptor_buffer.mirror,
++            heap_index * list->device->bindless_state.cbv_srv_uav_size,
++            list->device->bindless_state.cbv_srv_uav_size);
+     return heap_index;
+ }
+ 
+@@ -3465,6 +3468,9 @@
+ 
+     desc_range.size = list->device->bindless_state.cbv_srv_uav_size;
+     VK_CALL(vkWriteResourceDescriptorsEXT(list->device->vk_device, 1, &desc_info, &desc_range));
++    vkd3d_descriptor_mirror_mark_range(&heap->descriptor_buffer.mirror,
++            heap_index * list->device->bindless_state.cbv_srv_uav_size,
++            list->device->bindless_state.cbv_srv_uav_size);
+     return heap_index;
+ }
+ 
+diff --git a/libs/vkd3d/descriptor_mirror.c b/libs/vkd3d/descriptor_mirror.c
+new file mode 100644
+--- /dev/null
++++ b/libs/vkd3d/descriptor_mirror.c
+@@ -0,0 +1,430 @@
++/*
++ * Copyright 2026 Ready maintainers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
++
++#include "vkd3d_private.h"
++#include "vkd3d_descriptor_debug.h"
++
++/* Shader visible descriptor heaps want memory that is close to the GPU and that the CPU can write.
++ * A GPU behind an external link has no such memory: the heap then ends up in system memory,
++ * and every descriptor a shader misses in its caches is a round trip over the link.
++ *
++ * Here the heap the shaders read is in device-only memory, and the CPU writes to a copy in
++ * system memory. What was written since the last time is copied over on the internal transfer queue
++ * right before a command list is submitted, and all later submissions wait for that copy.
++ *
++ * This is correct since D3D12 requires that descriptors are in place when ExecuteCommandLists() is called,
++ * and that a descriptor is not modified while the GPU can still use it:
++ * - What the submission needs was written before the call, so it is either in this copy, or in an earlier one.
++ * - A copy only ever replaces descriptors that the application changed, and by that it promised the GPU
++ *   does not use them any more. Neighbors which are copied along keep their value.
++ * - All copies run on one queue in order, so an older value never replaces a newer one. */
++
++#define VKD3D_DESCRIPTOR_MIRROR_GRANULE (1u << VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2)
++/* Copying a few descriptors along is cheaper than one more copy region. */
++#define VKD3D_DESCRIPTOR_MIRROR_MAX_GAP 16u
++#define VKD3D_DESCRIPTOR_MIRROR_MAX_REGIONS_PER_COPY 1024u
++
++static bool vkd3d_descriptor_mirror_is_useful(struct d3d12_device *device)
++{
++    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
++            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++    bool device_only = false, host_only = false;
++    VkMemoryPropertyFlags flags;
++    unsigned int i;
++
++    for (i = 0; i < device->memory_properties.memoryTypeCount; i++)
++    {
++        flags = device->memory_properties.memoryTypes[i].propertyFlags;
++        if (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)
++            continue;
++
++        /* The heap can live in device memory without any help. */
++        if ((flags & wanted) == wanted && !VKD3D_CONFIG_FLAG_IS_SET(FORCE_DESCRIPTOR_MIRROR))
++            return false;
++
++        if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++            device_only = true;
++        if (!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++            host_only = true;
++    }
++
++    return device_only && host_only;
++}
++
++void vkd3d_descriptor_mirror_state_init(struct vkd3d_descriptor_mirror_state *state, struct d3d12_device *device)
++{
++    memset(state, 0, sizeof(*state));
++
++    if (!d3d12_device_use_descriptor_heap(device) ||
++            VKD3D_CONFIG_FLAG_IS_SET(NO_DESCRIPTOR_MIRROR) || VKD3D_CONFIG_FLAG_IS_SET(FORCE_HOST_CACHED) ||
++            vkd3d_descriptor_debug_active_descriptor_qa_checks())
++        return;
++
++#ifdef VKD3D_ENABLE_PROFILING
++    if (vkd3d_uses_profiling())
++        return;
++#endif
++
++    if ((state->enabled = vkd3d_descriptor_mirror_is_useful(device)))
++        INFO("Shader visible descriptor heaps are in device-only memory, with a copy for the CPU.\n");
++}
++
++void vkd3d_descriptor_mirror_state_cleanup(struct vkd3d_descriptor_mirror_state *state)
++{
++    vkd3d_free(state->regions);
++    state->regions = NULL;
++}
++
++HRESULT vkd3d_descriptor_mirror_init(struct vkd3d_descriptor_mirror *mirror, struct d3d12_device *device,
++        VkDeviceSize buffer_size, VkDeviceSize tracked_size, uint8_t **host_allocation)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    size_t granules;
++    VkResult vr;
++    HRESULT hr;
++
++    granules = align64(tracked_size, VKD3D_DESCRIPTOR_MIRROR_GRANULE) >> VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2;
++    mirror->size = tracked_size;
++    mirror->word_count = (granules + 63) / 64;
++    mirror->summary_count = (mirror->word_count + 63) / 64;
++
++    if (!(mirror->dirty = vkd3d_calloc(mirror->word_count + mirror->summary_count, sizeof(*mirror->dirty))))
++        return E_OUTOFMEMORY;
++    mirror->summary = mirror->dirty + mirror->word_count;
++
++    if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, buffer_size,
++            "descriptor-mirror", &mirror->vk_buffer)))
++        goto fail;
++
++    /* Only the CPU writes here, and it may read it back, so caches are what we want. */
++    if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, mirror->vk_buffer,
++            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++            VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0, &mirror->device_allocation)) &&
++            FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, mirror->vk_buffer,
++            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0,
++            &mirror->device_allocation)))
++        goto fail;
++
++    if ((vr = VK_CALL(vkMapMemory(device->vk_device, mirror->device_allocation.vk_memory,
++            0, VK_WHOLE_SIZE, 0, (void **)&mirror->host))))
++    {
++        ERR("Failed to map descriptor mirror, vr %d.\n", vr);
++        hr = hresult_from_vk_result(vr);
++        goto fail;
++    }
++
++    memset(mirror->host, 0, tracked_size);
++    *host_allocation = mirror->host;
++    return S_OK;
++
++fail:
++    vkd3d_descriptor_mirror_cleanup(mirror, device);
++    return hr;
++}
++
++/* Returns false when there are too many heaps to keep track of. */
++bool vkd3d_descriptor_mirror_register(struct vkd3d_descriptor_mirror *mirror,
++        struct d3d12_device *device, VkBuffer vk_target)
++{
++    struct vkd3d_descriptor_mirror_state *state = &device->descriptor_mirror;
++    struct vkd3d_descriptor_mirror_slot *slot = NULL;
++    unsigned int i;
++
++    mirror->vk_target = vk_target;
++
++    /* The transfer queue looks at the slots with this lock held. */
++    pthread_mutex_lock(&device->memory_transfers.mutex);
++
++    for (i = 0; i < ARRAY_SIZE(state->slots); i++)
++    {
++        if (!state->slots[i].mirror)
++        {
++            slot = &state->slots[i];
++            break;
++        }
++    }
++
++    if (slot)
++    {
++        /* Threads which write descriptors read the slots without a lock. The size makes a slot valid. */
++        slot->mirror = mirror;
++        vkd3d_atomic_ptr_store_explicit(&slot->base, mirror->host, vkd3d_memory_order_release);
++        vkd3d_atomic_uint32_store_explicit(&slot->size, (uint32_t)mirror->size, vkd3d_memory_order_release);
++        if (i >= state->slot_count)
++            vkd3d_atomic_uint32_store_explicit(&state->slot_count, i + 1, vkd3d_memory_order_release);
++        mirror->slot = slot;
++    }
++
++    pthread_mutex_unlock(&device->memory_transfers.mutex);
++
++    if (!slot)
++        WARN("More than %zu shader visible heaps, this one stays in system memory.\n", ARRAY_SIZE(state->slots));
++
++    return slot != NULL;
++}
++
++void vkd3d_descriptor_mirror_cleanup(struct vkd3d_descriptor_mirror *mirror, struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++
++    if (mirror->slot)
++    {
++        pthread_mutex_lock(&device->memory_transfers.mutex);
++        vkd3d_atomic_uint32_store_explicit(&mirror->slot->size, 0, vkd3d_memory_order_release);
++        vkd3d_atomic_ptr_store_explicit(&mirror->slot->base, NULL, vkd3d_memory_order_release);
++        mirror->slot->mirror = NULL;
++        pthread_mutex_unlock(&device->memory_transfers.mutex);
++
++        /* The GPU is done with the heap, but a copy which only holds descriptors nobody used can be on its way. */
++        vkd3d_memory_transfer_queue_wait_value(&device->memory_transfers, mirror->last_copy_value);
++    }
++
++    VK_CALL(vkDestroyBuffer(device->vk_device, mirror->vk_buffer, NULL));
++    vkd3d_free_device_memory(device, &mirror->device_allocation);
++    vkd3d_free(mirror->dirty);
++    memset(mirror, 0, sizeof(*mirror));
++}
++
++void vkd3d_descriptor_mirror_mark_range(struct vkd3d_descriptor_mirror *mirror, size_t offset, size_t size)
++{
++    size_t first, last, word, bit, count;
++    uint64_t mask, summary_mask;
++
++    if (!mirror->dirty || !size || offset >= mirror->size)
++        return;
++
++    size = min(size, mirror->size - offset);
++    first = offset >> VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2;
++    last = (offset + size - 1) >> VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2;
++
++    while (first <= last)
++    {
++        word = first / 64;
++        bit = first % 64;
++        count = min(64 - bit, last - first + 1);
++        mask = (count == 64 ? UINT64_MAX : ((1ull << count) - 1)) << bit;
++        summary_mask = 1ull << (word % 64);
++
++        /* The descriptor was written before. First set the bit, then look at the summary.
++         * The transfer queue clears the summary, then takes the bits. If we find the summary set,
++         * the bits have not been taken yet, and it will find ours. */
++        vkd3d_atomic_uint64_or(&mirror->dirty[word], mask, vkd3d_memory_order_seq_cst);
++        if (!(vkd3d_atomic_uint64_load_explicit(&mirror->summary[word / 64], vkd3d_memory_order_seq_cst) & summary_mask))
++            vkd3d_atomic_uint64_or(&mirror->summary[word / 64], summary_mask, vkd3d_memory_order_seq_cst);
++
++        first += count;
++    }
++}
++
++static struct vkd3d_descriptor_mirror *vkd3d_descriptor_mirror_find(
++        struct vkd3d_descriptor_mirror_state *state, uintptr_t va)
++{
++    struct vkd3d_descriptor_mirror_slot *slot;
++    struct vkd3d_descriptor_mirror *mirror;
++    unsigned int i, count;
++    uintptr_t base;
++
++    count = vkd3d_atomic_uint32_load_explicit(&state->slot_count, vkd3d_memory_order_acquire);
++
++    for (i = 0; i < count; i++)
++    {
++        slot = &state->slots[i];
++        base = (uintptr_t)vkd3d_atomic_ptr_load_explicit(&slot->base, vkd3d_memory_order_acquire);
++        if (va - base >= vkd3d_atomic_uint32_load_explicit(&slot->size, vkd3d_memory_order_acquire))
++            continue;
++        mirror = slot->mirror;
++
++        /* A slot can be reused for some other heap while we look at it, but ours is alive, and it stays put. */
++        if (base != (uintptr_t)vkd3d_atomic_ptr_load_explicit(&slot->base, vkd3d_memory_order_acquire))
++            continue;
++
++        return mirror;
++    }
++
++    return NULL;
++}
++
++void vkd3d_descriptor_mirror_mark_va(struct vkd3d_descriptor_mirror_state *state, uintptr_t va, size_t size)
++{
++    struct vkd3d_descriptor_mirror *mirror;
++
++    if ((mirror = vkd3d_descriptor_mirror_find(state, va)))
++        vkd3d_descriptor_mirror_mark_range(mirror, va - (uintptr_t)mirror->host, size);
++}
++
++static inline bool vkd3d_descriptor_mirror_equals(const uint64_t *a, const uint64_t *b, size_t size)
++{
++    uint64_t difference = 0;
++    size_t i;
++
++    for (i = 0; i < size / sizeof(*a); i++)
++        difference |= a[i] ^ b[i];
++
++    return !difference;
++}
++
++void vkd3d_descriptor_mirror_copy(struct vkd3d_descriptor_mirror_state *state,
++        void *dst, const void *src, size_t stride, unsigned int count)
++{
++    struct vkd3d_descriptor_mirror *mirror;
++    const uint8_t *src_bytes = src;
++    uint8_t *dst_bytes = dst;
++    unsigned int i, begin;
++
++    if (!(mirror = vkd3d_descriptor_mirror_find(state, (uintptr_t)dst)))
++    {
++        vkd3d_memcpy_aligned_cached(dst, src, stride * count);
++        return;
++    }
++
++    /* Applications tend to build the same tables again for every frame. Do not send what is there already. */
++    for (i = 0; i < count; i++)
++    {
++        begin = i;
++        while (i < count && !vkd3d_descriptor_mirror_equals((const uint64_t *)(dst_bytes + i * stride),
++                (const uint64_t *)(src_bytes + i * stride), stride))
++            i++;
++
++        if (i > begin)
++        {
++            vkd3d_memcpy_aligned_cached(dst_bytes + begin * stride, src_bytes + begin * stride, (i - begin) * stride);
++            vkd3d_descriptor_mirror_mark_range(mirror, dst_bytes + begin * stride - mirror->host, (i - begin) * stride);
++        }
++    }
++}
++
++static bool vkd3d_descriptor_mirror_add_run(struct vkd3d_descriptor_mirror_state *state,
++        struct vkd3d_descriptor_mirror *mirror, VkDeviceSize begin, VkDeviceSize end)
++{
++    VkBufferCopy2 *region;
++
++    begin <<= VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2;
++    end = min(end << VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2, mirror->size);
++
++    if (state->region_count)
++    {
++        region = &state->regions[state->region_count - 1];
++        if (begin <= region->srcOffset + region->size +
++                (VKD3D_DESCRIPTOR_MIRROR_MAX_GAP << VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2))
++        {
++            region->size = end - region->srcOffset;
++            return true;
++        }
++    }
++
++    if (!vkd3d_array_reserve((void **)&state->regions, &state->regions_size,
++            state->region_count + 1, sizeof(*state->regions)))
++        return false;
++
++    region = &state->regions[state->region_count++];
++    region->sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
++    region->pNext = NULL;
++    region->srcOffset = begin;
++    region->dstOffset = begin;
++    region->size = end - begin;
++    return true;
++}
++
++static void vkd3d_descriptor_mirror_collect(struct vkd3d_descriptor_mirror_state *state,
++        struct vkd3d_descriptor_mirror *mirror)
++{
++    unsigned int begin, length;
++    uint64_t words, bits;
++    size_t i, word;
++
++    state->region_count = 0;
++
++    for (i = 0; i < mirror->summary_count; i++)
++    {
++        if (!vkd3d_atomic_uint64_load_explicit(&mirror->summary[i], vkd3d_memory_order_relaxed))
++            continue;
++
++        words = vkd3d_atomic_uint64_exchange_explicit(&mirror->summary[i], 0, vkd3d_memory_order_seq_cst);
++
++        while (words)
++        {
++            word = i * 64 + vkd3d_bitmask_iter64(&words);
++            bits = vkd3d_atomic_uint64_exchange_explicit(&mirror->dirty[word], 0, vkd3d_memory_order_seq_cst);
++
++            while (bits)
++            {
++                begin = vkd3d_bitmask_tzcnt64(bits);
++                length = ~(bits >> begin) ? vkd3d_bitmask_tzcnt64(~(bits >> begin)) : 64;
++
++                if (!vkd3d_descriptor_mirror_add_run(state, mirror, word * 64 + begin, word * 64 + begin + length))
++                    ERR("Out of memory, descriptors are lost.\n");
++
++                bits = begin + length >= 64 ? 0 : bits & ~(((1ull << length) - 1) << begin);
++            }
++        }
++    }
++}
++
++/* Called with the lock of the transfer queue held. */
++bool vkd3d_descriptor_mirror_state_is_dirty(const struct vkd3d_descriptor_mirror_state *state)
++{
++    const struct vkd3d_descriptor_mirror *mirror;
++    unsigned int i;
++    size_t j;
++
++    for (i = 0; i < state->slot_count; i++)
++        if ((mirror = state->slots[i].mirror))
++            for (j = 0; j < mirror->summary_count; j++)
++                if (vkd3d_atomic_uint64_load_explicit(&mirror->summary[j], vkd3d_memory_order_acquire))
++                    return true;
++
++    return false;
++}
++
++/* Called with the lock of the transfer queue held. */
++bool vkd3d_descriptor_mirror_state_record(struct vkd3d_descriptor_mirror_state *state,
++        struct d3d12_device *device, VkCommandBuffer vk_cmd_buffer, uint64_t signal_value)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    struct vkd3d_descriptor_mirror *mirror;
++    VkCopyBufferInfo2 copy_info;
++    bool recorded = false;
++    unsigned int i;
++    size_t j;
++
++    for (i = 0; i < state->slot_count; i++)
++    {
++        if (!(mirror = state->slots[i].mirror))
++            continue;
++
++        vkd3d_descriptor_mirror_collect(state, mirror);
++
++        for (j = 0; j < state->region_count; j += VKD3D_DESCRIPTOR_MIRROR_MAX_REGIONS_PER_COPY)
++        {
++            copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
++            copy_info.pNext = NULL;
++            copy_info.srcBuffer = mirror->vk_buffer;
++            copy_info.dstBuffer = mirror->vk_target;
++            copy_info.regionCount = min(state->region_count - j, VKD3D_DESCRIPTOR_MIRROR_MAX_REGIONS_PER_COPY);
++            copy_info.pRegions = &state->regions[j];
++            VK_CALL(vkCmdCopyBuffer2(vk_cmd_buffer, &copy_info));
++
++            mirror->last_copy_value = signal_value;
++            recorded = true;
++        }
++    }
++
++    return recorded;
++}
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4032,6 +4032,7 @@
+     vkd3d_null_rtas_allocation_cleanup(&device->null_rtas_allocation, device);
+     vkd3d_memory_allocator_cleanup(&device->memory_allocator, device);
+     vkd3d_memory_transfer_queue_cleanup(&device->memory_transfers);
++    vkd3d_descriptor_mirror_state_cleanup(&device->descriptor_mirror);
+     vkd3d_global_descriptor_buffer_cleanup(&device->global_descriptor_buffer, device);
+     d3d12_device_free_pipeline_libraries(device);
+     /* Tear down descriptor global info late, so we catch last minute faults after we drain the queues. */
+@@ -6633,6 +6634,34 @@
+     }
+ }
+ 
++static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_mirror(d3d12_device_iface *iface,
++        UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
++        const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
++        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
++{
++    struct d3d12_device *device;
++    TRACE("iface %p, descriptor_count %u, dst_descriptor_range_offset %#zx, "
++          "src_descriptor_range_offset %#zx, descriptor_heap_type %#x.\n",
++            iface, descriptor_count, dst_descriptor_range_offset.ptr, src_descriptor_range_offset.ptr,
++            descriptor_heap_type);
++
++    device = unsafe_impl_from_ID3D12Device(iface);
++
++    if (VKD3D_EXPECT_TRUE(descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
++            descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER))
++    {
++        d3d12_desc_copy(dst_descriptor_range_offset.ptr, src_descriptor_range_offset.ptr,
++                descriptor_count, descriptor_heap_type, device);
++    }
++    else
++    {
++        d3d12_device_copy_descriptors(device,
++                1, &dst_descriptor_range_offset, &descriptor_count,
++                1, &src_descriptor_range_offset, &descriptor_count,
++                descriptor_heap_type);
++    }
++}
++
+ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_default(d3d12_device_iface *iface,
+         UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+         const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+@@ -8979,6 +9008,7 @@
+ VKD3D_DECLARE_D3D12_DEVICE_VARIANT(heap_128_32_planar, heap, embedded_128_32_planar); /* Intel */
+ VKD3D_DECLARE_D3D12_DEVICE_VARIANT(heap_128_16_planar, heap, embedded_128_16_planar); /* Turnip */
+ VKD3D_DECLARE_D3D12_DEVICE_VARIANT(heap_generic, heap, embedded_generic);
++VKD3D_DECLARE_D3D12_DEVICE_VARIANT(heap_mirror, heap, embedded_mirror); /* Heap in device-only memory */
+ 
+ /* Descriptor buffer with embedded mutable */
+ VKD3D_DECLARE_D3D12_DEVICE_VARIANT(embedded_64_16_packed, embedded, embedded_64_16_packed); /* RDNA2 */
+@@ -10535,8 +10565,13 @@
+     /* Don't bother modifying CopyDescriptors path, its main overhead is chasing other pointers anyway,
+      * and that code path handles embedded mutable descriptors. */
+ 
+-    if (d3d12_device_use_descriptor_heap(device))
++    if (device->descriptor_mirror.enabled)
+     {
++        /* The only path which keeps track of what is written with CopyDescriptorsSimple. */
++        device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_heap_mirror;
++    }
++    else if (d3d12_device_use_descriptor_heap(device))
++    {
+         if ((device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_EMBEDDED_PACKED_METADATA) &&
+                 device->bindless_state.cbv_srv_uav_size == 64 &&
+                 device->bindless_state.sampler_size == 16)
+@@ -10828,6 +10863,7 @@
+     if (FAILED(hr = vkd3d_pipeline_library_init_disk_cache(&device->disk_cache, device)))
+         goto out_cleanup_descriptor_qa_global_info;
+ 
++    vkd3d_descriptor_mirror_state_init(&device->descriptor_mirror, device);
+     d3d12_device_replace_vtable(device);
+ 
+ #ifdef VKD3D_ENABLE_RENDERDOC
+diff --git a/libs/vkd3d/memory.c b/libs/vkd3d/memory.c
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -342,7 +342,7 @@
+     VkQueue vk_queue;
+     VkResult vr;
+ 
+-    if (!queue->transfer_count)
++    if (!queue->transfer_count && !vkd3d_descriptor_mirror_state_is_dirty(&queue->device->descriptor_mirror))
+         return S_OK;
+ 
+     /* Record commands late so that we can simply remove allocations from
+@@ -485,6 +485,13 @@
+         }
+     }
+ 
++    if (vkd3d_descriptor_mirror_state_record(&queue->device->descriptor_mirror, queue->device,
++            vk_cmd_buffer, queue->next_signal_value))
++    {
++        vk_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_COPY_BIT;
++        vk_barrier.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    }
++
+     if (vk_barrier.srcStageMask)
+         VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_barrier));
+ 
+@@ -551,6 +558,11 @@
+     hr = vkd3d_memory_transfer_queue_flush_locked(queue);
+     pthread_mutex_unlock(&queue->mutex);
+     return hr;
++}
++
++void vkd3d_memory_transfer_queue_wait_value(struct vkd3d_memory_transfer_queue *queue, uint64_t value)
++{
++    vkd3d_memory_transfer_queue_wait_semaphore(queue, value, UINT64_MAX);
+ }
+ 
+ #define VKD3D_MEMORY_TRANSFER_QUEUE_MAX_PENDING_BYTES (256ull << 20) /* 256 MiB */
+diff --git a/libs/vkd3d/meson.build b/libs/vkd3d/meson.build
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -75,6 +75,7 @@
+   'device_workarounds.c',
+   'device_vkd3d_ext.c',
+   'heap.c',
++  'descriptor_mirror.c',
+   'memory.c',
+   'meta.c',
+   'meta_commands.c',
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -5125,8 +5125,27 @@
+     }
+ #endif
+ 
+-    if (d3d12_device_use_embedded_mutable_descriptors(device))
++    if (device->descriptor_mirror.enabled)
+     {
++        if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
++        {
++            vkd3d_descriptor_mirror_copy(&device->descriptor_mirror, (void *)dst_va, (const void *)src_va,
++                    device->bindless_state.sampler_size, count);
++        }
++        else if (VKD3D_EXPECT_TRUE(!(dst_va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK)))
++        {
++            vkd3d_descriptor_mirror_copy(&device->descriptor_mirror, (void *)dst_va,
++                    d3d12_desc_decode_embedded_resource_va(src_va).payload,
++                    device->bindless_state.cbv_srv_uav_size, count);
++        }
++        else
++        {
++            /* To a host descriptor heap. */
++            d3d12_desc_copy_embedded_resource(dst_va, src_va, device->bindless_state.cbv_srv_uav_size * count);
++        }
++    }
++    else if (d3d12_device_use_embedded_mutable_descriptors(device))
++    {
+         /* Rare path. */
+         if (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+         {
+@@ -5990,6 +6009,7 @@
+     desc_range.size = device->bindless_state.heap.ubo_size;
+     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+     memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
++    d3d12_desc_mark_resource_written(device, desc_va, 1);
+ }
+ 
+ void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+@@ -7294,6 +7314,8 @@
+         vkd3d_create_buffer_srv_heap(desc_va, device, resource, desc);
+     else
+         vkd3d_create_texture_srv_heap(desc_va, device, resource, desc);
++
++    d3d12_desc_mark_resource_written(device, desc_va, 1);
+ }
+ 
+ void d3d12_desc_create_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+@@ -8226,6 +8248,8 @@
+         vkd3d_create_buffer_uav_heap(desc_va, device, resource, counter_resource, desc);
+     else
+         vkd3d_create_texture_uav_heap(desc_va, device, resource, desc);
++
++    d3d12_desc_mark_resource_written(device, desc_va, 1);
+ }
+ 
+ void d3d12_desc_create_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
+@@ -8660,6 +8684,7 @@
+     desc_range.address = (void *)desc_va;
+     desc_range.size = device->bindless_state.sampler_size;
+     VK_CALL(vkWriteSamplerDescriptorsEXT(device->vk_device, 1, &info.sampler_desc, &desc_range));
++    d3d12_desc_mark_sampler_written(device, desc_va, 1);
+ }
+ 
+ void d3d12_desc_create_sampler_embedded(vkd3d_cpu_descriptor_va_t desc_va,
+@@ -9181,6 +9206,7 @@
+     VkDeviceSize descriptor_count;
+     VkBufferUsageFlags2KHR usage;
+     VkDeviceSize alloc_size;
++    bool use_mirror;
+     VkResult vr;
+     HRESULT hr;
+     size_t i;
+@@ -9266,16 +9292,35 @@
+ 
+     if (descriptor_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+     {
++        /* Without a place to keep track of the heap it stays in memory that the CPU can access. */
++        use_mirror = device->descriptor_mirror.enabled && SUCCEEDED(vkd3d_descriptor_mirror_init(
++                &descriptor_heap->descriptor_buffer.mirror, device, alloc_size,
++                descriptor_heap->descriptor_buffer.reserved_offset,
++                &descriptor_heap->descriptor_buffer.host_allocation));
++
+         usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT;
+         if (device->bindless_state.heap.redzone_size)
+             usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++        if (use_mirror)
++            usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+ 
+         if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, usage, alloc_size,
+                 "descriptor-buffer", &descriptor_heap->descriptor_buffer.vk_buffer)))
+             return hr;
+ 
+-        property_flags = device->memory_info.descriptor_heap_memory_properties;
++        if (use_mirror && !vkd3d_descriptor_mirror_register(&descriptor_heap->descriptor_buffer.mirror,
++                device, descriptor_heap->descriptor_buffer.vk_buffer))
++        {
++            vkd3d_descriptor_mirror_cleanup(&descriptor_heap->descriptor_buffer.mirror, device);
++            descriptor_heap->descriptor_buffer.host_allocation = NULL;
++            use_mirror = false;
++        }
+ 
++        if (use_mirror)
++            property_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++        else
++            property_flags = device->memory_info.descriptor_heap_memory_properties;
++
+         /* A freshly initialized descriptor buffer is undefined.
+          * For sake of best-effort robustness, make sure it gets zero-cleared,
+          * but don't go beyond that. */
+@@ -9294,7 +9339,16 @@
+         descriptor_heap->descriptor_buffer.va =
+                 vkd3d_get_buffer_device_address(device, descriptor_heap->descriptor_buffer.vk_buffer);
+ 
+-        if ((vr = VK_CALL(vkMapMemory(device->vk_device,
++        if (use_mirror)
++        {
++            /* Our side is zeroed already. If the driver did not do the same for the heap, send all of it. */
++            if (!(allocate_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
++            {
++                vkd3d_descriptor_mirror_mark_range(&descriptor_heap->descriptor_buffer.mirror,
++                        0, descriptor_heap->descriptor_buffer.mirror.size);
++            }
++        }
++        else if ((vr = VK_CALL(vkMapMemory(device->vk_device,
+                 descriptor_heap->descriptor_buffer.device_allocation.vk_memory,
+                 0, VK_WHOLE_SIZE, 0, (void**)&descriptor_heap->descriptor_buffer.host_allocation))))
+         {
+@@ -10067,6 +10121,7 @@
+     desc_range.size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
+ 
+     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
++    vkd3d_descriptor_mirror_mark_range(&descriptor_heap->descriptor_buffer.mirror, 0, desc_range.size);
+ 
+     /* TODO: Can write QA descriptors here as well. For now we fallback to legacy path if we need pure debug options. */
+ }
+@@ -10444,6 +10499,12 @@
+     vkd3d_free_device_memory(device, &descriptor_heap->device_allocation);
+ 
+     VK_CALL(vkDestroyDescriptorPool(device->vk_device, descriptor_heap->vk_descriptor_pool, NULL));
++
++    if (descriptor_heap->descriptor_buffer.mirror.host)
++    {
++        vkd3d_descriptor_mirror_cleanup(&descriptor_heap->descriptor_buffer.mirror, device);
++        descriptor_heap->descriptor_buffer.host_allocation = NULL;
++    }
+ 
+     if (!descriptor_heap->descriptor_buffer.device_allocation.vk_memory)
+         vkd3d_free_aligned(descriptor_heap->descriptor_buffer.host_allocation);
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -984,6 +984,7 @@
+ void vkd3d_memory_transfer_queue_cleanup(struct vkd3d_memory_transfer_queue *queue);
+ HRESULT vkd3d_memory_transfer_queue_init(struct vkd3d_memory_transfer_queue *queue, struct d3d12_device *device);
+ HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue);
++void vkd3d_memory_transfer_queue_wait_value(struct vkd3d_memory_transfer_queue *queue, uint64_t value);
+ HRESULT vkd3d_memory_transfer_queue_write_subresource(struct vkd3d_memory_transfer_queue *queue,
+         struct d3d12_resource *resource, uint32_t subresource_idx, VkOffset3D offset, VkExtent3D extent);
+ HRESULT vkd3d_memory_transfer_queue_build_empty_rtas(struct vkd3d_memory_transfer_queue *queue);
+@@ -992,6 +993,62 @@
+ bool vkd3d_memory_transfer_queue_clear_in_flight(struct vkd3d_memory_transfer_queue *queue,
+         const struct vkd3d_memory_allocation *allocation);
+ 
++/* The part of a shader visible descriptor heap which the CPU writes to,
++ * when the heap itself is in memory which only the GPU can access. See descriptor_mirror.c. */
++#define VKD3D_DESCRIPTOR_MIRROR_GRANULE_LOG2 5
++#define VKD3D_DESCRIPTOR_MIRROR_MAX_HEAPS 64
++
++struct vkd3d_descriptor_mirror
++{
++    VkBuffer vk_target;
++    VkBuffer vk_buffer;
++    struct vkd3d_device_memory_allocation device_allocation;
++    uint8_t *host;
++    VkDeviceSize size;
++
++    /* One bit for every granule, and one bit for every word of these. */
++    UINT64 *dirty;
++    UINT64 *summary;
++    size_t word_count;
++    size_t summary_count;
++
++    struct vkd3d_descriptor_mirror_slot *slot;
++    uint64_t last_copy_value;
++};
++
++struct vkd3d_descriptor_mirror_slot
++{
++    void *base;
++    uint32_t size;
++    struct vkd3d_descriptor_mirror *mirror;
++};
++
++struct vkd3d_descriptor_mirror_state
++{
++    bool enabled;
++    uint32_t slot_count;
++    struct vkd3d_descriptor_mirror_slot slots[VKD3D_DESCRIPTOR_MIRROR_MAX_HEAPS];
++
++    VkBufferCopy2 *regions;
++    size_t regions_size;
++    size_t region_count;
++};
++
++void vkd3d_descriptor_mirror_state_init(struct vkd3d_descriptor_mirror_state *state, struct d3d12_device *device);
++void vkd3d_descriptor_mirror_state_cleanup(struct vkd3d_descriptor_mirror_state *state);
++bool vkd3d_descriptor_mirror_state_is_dirty(const struct vkd3d_descriptor_mirror_state *state);
++bool vkd3d_descriptor_mirror_state_record(struct vkd3d_descriptor_mirror_state *state,
++        struct d3d12_device *device, VkCommandBuffer vk_cmd_buffer, uint64_t signal_value);
++HRESULT vkd3d_descriptor_mirror_init(struct vkd3d_descriptor_mirror *mirror, struct d3d12_device *device,
++        VkDeviceSize buffer_size, VkDeviceSize tracked_size, uint8_t **host_allocation);
++bool vkd3d_descriptor_mirror_register(struct vkd3d_descriptor_mirror *mirror,
++        struct d3d12_device *device, VkBuffer vk_target);
++void vkd3d_descriptor_mirror_cleanup(struct vkd3d_descriptor_mirror *mirror, struct d3d12_device *device);
++void vkd3d_descriptor_mirror_mark_range(struct vkd3d_descriptor_mirror *mirror, size_t offset, size_t size);
++void vkd3d_descriptor_mirror_mark_va(struct vkd3d_descriptor_mirror_state *state, uintptr_t va, size_t size);
++void vkd3d_descriptor_mirror_copy(struct vkd3d_descriptor_mirror_state *state,
++        void *dst, const void *src, size_t stride, unsigned int count);
++
+ struct vkd3d_memory_allocator
+ {
+     pthread_mutex_t mutex;
+@@ -1673,6 +1730,7 @@
+         struct vkd3d_device_memory_allocation device_allocation;
+         uint8_t *host_allocation;
+         VkDeviceSize offsets[VKD3D_MAX_BINDLESS_DESCRIPTOR_SETS];
++        struct vkd3d_descriptor_mirror mirror;
+     } descriptor_buffer;
+ 
+     VkDescriptorPool vk_descriptor_pool;
+@@ -5926,6 +5984,7 @@
+     struct d3d12_caps d3d12_caps;
+ 
+     struct vkd3d_memory_transfer_queue memory_transfers;
++    struct vkd3d_descriptor_mirror_state descriptor_mirror;
+     struct vkd3d_memory_allocator memory_allocator;
+     struct vkd3d_null_rtas_allocation null_rtas_allocation;
+ 
+@@ -6198,6 +6257,28 @@
+ static inline bool d3d12_device_use_embedded_mutable_descriptors(const struct d3d12_device *device)
+ {
+     return (device->bindless_state.flags & VKD3D_BINDLESS_MUTABLE_EMBEDDED) != 0;
++}
++
++/* To be called after descriptors were written through a CPU handle. */
++static inline void d3d12_desc_mark_resource_written(struct d3d12_device *device, vkd3d_cpu_descriptor_va_t va,
++        unsigned int count)
++{
++    /* Handles to host descriptors have something in the low bits. */
++    if (device->descriptor_mirror.enabled && !(va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK))
++    {
++        vkd3d_descriptor_mirror_mark_va(&device->descriptor_mirror, va,
++                (size_t)count * device->bindless_state.cbv_srv_uav_size);
++    }
++}
++
++static inline void d3d12_desc_mark_sampler_written(struct d3d12_device *device, vkd3d_cpu_descriptor_va_t va,
++        unsigned int count)
++{
++    if (device->descriptor_mirror.enabled)
++    {
++        vkd3d_descriptor_mirror_mark_va(&device->descriptor_mirror, va,
++                (size_t)count * device->bindless_state.sampler_size);
++    }
+ }
+ 
+ struct d3d12_desc_split_metadata

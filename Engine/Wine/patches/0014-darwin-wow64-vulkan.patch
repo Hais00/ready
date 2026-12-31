@@ -1,0 +1,199 @@
+Subject: Share native Vulkan mappings with Wine-owned WoW64 addresses on Darwin
+SPDX-License-Identifier: LGPL-2.1-or-later
+Upstream: https://gitlab.winehq.org/wine/wine.git
+Revision: 42c95e676ec8d00245af5839d39ba330dc6576d0
+
+Apply after 0013-darwin-write-watch.patch. Keep the driver's address
+space separate from the WoW64 reservation and share its pages locally.
+Preserve all upstream author and license notices.
+
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -27,6 +27,11 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <unistd.h>
++#ifdef __APPLE__
++# include <mach/mach_init.h>
++# include <mach/mach_vm.h>
++# include <mach/vm_map.h>
++#endif
+ 
+ #include "ntstatus.h"
+ #include "win32u_private.h"
+@@ -119,6 +124,9 @@
+ {
+     struct vulkan_device_memory obj;
+     VkDeviceSize size;
++#ifdef __APPLE__
++    VkDeviceSize requested_size;
++#endif
+     void *vm_map;
+ 
+     D3DKMT_HANDLE local;
+@@ -906,7 +914,34 @@
+         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+     }
+ }
++
++#ifdef __APPLE__
++/* Mach can share only entire pages. Ask for the last page up front so
++ * that even a one-byte buffer cannot expose its neighbour. Imports and
++ * structures with a prescribed size keep the exact allocation instead. */
++static VkDeviceSize wow64_allocation_size( const VkMemoryAllocateInfo *info )
++{
++    const SIZE_T mask = getpagesize() - 1;
++    const VkBaseInStructure *next;
+ 
++    if (!(info->allocationSize & mask) || info->allocationSize > UINT32_MAX - mask)
++        return info->allocationSize;
++    for (next = info->pNext; next; next = next->pNext)
++    {
++        switch (next->sType)
++        {
++        case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO:
++        case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
++        case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT:
++            break;
++        default:
++            return info->allocationSize;
++        }
++    }
++    return ROUND_SIZE( info->allocationSize, mask );
++}
++#endif
++
+ static VkResult win32u_vkAllocateMemory( VkDevice client_device, const VkMemoryAllocateInfo *client_alloc_info,
+                                          const VkAllocationCallbacks *allocator, VkDeviceMemory *ret )
+ {
+@@ -1027,6 +1062,11 @@
+         }
+     }
+ 
++#ifdef __APPLE__
++    memory->requested_size = alloc_info->allocationSize;
++    if (zero_bits && !physical_device->external_memory_align && (mem_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++        alloc_info->allocationSize = wow64_allocation_size( alloc_info );
++#endif
+     if ((res = device->p_vkAllocateMemory( device->host.device, alloc_info, NULL, &host_device_memory ))) goto failed;
+ 
+     if (export_info)
+@@ -1076,8 +1116,75 @@
+     d3dkmt_destroy_sync( memory->sync );
+     free( memory );
+     return VK_ERROR_OUT_OF_HOST_MEMORY;
++}
++
++#ifdef __APPLE__
++/* Wine owns the low address, while only the ICD can choose where to map
++ * its pages. Share that view inside this process. In particular never
++ * forward a Wine reservation to the Linux driver's MAP_FIXED path. */
++static VkResult map_wow64_view( struct vulkan_device *device, struct device_memory *memory,
++                                const VkMemoryMapInfoKHR *info, void **data )
++{
++    const SIZE_T mask = getpagesize() - 1;
++    SIZE_T size, release = 0;
++    void *base = NULL, *native = NULL;
++    mach_vm_address_t address;
++    vm_prot_t current, maximum;
++    kern_return_t kr;
++    VkResult res;
++
++    if (memory->vm_map || (memory->size & mask) || !info->size || info->offset >= memory->requested_size ||
++        info->flags || info->pNext ||
++        (info->size != VK_WHOLE_SIZE && info->size > memory->requested_size - info->offset))
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    if (memory->size > UINT32_MAX) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    size = memory->size;
++    if (NtAllocateVirtualMemory( GetCurrentProcess(), &base, zero_bits, &size, MEM_COMMIT, PAGE_READWRITE ))
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++    address = (mach_vm_address_t)base;
++    if (!base || size != memory->size || (address & mask) || address > UINT32_MAX - (size - 1))
++    {
++        NtFreeVirtualMemory( GetCurrentProcess(), &base, &release, MEM_RELEASE );
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    }
++    res = device->p_vkMapMemory( device->host.device, memory->obj.host.device_memory, 0, VK_WHOLE_SIZE, 0, &native );
++    if (res != VK_SUCCESS)
++    {
++        NtFreeVirtualMemory( GetCurrentProcess(), &base, &release, MEM_RELEASE );
++        return res;
++    }
++
++    kr = KERN_INVALID_ADDRESS;
++    if (native && !((UINT_PTR)native & mask) && (UINT_PTR)native <= UINTPTR_MAX - size)
++        kr = mach_vm_remap( mach_task_self(), &address, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                            mach_task_self(), (mach_vm_address_t)native, FALSE, &current, &maximum, VM_INHERIT_NONE );
++    if (kr != KERN_SUCCESS || current != (VM_PROT_READ | VM_PROT_WRITE))
++    {
++        ERR( "Cannot share WOW64 Vulkan mapping, size %llu, kr %d\n", (unsigned long long)size, kr );
++        NtFreeVirtualMemory( GetCurrentProcess(), &base, &release, MEM_RELEASE );
++        device->p_vkUnmapMemory( device->host.device, memory->obj.host.device_memory );
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    }
++    memory->vm_map = base;
++    *data = (char *)base + info->offset;
++    TRACE( "Using WOW64 view %p, size %llu\n", base, (unsigned long long)size );
++    return VK_SUCCESS;
+ }
+ 
++static VkResult unmap_wow64_view( struct vulkan_device *device, struct device_memory *memory )
++{
++    SIZE_T size = 0;
++
++    /* Drop the alias before returning the original pages to the driver. */
++    if (NtFreeVirtualMemory( GetCurrentProcess(), &memory->vm_map, &size, MEM_RELEASE ))
++        return VK_ERROR_MEMORY_MAP_FAILED;
++    memory->vm_map = NULL;
++    device->p_vkUnmapMemory( device->host.device, memory->obj.host.device_memory );
++    return VK_SUCCESS;
++}
++#endif
++
+ static void win32u_vkFreeMemory( VkDevice client_device, VkDeviceMemory client_memory, const VkAllocationCallbacks *allocator )
+ {
+     struct vulkan_device *device = vulkan_device_from_handle( client_device );
+@@ -1090,6 +1197,13 @@
+ 
+     if (memory->vm_map && !physical_device->external_memory_align)
+     {
++#ifdef __APPLE__
++        if (unmap_wow64_view( device, memory ))
++        {
++            ERR( "Cannot release WOW64 Vulkan view\n" );
++            return;
++        }
++#else
+         const VkMemoryUnmapInfoKHR info =
+         {
+             .sType = VK_STRUCTURE_TYPE_MEMORY_UNMAP_INFO_KHR,
+@@ -1097,6 +1211,7 @@
+             .flags = VK_MEMORY_UNMAP_RESERVE_BIT_EXT,
+         };
+         device->p_vkUnmapMemory2KHR( device->host.device, &info );
++#endif
+     }
+ 
+     device->p_vkFreeMemory( device->host.device, memory->obj.host.device_memory, NULL );
+@@ -1177,6 +1292,10 @@
+     VkResult res;
+ 
+     info.memory = memory->obj.host.device_memory;
++#ifdef __APPLE__
++    if (zero_bits && !physical_device->external_memory_align)
++        return map_wow64_view( device, memory, &info, data );
++#endif
+     if (memory->vm_map)
+     {
+         *data = (char *)memory->vm_map + info.offset;
+@@ -1261,6 +1380,9 @@
+     VkResult res;
+ 
+     if (memory->vm_map && physical_device->external_memory_align) return VK_SUCCESS;
++#ifdef __APPLE__
++    if (memory->vm_map) return unmap_wow64_view( device, memory );
++#endif
+ 
+     if (!device->p_vkUnmapMemory2KHR)
+     {

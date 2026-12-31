@@ -1,0 +1,10 @@
+{
+  "url": "https://github.com/steelbrain/metal2vulkan.git",
+  "revision": "b708b83fd279bdd1074c0431905e0cb5a9361824",
+  "tree": "2e5aae68679dca93bea49c97ccb615f26f906c67",
+  "patchedExportSHA256": "cecf49fd4b4754ce0f6c3de9c3f56cd48476d648b2fa8fef8c56c08daa12254d",
+  "version": "0.2.0",
+  "license": "GPL-2.0-or-later OR LGPL-3.0-or-later",
+  "licenses": ["LICENSE", "LICENSE-GPL-2.0", "LICENSE-GPL-3.0", "LICENSE-LGPL-3.0"],
+  "patches": ["host-ring.patch", "present-image.patch", "texture-bc.patch", "sampler-cause.patch", "simd-ballot-i32.patch", "sampler-compare-zero.patch", "slot-extent.patch", "copy-apart.patch", "early.patch", "joined-loads.patch", "descriptor-memory.patch", "blit-runs.patch", "shader.patch", "vertex-pull.patch", "blit-whole-surface-counts.patch", "ready-inplace-timestamps.patch", "terminal-blit-barriers.patch", "previous-buffer-bindings.patch", "runtime-frame-cost-counters.patch", "descriptor-partial-cache.patch", "early-gate-timestamps.patch", "runtime-pipeline-stats.patch", "bounded-address.patch", "sampler-reuse.patch", "uniform-indexing.patch", "descriptor-versions.patch", "draw-bindings.patch", "shared-address-facts.patch", "pipeline-timestamps.patch", "attachment-transitions.patch", "runtime-render-counts.patch", "storage-constant-views.patch"]
+}

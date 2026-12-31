@@ -1,0 +1,4879 @@
+diff --git a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+--- a/arch/lkl/Kconfig
++++ b/arch/lkl/Kconfig
+@@ -3,6 +3,9 @@
+ 	depends on !SMP && !COREDUMP && !SECCOMP && !UPROBES && !COMPAT && !USER_RETURN_NOTIFIER
+ 	select ARCH_THREAD_STACK_ALLOCATOR
+ 	select GENERIC_ATOMIC64
++	select HAVE_PAGE_SIZE_4KB
++	select HAVE_PAGE_SIZE_16KB if MMU
++	select HAVE_PAGE_SIZE_64KB if MMU
+ 	select GENERIC_HWEIGHT
+ 	select FLATMEM
+ 	select GENERIC_CLOCKEVENTS
+@@ -15,6 +18,7 @@
+ 	select GENERIC_STRNLEN_USER
+ 	select HAVE_ARCH_KASAN
+ 	select TRACING
++	select MODULES_USE_ELF_RELA if MODULES
+ 
+ config LKL_FUZZING
+ 	bool "LLVM fuzzing instrumentation"
+@@ -62,7 +66,7 @@
+ 	default 3
+ 
+ config LKL_MEMORY_START
+-	hex
++	hex "LKL kernel virtual memory base"
+ 	default 0x50000000
+ 	help
+ 	  Base address of kernel virtual address space for LKL. No particular
+@@ -71,7 +75,7 @@
+ 	  STACK_TOP and VMALLOC_START values depend on it.
+ 
+ config LKL_TASK_UNMAPPED_BASE
+-	hex
++	hex "LKL user virtual memory base"
+ 	default 0x100000
+ 	help
+ 	  Starting virtual address for LKL user-space mmap. It is assumed that
+@@ -122,6 +126,7 @@
+ config PCI
+ 	bool "PCI support"
+ 	select NO_GENERIC_PCI_IOPORT_MAP
++	select PCI_MSI_ARCH_FALLBACKS
+ 	select GENERIC_PCI_IOMAP
+ 	select HAS_DMA
+ 	select ARCH_HAS_DMA_OPS
+@@ -188,3 +193,16 @@
+ 	help
+ 	  Set to "y" if LKL should call the host memmove hook instead of
+ 	  performing memory moves manually.
++
++config LKL_AMD_DISPLAY
++	bool "AMD display engine (DC) for amdgpu under LKL"
++	depends on DRM_AMDGPU
++	default y
++	select DRM_AMD_DC
++	help
++	  amdgpu's DC (the display engine for Vega and newer) is kept out of
++	  clang builds of architectures other than x86_64/arm64/riscv/sparc64
++	  because calculate_bandwidth() needs a stack frame over 5 KiB. LKL
++	  runs kernel code on host thread stacks that are far larger, and its
++	  code is arm64. Without kernel FPU support DC builds without the DCN
++	  floating-point paths (DCE ASICs such as Vega10 do not need them).
+diff --git a/arch/lkl/Makefile b/arch/lkl/Makefile
+--- a/arch/lkl/Makefile
++++ b/arch/lkl/Makefile
+@@ -101,7 +101,7 @@
+ quiet_cmd_gen_syscall_defs = OBJCOPY $@
+       cmd_gen_syscall_defs = $(OBJCOPY) -j .syscall_defs -O binary \
+                              --set-section-flags .syscall_defs=alloc $< $@.raw && \
+-                             sed 's/\x0//g' $@.raw > $@.new && rm -f $@.raw && \
++                             gsed 's/\x0//g' $@.raw > $@.new && rm -f $@.raw && \
+                              { if cmp -s $@.new $@; then rm -f $@.new; \
+                                else mv -f $@.new $@; fi; }
+ 
+diff --git a/arch/lkl/drivers/pci.c b/arch/lkl/drivers/pci.c
+--- a/arch/lkl/drivers/pci.c
++++ b/arch/lkl/drivers/pci.c
+@@ -2,6 +2,7 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/pci.h>
++#include <linux/export.h>
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+ #include <linux/types.h>
+@@ -111,9 +112,21 @@
+ 			   dma_addr_t *dma_handle, gfp_t gfp,
+ 			   unsigned long attrs)
+ {
+-	void *vaddr = page_to_virt(alloc_pages(gfp, get_order(size)));
+-	*dma_handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
++	struct page *page = alloc_pages(gfp, get_order(size));
++	void *vaddr;
++	dma_addr_t handle;
++
++	if (!page)
++		return NULL;
++	vaddr = page_to_virt(page);
++	/* The host may refuse (IOMMU space exhausted): no bus address 0. */
++	handle = (dma_addr_t)lkl_ops->pci_ops->map_page(
+ 		to_pci_dev(dev)->sysdata, vaddr, size);
++	if (!handle) {
++		__free_pages(page, get_order(size));
++		return NULL;
++	}
++	*dma_handle = handle;
+ 	return vaddr;
+ }
+ 
+@@ -152,12 +165,22 @@
+ 	struct scatterlist *sg;
+ 
+ 	for_each_sg(sgl, sg, nents, i) {
+-		void *va;
++		dma_addr_t addr;
+ 
+ 		WARN_ON(!sg_page(sg));
+-		va = sg_virt(sg);
+-		sg_dma_address(sg) = (dma_addr_t)lkl_dma_map_page(
+-			dev, sg_page(sg), sg->offset, sg->length, dir, attrs);
++		addr = lkl_dma_map_page(dev, sg_page(sg), sg->offset,
++					sg->length, dir, attrs);
++		if (addr == DMA_MAPPING_ERROR) {
++			/* Undo the entries already mapped; 0 reports failure. */
++			struct scatterlist *done;
++			int j;
++
++			for_each_sg(sgl, done, i, j)
++				lkl_dma_unmap_page(dev, sg_dma_address(done),
++						   sg_dma_len(done), dir, attrs);
++			return 0;
++		}
++		sg_dma_address(sg) = addr;
+ 		sg_dma_len(sg) = sg->length;
+ 	}
+ 	return nents;
+@@ -180,7 +203,12 @@
+ 	return 1;
+ }
+ 
++#ifdef __MACH__
++/* The Darwin port's boot glue currently leaves __setup/early_param empty. */
++static char *pcidev_name = "openpci";
++#else
+ static char *pcidev_name;
++#endif
+ 
+ static int __init setup_pci_device(char *str)
+ {
+@@ -204,6 +232,7 @@
+ 	.unmap_page = lkl_dma_unmap_page,
+ 	.dma_supported = lkl_dma_supported,
+ };
++EXPORT_SYMBOL(lkl_dma_ops);
+ 
+ static int lkl_pci_probe(struct platform_device *pdev)
+ {
+@@ -271,3 +300,43 @@
+ }
+ 
+ subsys_initcall(lkl_pci_init);
++
++#ifdef CONFIG_PCI_MSI
++#include <linux/msi.h>
++/*
++ * The host delivers the device's message-signaled interrupt (OpenPCI owns the
++ * physical MSI capability) and raises the line the host assigned to the
++ * device. Give a driver that asks for one MSI vector that same line, so it
++ * runs its MSI paths (for example re-arming the device after each message).
++ */
++int arch_setup_msi_irq(struct pci_dev *dev, struct msi_desc *desc)
++{
++	struct msi_msg msg = { .address_lo = 0xfee00000, .address_hi = 0, .data = dev->irq };
++	int ret;
++
++	if (!dev->irq)
++		return -ENOSPC;
++	ret = irq_set_msi_desc(dev->irq, desc);
++	if (ret)
++		return ret;
++	pci_write_msi_msg(dev->irq, &msg);
++	return 0;
++}
++
++int arch_setup_msi_irqs(struct pci_dev *dev, int nvec, int type)
++{
++	struct msi_desc *desc;
++
++	/* One host line per device: a single MSI vector, no MSI-X. */
++	if (type != PCI_CAP_ID_MSI || nvec != 1)
++		return -ENOSPC;
++	msi_for_each_desc(desc, &dev->dev, MSI_DESC_NOTASSOCIATED)
++		return arch_setup_msi_irq(dev, desc);
++	return -ENOSPC;
++}
++
++void arch_teardown_msi_irq(unsigned int irq)
++{
++	irq_set_msi_desc(irq, NULL);
++}
++#endif
+diff --git a/arch/lkl/include/asm/Kbuild b/arch/lkl/include/asm/Kbuild
+--- a/arch/lkl/include/asm/Kbuild
++++ b/arch/lkl/include/asm/Kbuild
+@@ -3,7 +3,6 @@
+ generic-y += cmpxchg.h
+ generic-y += extable.h
+ generic-y += ioctl.h
+-generic-y += irqflags.h
+ generic-y += mcs_spinlock.h
+ generic-y += param.h
+ generic-y += parport.h
+diff --git a/arch/lkl/include/asm/elf.h b/arch/lkl/include/asm/elf.h
+--- a/arch/lkl/include/asm/elf.h
++++ b/arch/lkl/include/asm/elf.h
+@@ -1,7 +1,11 @@
+ #ifndef _ASM_LKL_ELF_H
+ #define _ASM_LKL_ELF_H
+ 
++#if defined(__MACH__) && defined(__arm64__)
++#define elf_check_arch(x) ((x)->e_machine == EM_AARCH64)
++#else
+ #define elf_check_arch(x) 0
++#endif
+ 
+ #ifdef CONFIG_64BIT
+ #define ELF_CLASS ELFCLASS64
+@@ -10,7 +14,7 @@
+ #endif
+ 
+ #ifdef CONFIG_MMU
+-#define ELF_EXEC_PAGESIZE 4096
++#define ELF_EXEC_PAGESIZE PAGE_SIZE
+ #define ELF_PLATFORM "i586"
+ #define ELF_HWCAP 0L
+ #define ELF_ET_DYN_BASE (TASK_SIZE)
+diff --git a/arch/lkl/include/asm/irqflags.h b/arch/lkl/include/asm/irqflags.h
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/include/asm/irqflags.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LKL_IRQFLAGS_H
++#define _LKL_IRQFLAGS_H
++#include <asm-generic/irqflags.h>
++/* In LKL, saved flags are 1 when enabled and 0 when disabled. NVIDIA's
++ * ARM64 interface masks this value for a return token that its unlock path
++ * ignores; the actual saved value is restored by local_irq_restore(). */
++#define PSR_I_BIT ARCH_IRQ_ENABLED
++#endif
+diff --git a/arch/lkl/include/asm/page-mmu.h b/arch/lkl/include/asm/page-mmu.h
+--- a/arch/lkl/include/asm/page-mmu.h
++++ b/arch/lkl/include/asm/page-mmu.h
+@@ -5,7 +5,8 @@
+ #include <linux/const.h>
+ 
+ /* PAGE_SHIFT determines the page size */
+-#define PAGE_SHIFT	12
++/* Host mappings are made per PTE: the page must be a multiple of the host's. */
++#define PAGE_SHIFT	CONFIG_PAGE_SHIFT
+ #define PAGE_SIZE	(_AC(1, UL) << PAGE_SHIFT)
+ #define PAGE_MASK	(~(PAGE_SIZE-1))
+ #define PFN_PTE_SHIFT PAGE_SHIFT
+diff --git a/arch/lkl/include/asm/pgtable-mmu-3level.h b/arch/lkl/include/asm/pgtable-mmu-3level.h
+--- a/arch/lkl/include/asm/pgtable-mmu-3level.h
++++ b/arch/lkl/include/asm/pgtable-mmu-3level.h
+@@ -20,6 +20,11 @@
+ #define _PAGE_USER	0x040
+ #define _PAGE_ACCESSED	0x080
+ #define _PAGE_DIRTY	0x100
++/* NVIDIA's original AArch64 mmap path uses the conventional pgprot helper. */
++#define PTE_WRITE _PAGE_RW
++#define PTE_RDONLY 0
++#define __pgprot_modify(prot, clear, set) \
++	__pgprot((pgprot_val(prot) & ~(clear)) | (set))
+ /* If _PAGE_PRESENT is clear, we use these: */
+ #define _PAGE_PROTNONE	0x010	/* if the user mapped it with PROT_NONE; pte_present gives true */
+ #define _PAGE_SWP_EXCLUSIVE	0x400
+@@ -28,24 +33,26 @@
+  * although we don't distinguish between user space and kernel space
+  * reserver half of PGD for user space
+  */
+-#define USER_PTRS_PER_PGD 256
++#define USER_PTRS_PER_PGD (PTRS_PER_PGD / 2)
+ #define FIRST_USER_ADDRESS	0UL
+ 
+ 
+-#define PGDIR_SHIFT	30
++/* One page of 8-byte entries per level, as on arm64 with the same page size. */
++#define LKL_PTE_INDEX_BITS	(PAGE_SHIFT - 3)
++#define PGDIR_SHIFT	(PMD_SHIFT + LKL_PTE_INDEX_BITS)
+ #define PGDIR_SIZE	(1UL << PGDIR_SHIFT)
+ #define PGDIR_MASK	(~(PGDIR_SIZE-1))
+ 
+-#define PMD_SHIFT	21
++#define PMD_SHIFT	(PAGE_SHIFT + LKL_PTE_INDEX_BITS)
+ #define PMD_SIZE	(1UL << PMD_SHIFT)
+ #define PMD_MASK	(~(PMD_SIZE-1))
+ 
+ /*
+  * entries per page directory level
+  */
+-#define PTRS_PER_PTE 512
+-#define PTRS_PER_PMD 512
+-#define PTRS_PER_PGD 512
++#define PTRS_PER_PTE (1 << LKL_PTE_INDEX_BITS)
++#define PTRS_PER_PMD (1 << LKL_PTE_INDEX_BITS)
++#define PTRS_PER_PGD (1 << LKL_PTE_INDEX_BITS)
+ 
+ #define pte_ERROR(e) \
+ 		pr_err("%s:%d: bad pte %p(%016lx).\n", __FILE__, __LINE__, &(e), \
+diff --git a/arch/lkl/include/asm/pgtable.h b/arch/lkl/include/asm/pgtable.h
+--- a/arch/lkl/include/asm/pgtable.h
++++ b/arch/lkl/include/asm/pgtable.h
+@@ -24,6 +24,13 @@
+ #define PAGE_COPY		__pgprot(0)
+ #define PAGE_READONLY		__pgprot(0)
+ #define PAGE_KERNEL		__pgprot(0)
++
++/* No PTE protection bits exist in LKL's NOMMU address space. The NVIDIA
++ * kernel-open interface references the ARM64 pgprot helper for user mmap;
++ * user mmap is outside this initialization-only PoC. */
++#define PTE_WRITE 0
++#define PTE_RDONLY 0
++#define __pgprot_modify(prot, clear, set) (prot)
+ 
+ void paging_init(void);
+ #define swapper_pg_dir		((pgd_t *)0)
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -189,6 +189,14 @@
+ 				enum lkl_prot prot);
+ 
+ 	struct lkl_dev_pci_ops *pci_ops;
++
++	/*
++	 * Map device memory outside the RAM object at a user address. @phys is
++	 * the CPU address the host gave the resource (see pci_ops->resource_alloc).
++	 * Returns @addr on success and NULL on failure; never replaces a mapping.
++	 */
++	void *(*iomem_mmap)(void *addr, unsigned long phys, unsigned long size,
++			   enum lkl_prot prot);
+ };
+ 
+ /**
+diff --git a/arch/lkl/kernel/Makefile b/arch/lkl/kernel/Makefile
+--- a/arch/lkl/kernel/Makefile
++++ b/arch/lkl/kernel/Makefile
+@@ -6,3 +6,12 @@
+ 
+ obj-y = setup.o threads.o irq.o time.o syscalls.o misc.o console.o \
+ 	syscalls_32.o cpu.o init.o stacktrace.o
++obj-$(CONFIG_MODULES) += module.o
++
++# diagnostic helper (dumps the amdgpu gfx ring); needs the driver's private headers
++obj-$(CONFIG_DRM_AMDGPU) += gpudbg.o
++GPUDBG_AMD := $(srctree)/drivers/gpu/drm/amd
++CFLAGS_gpudbg.o := -I$(GPUDBG_AMD)/include/asic_reg -I$(GPUDBG_AMD)/include -I$(GPUDBG_AMD)/amdgpu \
++	-I$(GPUDBG_AMD)/pm/inc -I$(GPUDBG_AMD)/acp/include -I$(GPUDBG_AMD)/display \
++	-I$(GPUDBG_AMD)/display/include -I$(GPUDBG_AMD)/display/modules/inc -I$(GPUDBG_AMD)/display/dc \
++	-I$(GPUDBG_AMD)/display/amdgpu_dm -I$(GPUDBG_AMD)/amdkfd -I$(GPUDBG_AMD)/ras/ras_mgr -Wno-override-init
+diff --git a/arch/lkl/kernel/gpudbg.c b/arch/lkl/kernel/gpudbg.c
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/kernel/gpudbg.c
+@@ -0,0 +1,191 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Diagnostic only (not part of the driver): dump the amdgpu gfx ring and the indirect
++ * buffers it references. "gpudbg.delay_ms=N" on the kernel command line dumps N ms after
++ * boot through printk (needs loglevel >= 7).
++ */
++#include <linux/module.h>
++#include <linux/pci.h>
++#include <linux/workqueue.h>
++#include <drm/drm_file.h>
++#include <linux/memblock.h>
++#include "amdgpu.h"
++
++static int delay_ms;
++module_param(delay_ms, int, 0444);
++/* gpudbg.repeat=N: dump N times, delay_ms apart. gpudbg.vmid_reverse=1: experiment, reverse the
++ * gfx hub VMID LRU list so the allocator hands out the IDs in the opposite order. */
++static int repeat = 1;
++module_param(repeat, int, 0444);
++static int vmid_reverse;
++module_param(vmid_reverse, int, 0444);
++static struct delayed_work gpudbg_work;
++
++static void gpudbg_words(const char *tag, u64 base, const u32 *p, unsigned int n)
++{
++	char line[128];
++	unsigned int i, len = 0;
++
++	for (i = 0; i < n; i++) {
++		if (!(i & 7))
++			len = scnprintf(line, sizeof(line), "%04x:", i);
++		len += scnprintf(line + len, sizeof(line) - len, " %08x", p[i]);
++		if ((i & 7) == 7 || i == n - 1)
++			pr_info("GPUDBG %s %llx %s\n", tag, base, line);
++	}
++}
++
++
++/* What the GPU sees: walk the VM's page tables the way the hardware does (GMC v9, 4 levels of
++ * 512 entries) reading the tables out of VRAM, then read the target memory. */
++static u64 gpudbg_fb_qword(struct amdgpu_device *adev, u64 fb_addr)
++{
++	u64 value = 0;
++
++	amdgpu_device_vram_access(adev, fb_addr - adev->vm_manager.vram_base_offset, &value, 8, false);
++	return value;
++}
++
++static void gpudbg_walk(struct amdgpu_device *adev, struct amdgpu_vm *vm, u64 va, const char *what)
++{
++	static const unsigned int shift[4] = { 39, 30, 21, 12 };
++	const u64 addr_mask = 0x0000fffffffff000ULL;
++	u64 table = amdgpu_gmc_pd_addr(vm->root.bo) & addr_mask, entry = 0, target;
++	u32 words[8] = { 0 };
++	int level;
++
++	va &= AMDGPU_GMC_HOLE_MASK;
++	for (level = 0; level < 4; level++) {
++		unsigned int index = (va >> shift[level]) & 0x1ff;
++
++		entry = gpudbg_fb_qword(adev, table + index * 8);
++		pr_info("GPUDBG walk %s va=%llx L%d table=%llx[%u] entry=%016llx\n", what, va, level, table, index, entry);
++		if (!(entry & AMDGPU_PTE_VALID))
++			return;
++		if (level == 3 || (entry & AMDGPU_PDE_PTE))
++			break;
++		table = entry & addr_mask;
++	}
++	target = (entry & addr_mask) + (va & ((1ULL << shift[level]) - 1));
++	if (entry & AMDGPU_PTE_SYSTEM) {
++		/* bus address inside the bridge's fixed window over the start of RAM */
++		u64 ram = (u64)min_low_pfn << PAGE_SHIFT;
++
++		if (target >= 0x80000000ULL && target < 0x90000000ULL)
++			memcpy(words, phys_to_virt(ram + target - 0x80000000ULL), sizeof(words));
++		else
++			pr_info("GPUDBG walk %s bus=%llx outside the fixed window\n", what, target);
++	} else {
++		amdgpu_device_vram_access(adev, target - adev->vm_manager.vram_base_offset, words, sizeof(words), false);
++	}
++	pr_info("GPUDBG seen %s va=%llx %s=%llx: %08x %08x %08x %08x %08x %08x %08x %08x\n", what, va,
++		entry & AMDGPU_PTE_SYSTEM ? "bus" : "vram", target, words[0], words[1], words[2], words[3],
++		words[4], words[5], words[6], words[7]);
++}
++
++static void gpudbg_ib(struct amdgpu_device *adev, u64 va, u32 control)
++{
++	u32 len = control & 0xfffff;
++	struct drm_device *ddev = adev_to_drm(adev);
++	struct drm_file *file;
++
++	va &= AMDGPU_GMC_HOLE_MASK;
++	/* diagnostic context: the list is not expected to change while the dump runs */
++	list_for_each_entry(file, &ddev->filelist, lhead) {
++		struct amdgpu_fpriv *fpriv = file->driver_priv;
++		struct amdgpu_vm *vm = fpriv ? &fpriv->vm : NULL;
++		unsigned long idx = vm ? vm->pasid : 0;
++		struct amdgpu_bo_va_mapping *m = !vm ? NULL :
++			amdgpu_vm_bo_lookup_mapping(vm, va >> AMDGPU_GPU_PAGE_SHIFT);
++		struct amdgpu_bo *bo;
++		void *ptr;
++		u64 off;
++
++		if (!m || !m->bo_va || !m->bo_va->base.bo)
++			continue;
++		bo = m->bo_va->base.bo;
++		off = va - m->start * AMDGPU_GPU_PAGE_SIZE + m->offset;
++		pr_info("GPUDBG ib va=%llx len=%u pasid=%lu map=[%llx,%llx] flags=%llx bo_size=%lu off=%llx domain=%u\n",
++			va, len, idx, m->start, m->last, m->flags, amdgpu_bo_size(bo), off,
++			bo->tbo.resource ? bo->tbo.resource->mem_type : 99);
++		gpudbg_walk(adev, vm, va, "ib");
++		gpudbg_walk(adev, vm, amdgpu_csa_vaddr(adev), "csa");
++		gpudbg_walk(adev, vm, 0x800100030000ULL, "ib2");
++		gpudbg_walk(adev, vm, 0x800000000000ULL, "scratch");
++		if (amdgpu_bo_reserve(bo, true))
++			continue;
++		if (!amdgpu_bo_kmap(bo, &ptr) && off + len * 4 <= amdgpu_bo_size(bo))
++			gpudbg_words("ibdata", va, ptr + off, len);
++		amdgpu_bo_unreserve(bo);
++		return;
++	}
++	pr_info("GPUDBG ib va=%llx len=%u: no mapping\n", va, len);
++}
++
++static void gpudbg_dump(struct work_struct *work)
++{
++	struct pci_dev *pdev = pci_get_device(PCI_VENDOR_ID_ATI, PCI_ANY_ID, NULL);
++	struct drm_device *ddev = pdev ? pci_get_drvdata(pdev) : NULL;
++	struct amdgpu_device *adev;
++	struct amdgpu_ring *ring;
++	u32 wptr, i;
++
++	if (!ddev)
++		return;
++	adev = drm_to_adev(ddev);
++	ring = &adev->gfx.gfx_ring[0];
++	wptr = ring->wptr & ring->buf_mask;
++	pr_info("GPUDBG ring=%s gpu_addr=%llx wptr=%x rptr=%x cond=%u fence_mem=%x sync_seq=%u wb_gpu=%llx\n",
++		ring->name, ring->gpu_addr, wptr, (u32)amdgpu_ring_get_rptr(ring),
++		ring->cond_exe_cpu_addr ? *ring->cond_exe_cpu_addr : 99,
++		ring->fence_drv.cpu_addr ? le32_to_cpu(*ring->fence_drv.cpu_addr) : 0,
++		ring->fence_drv.sync_seq, adev->wb.gpu_addr);
++	gpudbg_words("ring", ring->gpu_addr, ring->ring, wptr);
++	for (i = 0; i + 3 < wptr; i++) {
++		u32 header = ring->ring[i];
++
++		if (header == 0xc0023f00 || header == 0xc0023300)
++			gpudbg_ib(adev, ((u64)(ring->ring[i + 2] & 0xffff) << 32) |
++				  (ring->ring[i + 1] & 0xfffffffc), ring->ring[i + 3]);
++	}
++	pci_dev_put(pdev);
++	if (--repeat > 0)
++		schedule_delayed_work(&gpudbg_work, msecs_to_jiffies(delay_ms));
++}
++
++/* The GPU is attached after boot: act when amdgpu has bound to it. */
++static int gpudbg_bound(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct pci_dev *pdev = to_pci_dev(data);
++	struct drm_device *ddev;
++
++	if (action != BUS_NOTIFY_BOUND_DRIVER || pdev->vendor != PCI_VENDOR_ID_ATI)
++		return NOTIFY_DONE;
++	ddev = pci_get_drvdata(pdev);
++	if (ddev && vmid_reverse) {
++		struct amdgpu_vmid_mgr *mgr = &drm_to_adev(ddev)->vm_manager.id_mgr[0];
++		struct amdgpu_vmid *id, *tmp;
++		LIST_HEAD(reversed);
++
++		mutex_lock(&mgr->lock);
++		list_for_each_entry_safe(id, tmp, &mgr->ids_lru, list)
++			list_move(&id->list, &reversed);
++		list_splice(&reversed, &mgr->ids_lru);
++		mutex_unlock(&mgr->lock);
++		pr_info("GPUDBG vmid lru reversed\n");
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block gpudbg_nb = { .notifier_call = gpudbg_bound };
++
++static int __init gpudbg_init(void)
++{
++	INIT_DELAYED_WORK(&gpudbg_work, gpudbg_dump);
++	if (vmid_reverse)
++		bus_register_notifier(&pci_bus_type, &gpudbg_nb);
++	if (delay_ms > 0)
++		schedule_delayed_work(&gpudbg_work, msecs_to_jiffies(delay_ms));
++	return 0;
++}
++late_initcall(gpudbg_init);
+diff --git a/arch/lkl/kernel/irq.c b/arch/lkl/kernel/irq.c
+--- a/arch/lkl/kernel/irq.c
++++ b/arch/lkl/kernel/irq.c
+@@ -1,4 +1,5 @@
+ #include <linux/kernel.h>
++#include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/irq.h>
+ #include <linux/hardirq.h>
+@@ -7,6 +8,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/tick.h>
+ #include <linux/interrupt.h>
++#include <linux/irq_work.h>
+ #include <asm/irqflags.h>
+ #include <asm/host_ops.h>
+ #include <asm/cpu.h>
+@@ -170,6 +172,7 @@
+ {
+ 	return irqs_enabled;
+ }
++EXPORT_SYMBOL(arch_local_save_flags);
+ 
+ void arch_local_irq_restore(unsigned long flags)
+ {
+@@ -178,6 +181,7 @@
+ 		run_irqs();
+ 	irqs_enabled = flags;
+ }
++EXPORT_SYMBOL(arch_local_irq_restore);
+ 
+ void init_IRQ(void)
+ {
+@@ -193,3 +197,49 @@
+ {
+ 	cpu_relax();
+ }
++
++/*
++ * irq_work: without an arch interrupt the core runs queued work from the timer
++ * tick only, up to 1/HZ later. Work queued from interrupt handlers (timeline
++ * fences signal through dma_fence_chain's irq_work) then waits for the next
++ * tick. Raise a Linux interrupt of our own instead: it is marked pending and
++ * runs as soon as interrupts are enabled again, as a self-IPI would.
++ */
++static int irq_work_irq;
++
++static irqreturn_t lkl_irq_work_interrupt(int irq, void *data)
++{
++	irq_work_run();
++	return IRQ_HANDLED;
++}
++
++void arch_irq_work_raise(void)
++{
++	unsigned long flags;
++
++	if (!irq_work_irq)
++		return; /* not set up yet: the tick runs it */
++	set_irq_pending(irq_work_irq);
++	/* Queued with interrupts enabled: deliver now. Otherwise the pending
++	 * interrupt runs when the caller enables them. */
++	if (!irqs_disabled() && !in_interrupt()) {
++		local_irq_save(flags);
++		local_irq_restore(flags);
++	}
++}
++
++static int __init lkl_irq_work_init(void)
++{
++	int irq = lkl_get_free_irq("irq_work");
++
++	if (irq < 0)
++		return irq;
++	if (request_irq(irq, lkl_irq_work_interrupt, 0, "irq_work", NULL)) {
++		lkl_put_irq(irq, "irq_work");
++		return -EBUSY;
++	}
++	irq_work_irq = irq;
++	pr_info("lkl: irq_work interrupt %d\n", irq);
++	return 0;
++}
++arch_initcall(lkl_irq_work_init);
+diff --git a/arch/lkl/kernel/module.c b/arch/lkl/kernel/module.c
+new file mode 100644
+--- /dev/null
++++ b/arch/lkl/kernel/module.c
+@@ -0,0 +1,218 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Native AArch64 ELF RELA relocations for the Darwin/arm64 LKL port.
++ * Relocation kinds and encoding follow arch/arm64/kernel/module.c and
++ * arch/arm64/include/asm/elf.h at the same Linux 6.12 source revision.
++ */
++#include <linux/elf.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/export.h>
++#include <linux/mm.h>
++#include <linux/moduleloader.h>
++
++enum {
++    LKL_R_AARCH64_NONE = 256,
++    LKL_R_AARCH64_ABS64 = 257,
++    LKL_R_AARCH64_PREL64 = 260,
++    LKL_R_AARCH64_PREL32 = 261,
++    LKL_R_AARCH64_ADR_PREL_PG_HI21 = 275,
++    LKL_R_AARCH64_ADR_PREL_PG_HI21_NC = 276,
++    LKL_R_AARCH64_ADD_ABS_LO12_NC = 277,
++    LKL_R_AARCH64_LDST8_ABS_LO12_NC = 278,
++    LKL_R_AARCH64_JUMP26 = 282,
++    LKL_R_AARCH64_CALL26 = 283,
++    LKL_R_AARCH64_LDST16_ABS_LO12_NC = 284,
++    LKL_R_AARCH64_LDST32_ABS_LO12_NC = 285,
++    LKL_R_AARCH64_LDST64_ABS_LO12_NC = 286,
++    LKL_R_AARCH64_LDST128_ABS_LO12_NC = 299,
++};
++
++static int patch_imm12(u32 *location, u64 value, unsigned shift)
++{
++    u32 instruction = *location;
++    u32 imm = (u32)((value & 0xfff) >> shift);
++    instruction &= ~(0xfffu << 10);
++    instruction |= imm << 10;
++    *location = instruction;
++    return 0;
++}
++
++static int patch_adrp(u32 *location, u64 value)
++{
++    s64 pages = (s64)((value & ~0xfffULL) - ((u64)location & ~0xfffULL)) >> 12;
++    u32 instruction;
++
++    if (pages < -(1LL << 20) || pages >= (1LL << 20))
++        return -ERANGE;
++    instruction = *location;
++    instruction &= ~((3u << 29) | (0x7ffffu << 5));
++    instruction |= ((u32)pages & 3u) << 29;
++    instruction |= (((u32)pages >> 2) & 0x7ffffu) << 5;
++    *location = instruction;
++    return 0;
++}
++
++static int patch_branch26(u32 *location, u64 value)
++{
++    s64 delta = (s64)(value - (u64)location);
++    u32 instruction;
++
++    if ((delta & 3) || delta < -(1LL << 27) || delta >= (1LL << 27))
++        return -ERANGE;
++    instruction = *location;
++    instruction &= ~0x3ffffffu;
++    instruction |= ((u32)(delta >> 2) & 0x3ffffffu);
++    *location = instruction;
++    return 0;
++}
++
++int apply_relocate_add(Elf_Shdr *sections, const char *names,
++                       unsigned int symbols_index, unsigned int reloc_index,
++                       struct module *module)
++{
++    Elf_Rela *relocs = (void *)sections[reloc_index].sh_addr;
++    Elf_Sym *symbols = (void *)sections[symbols_index].sh_addr;
++    Elf_Shdr *target = &sections[sections[reloc_index].sh_info];
++    unsigned long count = sections[reloc_index].sh_size / sizeof(*relocs);
++
++    for (unsigned long i = 0; i < count; ++i) {
++        Elf_Rela *reloc = &relocs[i];
++        unsigned int symbol_index = ELF_R_SYM(reloc->r_info);
++        unsigned int type = ELF_R_TYPE(reloc->r_info);
++        Elf_Sym *symbol = &symbols[symbol_index];
++        void *place = (void *)(target->sh_addr + reloc->r_offset);
++        u64 value = symbol->st_value + reloc->r_addend;
++        int error = 0;
++        unsigned int width = (type == LKL_R_AARCH64_ABS64 ||
++                              type == LKL_R_AARCH64_PREL64) ? 8 :
++                             type == LKL_R_AARCH64_NONE ? 0 : 4;
++
++        if (reloc->r_offset > target->sh_size ||
++            width > target->sh_size - reloc->r_offset) {
++            pr_err("module %s: relocation outside section\n", module->name);
++            return -ENOEXEC;
++        }
++        switch (type) {
++        case LKL_R_AARCH64_NONE:
++            break;
++        case LKL_R_AARCH64_ABS64:
++            *(u64 *)place = value;
++            break;
++        case LKL_R_AARCH64_PREL64:
++            *(s64 *)place = (s64)(value - (u64)place);
++            break;
++        case LKL_R_AARCH64_PREL32: {
++            s64 delta = (s64)(value - (u64)place);
++            if (delta < S32_MIN || delta > S32_MAX) error = -ERANGE;
++            else *(s32 *)place = (s32)delta;
++            break;
++        }
++        case LKL_R_AARCH64_ADR_PREL_PG_HI21:
++        case LKL_R_AARCH64_ADR_PREL_PG_HI21_NC:
++            error = patch_adrp(place, value);
++            break;
++        case LKL_R_AARCH64_ADD_ABS_LO12_NC:
++        case LKL_R_AARCH64_LDST8_ABS_LO12_NC:
++            error = patch_imm12(place, value, 0);
++            break;
++        case LKL_R_AARCH64_LDST16_ABS_LO12_NC:
++            error = patch_imm12(place, value, 1);
++            break;
++        case LKL_R_AARCH64_LDST32_ABS_LO12_NC:
++            error = patch_imm12(place, value, 2);
++            break;
++        case LKL_R_AARCH64_LDST64_ABS_LO12_NC:
++            error = patch_imm12(place, value, 3);
++            break;
++        case LKL_R_AARCH64_LDST128_ABS_LO12_NC:
++            error = patch_imm12(place, value, 4);
++            break;
++        case LKL_R_AARCH64_JUMP26:
++        case LKL_R_AARCH64_CALL26:
++            error = patch_branch26(place, value);
++            break;
++        default:
++            pr_err("module %s: unsupported AArch64 RELA %u symbol %s\n",
++                   module->name, type, names + symbol->st_name);
++            return -ENOEXEC;
++        }
++        if (error) {
++            pr_err("module %s: AArch64 RELA %u range error symbol %s\n",
++                   module->name, type, names + symbol->st_name);
++            return -ENOEXEC;
++        }
++    }
++    return 0;
++}
++
++#ifdef __MACH__
++/* Mach-O executable permissions are enforced by the host VM map, not LKL's
++ * NOMMU set_memory_x() stub. Each text allocation is host-page isolated. */
++int module_finalize(const Elf_Ehdr *header, const Elf_Shdr *sections,
++                    struct module *module)
++{
++    extern int lkl_host_execmem_seal(void *address, unsigned long bytes);
++    (void)header;
++    (void)sections;
++    if (module->mem[MOD_TEXT].size &&
++        lkl_host_execmem_seal(module->mem[MOD_TEXT].base,
++                              module->mem[MOD_TEXT].size) != 0)
++        return -EACCES;
++    if (module->mem[MOD_INIT_TEXT].size &&
++        lkl_host_execmem_seal(module->mem[MOD_INIT_TEXT].base,
++                              module->mem[MOD_INIT_TEXT].size) != 0)
++        return -EACCES;
++    return 0;
++}
++#endif
++
++#ifndef CONFIG_MMU
++/* User VMA insertion has no backing page table in this LKL profile. Keep the
++ * ABI symbol so a module can load, and fail any attempted userspace mapping. */
++vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long address,
++                               unsigned long pfn, pgprot_t protection)
++{
++    (void)vma;
++    (void)address;
++    (void)pfn;
++    (void)protection;
++    return VM_FAULT_SIGBUS;
++}
++EXPORT_SYMBOL(vmf_insert_pfn_prot);
++#endif
++
++/* NVIDIA's original AArch64 CPU source has external register hooks when its
++ * GCC inline register path is disabled for this one translation unit. These
++ * fixed-ABI exports get equivalent CPU metadata from the Darwin host. */
++u32 CP_READ_MIDR_REGISTER(void)
++{
++#ifdef __MACH__
++    extern u32 lkl_host_cpu_midr(void);
++    return lkl_host_cpu_midr();
++#else
++    return 0;
++#endif
++}
++EXPORT_SYMBOL(CP_READ_MIDR_REGISTER);
++
++void CP_WRITE_CSSELR_REGISTER(u32 selection)
++{
++#ifdef __MACH__
++    extern void lkl_host_cpu_cache_select(u32 selection);
++    lkl_host_cpu_cache_select(selection);
++#else
++    (void)selection;
++#endif
++}
++EXPORT_SYMBOL(CP_WRITE_CSSELR_REGISTER);
++
++u32 CP_READ_CCSIDR_REGISTER(void)
++{
++#ifdef __MACH__
++    extern u32 lkl_host_cpu_ccsidr(void);
++    return lkl_host_cpu_ccsidr();
++#else
++    return 0;
++#endif
++}
++EXPORT_SYMBOL(CP_READ_CCSIDR_REGISTER);
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -1,4 +1,5 @@
+ #include <linux/binfmts.h>
++#include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/init_task.h>
+ #include <linux/personality.h>
+@@ -16,11 +17,16 @@
+ #include <linux/screen_info.h>
+ 
+ struct lkl_host_operations *lkl_ops;
++EXPORT_SYMBOL(lkl_ops);
+ static char cmd_line[COMMAND_LINE_SIZE];
+ static void *init_sem;
+ static int is_running;
+ void (*pm_power_off)(void) = NULL;
++#ifdef __MACH__
++static unsigned long mem_size = 256 * 1024 * 1024;
++#else
+ static unsigned long mem_size = 64 * 1024 * 1024;
++#endif
+ 
+ struct screen_info screen_info;
+ 
+diff --git a/arch/lkl/kernel/syscalls.c b/arch/lkl/kernel/syscalls.c
+--- a/arch/lkl/kernel/syscalls.c
++++ b/arch/lkl/kernel/syscalls.c
+@@ -117,6 +117,127 @@
+ 
+ static struct lkl_tls_key *task_key;
+ 
++/*
++ * LKL_SYSCALL_USER_FAULT (params: address, write): resolve a fault the host
++ * took on a Linux user address, as the MMU fault path would. Host code runs
++ * Linux userspace directly, so mappings whose pages are only inserted on
++ * fault (TTM and shmem GEM objects, for example) are filled in here; the
++ * resulting PTEs become host mappings through mmap_pages_for_ptes().
++ * Returns 0 when the address is now mapped, -EFAULT otherwise.
++ */
++#include <linux/mm.h>
++#define LKL_SYSCALL_USER_FAULT (-0x4c4b46)
++void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte);
++
++/* The PTE mapping @address, or NULL. Caller holds the mmap lock. */
++static pte_t *lkl_user_pte(struct mm_struct *mm, unsigned long address)
++{
++	pgd_t *pgd = pgd_offset(mm, address);
++	p4d_t *p4d;
++	pud_t *pud;
++	pmd_t *pmd;
++
++	if (pgd_none(*pgd))
++		return NULL;
++	p4d = p4d_offset(pgd, address);
++	if (p4d_none(*p4d))
++		return NULL;
++	pud = pud_offset(p4d, address);
++	if (pud_none(*pud))
++		return NULL;
++	pmd = pmd_offset(pud, address);
++	if (pmd_none(*pmd))
++		return NULL;
++	return pte_offset_kernel(pmd, address);
++}
++
++static bool lkl_user_pte_present(struct mm_struct *mm, unsigned long address)
++{
++	pte_t *pte = lkl_user_pte(mm, address);
++
++	return pte && pte_present(ptep_get(pte));
++}
++
++/*
++ * Returns 0 when the fault inserted the page, 1 when Linux already had the
++ * page mapped (the host mapping was missing and has been restored), and a
++ * negative errno when the address is not mapped afterwards.
++ */
++static long lkl_user_fault(unsigned long address, unsigned long write)
++{
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	vm_fault_t fault;
++	unsigned long start, end, vm_flags, pgoff;
++	bool before;
++	unsigned int flags = FAULT_FLAG_USER | FAULT_FLAG_KILLABLE | (write ? FAULT_FLAG_WRITE : 0);
++
++	if (!mm) {
++		pr_warn_ratelimited("lkl: user fault %lx: %s has no mm\n", address, current->comm);
++		return -ESRCH;
++	}
++	mmap_read_lock(mm);
++	vma = find_vma(mm, address);
++	if (!vma || address < vma->vm_start) {
++		mmap_read_unlock(mm);
++		pr_warn_ratelimited("lkl: user fault %lx: no mapping (%s)\n", address, current->comm);
++		return -ENOENT;
++	}
++	if (!(vma->vm_flags & (write ? VM_WRITE : VM_READ))) {
++		pr_warn_ratelimited("lkl: user fault %lx write=%lu: vma %lx-%lx flags %lx denies it\n",
++				    address, write, vma->vm_start, vma->vm_end, vma->vm_flags);
++		mmap_read_unlock(mm);
++		return -EACCES;
++	}
++	before = lkl_user_pte_present(mm, address);
++	/* Recorded now: the VMA may be gone once the lock is dropped. */
++	start = vma->vm_start;
++	end = vma->vm_end;
++	vm_flags = vma->vm_flags;
++	pgoff = vma->vm_pgoff;
++	fault = handle_mm_fault(vma, address, flags, NULL);
++	if (!(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED)))
++		mmap_read_unlock(mm);
++	if (fault & VM_FAULT_ERROR) {
++		pr_warn_ratelimited("lkl: user fault %lx write=%lu: fault %x (vma %lx-%lx flags %lx pgoff %lx)\n",
++				    address, write, fault, start, end, vm_flags, pgoff);
++		return -EFAULT;
++	}
++	/*
++	 * Some faults complete with no PTE (VM_FAULT_NOPAGE from TTM when the
++	 * object is busy or not yet CPU-visible): report that apart, so the host
++	 * retries or gives up instead of resuming into an unmapped page forever.
++	 * A page Linux already had mapped means the host lost its mirror of it:
++	 * mirror it again.
++	 */
++	{
++		pte_t *pte;
++		pte_t value = __pte(0);
++		bool present = false;
++
++		mmap_read_lock(mm);
++		pte = lkl_user_pte(mm, address);
++		if (pte) {
++			value = ptep_get(pte);
++			present = pte_present(value);
++			if (present && before)
++				mmap_pages_for_ptes(address & PAGE_MASK, 1, value);
++		}
++		mmap_read_unlock(mm);
++		if (!present) {
++			pr_warn_ratelimited("lkl: user fault %lx write=%lu: fault %x left no pte (vma %lx-%lx flags %lx pgoff %lx)\n",
++					    address, write, fault, start, end, vm_flags, pgoff);
++			return -EAGAIN;
++		}
++		if (before) {
++			pr_warn_ratelimited("lkl: user fault %lx write=%lu: pte %lx was present, host mapping restored\n",
++					    address, write, (unsigned long)pte_val(value));
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ long lkl_syscall(long no, long *params)
+ {
+ 	struct task_struct *task = host0;
+@@ -138,7 +259,10 @@
+ 
+ 	switch_to_host_task(task);
+ 
+-	ret = run_syscall(no, params);
++	if (no == LKL_SYSCALL_USER_FAULT)
++		ret = lkl_user_fault(params[0], params[1]);
++	else
++		ret = run_syscall(no, params);
+ 
+ 	if (no == __NR_reboot) {
+ 		thread_sched_jb();
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -1,6 +1,8 @@
+ #include <linux/module.h>
++#include <linux/export.h>
+ #include <linux/slab.h>
+ #include <linux/sched/task.h>
++#include <linux/sched/task_stack.h>
+ #include <linux/sched/signal.h>
+ #include <asm/host_ops.h>
+ #include <asm/cpu.h>
+@@ -70,7 +72,19 @@
+ 	kfree(ti);
+ }
+ 
++#if THREAD_SIZE < PAGE_SIZE
++/*
++ * init/main.c only provides the weak default when THREAD_SIZE >= PAGE_SIZE and
++ * kernel/fork.c provides none with an arch stack allocator: thread_info here is
++ * kmalloc'ed above, so there is no stack cache to set up.
++ */
++void __init thread_stack_cache_init(void)
++{
++}
++#endif
++
+ struct thread_info *_current_thread_info = &init_thread_union.thread_info;
++EXPORT_SYMBOL(_current_thread_info);
+ 
+ /*
+  * schedule() expects the return of this function to be the task that we
+@@ -84,6 +98,36 @@
+  */
+ static struct task_struct *abs_prev = &init_task;
+ 
++/*
++ * Context switch trace for the host (diagnostic): the time (host clock of
++ * lkl_ops->time) and the tasks of every switch while enabled.
++ */
++#define LKL_SWITCH_TRACE_SLOTS 131072UL
++struct lkl_switch_event {
++	unsigned long long ns;
++	int prev, next;
++	char comm[16];
++};
++static struct lkl_switch_event switch_trace[LKL_SWITCH_TRACE_SLOTS];
++static unsigned long switch_trace_next, switch_trace_drained;
++static int switch_trace_on;
++
++void lkl_switch_trace_enable(int on)
++{
++	switch_trace_on = on;
++}
++
++unsigned long lkl_switch_trace_read(struct lkl_switch_event *out, unsigned long capacity)
++{
++	unsigned long next = switch_trace_next, count = 0;
++
++	if (next - switch_trace_drained > LKL_SWITCH_TRACE_SLOTS)
++		switch_trace_drained = next - LKL_SWITCH_TRACE_SLOTS;
++	for (; switch_trace_drained < next && count < capacity; switch_trace_drained++)
++		out[count++] = switch_trace[switch_trace_drained % LKL_SWITCH_TRACE_SLOTS];
++	return count;
++}
++
+ struct task_struct *__switch_to(struct task_struct *prev,
+ 				struct task_struct *next)
+ {
+@@ -91,6 +135,16 @@
+ 	struct thread_info *_next = task_thread_info(next);
+ 	unsigned long _prev_flags = _prev->flags;
+ 	struct lkl_jmp_buf _prev_jb;
++
++	if (switch_trace_on) {
++		struct lkl_switch_event *event = &switch_trace[switch_trace_next % LKL_SWITCH_TRACE_SLOTS];
++
++		event->ns = lkl_ops->time();
++		event->prev = prev->pid;
++		event->next = next->pid;
++		memcpy(event->comm, next->comm, sizeof(event->comm));
++		switch_trace_next++;
++	}
+ 
+ 	_current_thread_info = task_thread_info(next);
+ 	_next->prev_sched = prev;
+diff --git a/arch/lkl/kernel/time.c b/arch/lkl/kernel/time.c
+--- a/arch/lkl/kernel/time.c
++++ b/arch/lkl/kernel/time.c
+@@ -7,6 +7,7 @@
+ #include <linux/irq.h>
+ #include <linux/sched/clock.h>
+ #include <linux/delay.h>
++#include <linux/export.h>
+ #include <asm/host_ops.h>
+ 
+ 
+@@ -19,16 +20,19 @@
+ 	while (lkl_ops->time() < start + nsecs)
+ 		cpu_relax();
+ }
++EXPORT_SYMBOL(__ndelay);
+ 
+ void __udelay(unsigned long usecs)
+ {
+ 	__ndelay(usecs * NSEC_PER_USEC);
+ }
++EXPORT_SYMBOL(__udelay);
+ 
+ void __const_udelay(unsigned long xloops)
+ {
+ 	__udelay(xloops / 0x10c7ul);
+ }
++EXPORT_SYMBOL(__const_udelay);
+ 
+ void calibrate_delay(void)
+ {
+diff --git a/arch/lkl/mm/bootmem.c b/arch/lkl/mm/bootmem.c
+--- a/arch/lkl/mm/bootmem.c
++++ b/arch/lkl/mm/bootmem.c
+@@ -1,10 +1,13 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/memblock.h>
+ #include <linux/mm.h>
++#include <linux/export.h>
+ #include <linux/swap.h>
+ #include <asm/host_ops.h>
+ 
+ unsigned long memory_start, memory_end;
++EXPORT_SYMBOL(memory_start);
++EXPORT_SYMBOL(memory_end);
+ static void *_memory_start;
+ static unsigned long mem_size;
+ 
+diff --git a/arch/lkl/mm/mmu_mem.c b/arch/lkl/mm/mmu_mem.c
+--- a/arch/lkl/mm/mmu_mem.c
++++ b/arch/lkl/mm/mmu_mem.c
+@@ -44,9 +44,26 @@
+ 	// with proper access flags (read-only, read-write, etc)
+ 	enum lkl_prot prot = LKL_PROT_READ | LKL_PROT_WRITE | LKL_PROT_EXEC;
+ 	unsigned long pa = pte.pte & PAGE_MASK;
+-	unsigned long pg_off = pa - (ARCH_PFN_OFFSET << PAGE_SHIFT);
++	unsigned long size = PAGE_SIZE * nr;
++	void *res;
+ 
+-	void *res = lkl_ops->shmem_mmap((void *)va, pg_off, PAGE_SIZE * nr, prot);
++	if (pa >= memory_start && pa < memory_end) {
++		unsigned long pg_off = pa - (ARCH_PFN_OFFSET << PAGE_SHIFT);
++
++		BUG_ON(size > memory_end - pa);
++		res = lkl_ops->shmem_mmap((void *)va, pg_off, size, prot);
++	} else {
++		/*
++		 * remap_pfn_range() of a device resource: the host gave Linux the
++		 * resource's CPU address, so alias that host range at @va.
++		 */
++		prot = LKL_PROT_READ | LKL_PROT_WRITE;
++		res = lkl_ops->iomem_mmap ?
++			lkl_ops->iomem_mmap((void *)va, pa, size, prot) : NULL;
++		if (res != (void *)va)
++			pr_err("lkl: no host mapping for device range %lx+%lx at %lx\n",
++			       pa, size, va);
++	}
+ 
+ 	BUG_ON(res != (void *)va);
+ }
+diff --git a/drivers/base/firmware_loader/sysfs.c b/drivers/base/firmware_loader/sysfs.c
+--- a/drivers/base/firmware_loader/sysfs.c
++++ b/drivers/base/firmware_loader/sysfs.c
+@@ -259,7 +259,7 @@
+ }
+ 
+ static ssize_t firmware_data_read(struct file *filp, struct kobject *kobj,
+-				  struct bin_attribute *bin_attr,
++				  const struct bin_attribute *bin_attr,
+ 				  char *buffer, loff_t offset, size_t count)
+ {
+ 	struct device *dev = kobj_to_dev(kobj);
+@@ -316,7 +316,7 @@
+  *	the driver as a firmware image.
+  **/
+ static ssize_t firmware_data_write(struct file *filp, struct kobject *kobj,
+-				   struct bin_attribute *bin_attr,
++				   const struct bin_attribute *bin_attr,
+ 				   char *buffer, loff_t offset, size_t count)
+ {
+ 	struct device *dev = kobj_to_dev(kobj);
+@@ -374,7 +374,7 @@
+ 	NULL
+ };
+ 
+-static struct bin_attribute *fw_dev_bin_attrs[] = {
++static const struct bin_attribute *const fw_dev_bin_attrs[] = {
+ 	&firmware_attr_data,
+ 	NULL
+ };
+diff --git a/drivers/base/topology.c b/drivers/base/topology.c
+--- a/drivers/base/topology.c
++++ b/drivers/base/topology.c
+@@ -23,7 +23,7 @@
+ 
+ #define define_siblings_read_func(name, mask)					\
+ static ssize_t name##_read(struct file *file, struct kobject *kobj,		\
+-			   struct bin_attribute *attr, char *buf,		\
++			   const struct bin_attribute *attr, char *buf,		\
+ 			   loff_t off, size_t count)				\
+ {										\
+ 	struct device *dev = kobj_to_dev(kobj);                                 \
+@@ -33,7 +33,7 @@
+ }										\
+ 										\
+ static ssize_t name##_list_read(struct file *file, struct kobject *kobj,	\
+-				struct bin_attribute *attr, char *buf,		\
++				const struct bin_attribute *attr, char *buf,		\
+ 				loff_t off, size_t count)			\
+ {										\
+ 	struct device *dev = kobj_to_dev(kobj);					\
+@@ -105,7 +105,7 @@
+ static BIN_ATTR_RO(drawer_siblings_list, CPULIST_FILE_MAX_BYTES);
+ #endif
+ 
+-static struct bin_attribute *bin_attrs[] = {
++static const struct bin_attribute *const bin_attrs[] = {
+ 	&bin_attr_core_cpus,
+ 	&bin_attr_core_cpus_list,
+ 	&bin_attr_thread_siblings,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_virt.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_virt.h
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_virt.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_virt.h
+@@ -433,6 +433,9 @@
+ 	return boot_cpu_has(X86_FEATURE_HYPERVISOR);
+ #elif defined(CONFIG_ARM64)
+ 	return !is_kernel_in_hyp_mode();
++#elif defined(CONFIG_LKL)
++	/* In-process Linux: the device is handed over without a platform reset, as to a guest. */
++	return true;
+ #else
+ 	return false;
+ #endif
+diff --git a/drivers/gpu/drm/bridge/Kconfig b/drivers/gpu/drm/bridge/Kconfig
+--- a/drivers/gpu/drm/bridge/Kconfig
++++ b/drivers/gpu/drm/bridge/Kconfig
+@@ -12,410 +12,3 @@
+ 	help
+ 	  DRM bridge wrapper of DRM panels
+ 
+-config DRM_AUX_BRIDGE
+-	tristate
+-	depends on DRM_BRIDGE && OF
+-	select AUXILIARY_BUS
+-	select DRM_PANEL_BRIDGE
+-	help
+-	  Simple transparent bridge that is used by several non-DRM drivers to
+-	  build bridges chain.
+-
+-config DRM_AUX_HPD_BRIDGE
+-	tristate
+-	depends on DRM_BRIDGE && OF
+-	select AUXILIARY_BUS
+-	help
+-	  Simple bridge that terminates the bridge chain and provides HPD
+-	  support.
+-
+-menu "Display Interface Bridges"
+-	depends on DRM && DRM_BRIDGE
+-
+-config DRM_CHIPONE_ICN6211
+-	tristate "Chipone ICN6211 MIPI-DSI/RGB Converter bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select DRM_PANEL_BRIDGE
+-	select REGMAP_I2C
+-	help
+-	  ICN6211 is MIPI-DSI/RGB Converter bridge from chipone.
+-
+-	  It has a flexible configuration of MIPI DSI signal input
+-	  and produce RGB565, RGB666, RGB888 output format.
+-
+-	  If in doubt, say "N".
+-
+-config DRM_CHRONTEL_CH7033
+-	tristate "Chrontel CH7033 Video Encoder"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	help
+-	  Enable support for the Chrontel CH7033 VGA/DVI/HDMI Encoder, as
+-	  found in the Dell Wyse 3020 thin client.
+-
+-	  If in doubt, say "N".
+-
+-config DRM_CROS_EC_ANX7688
+-	tristate "ChromeOS EC ANX7688 bridge"
+-	depends on OF
+-	depends on I2C_CROS_EC_TUNNEL || COMPILE_TEST
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	help
+-	  ChromeOS EC ANX7688 is an ultra-low power
+-	  4K Ultra-HD (4096x2160p60) mobile HD transmitter
+-	  designed for ChromeOS devices. It converts HDMI
+-	  2.0 to DisplayPort 1.3 Ultra-HD. It is connected
+-	  to the ChromeOS Embedded Controller.
+-
+-config DRM_DISPLAY_CONNECTOR
+-	tristate "Display connector support"
+-	depends on OF
+-	help
+-	  Driver for display connectors with support for DDC and hot-plug
+-	  detection. Most display controllers handle display connectors
+-	  internally and don't need this driver, but the DRM subsystem is
+-	  moving towards separating connector handling from display controllers
+-	  on ARM-based platforms. Saying Y here when this driver is not needed
+-	  will not cause any issue.
+-
+-config DRM_FSL_LDB
+-	tristate "Freescale i.MX8MP LDB bridge"
+-	depends on OF
+-	depends on ARCH_MXC || COMPILE_TEST
+-	select DRM_KMS_HELPER
+-	select DRM_PANEL_BRIDGE
+-	help
+-	  Support for i.MX8MP DPI-to-LVDS on-SoC encoder.
+-
+-config DRM_ITE_IT6505
+-	tristate "ITE IT6505 DisplayPort bridge"
+-	depends on OF
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HDCP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_DISPLAY_DP_AUX_BUS
+-	select DRM_KMS_HELPER
+-	select EXTCON
+-	select CRYPTO
+-	select CRYPTO_HASH
+-	help
+-	  ITE IT6505 DisplayPort bridge chip driver.
+-
+-config DRM_LONTIUM_LT8912B
+-	tristate "Lontium LT8912B DSI/HDMI bridge"
+-	depends on OF
+-	select DRM_PANEL_BRIDGE
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select REGMAP_I2C
+-	select VIDEOMODE_HELPERS
+-	help
+-	  Driver for Lontium LT8912B DSI to HDMI bridge
+-	  chip driver.
+-	  Please say Y if you have such hardware.
+-
+-	  Say M here if you want to support this hardware as a module.
+-	  The module will be named "lontium-lt8912b".
+-
+-config DRM_LONTIUM_LT9211
+-	tristate "Lontium LT9211 DSI/LVDS/DPI bridge"
+-	depends on OF
+-	select DRM_PANEL_BRIDGE
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select REGMAP_I2C
+-	help
+-	  Driver for Lontium LT9211 Single/Dual-Link DSI/LVDS or Single DPI
+-	  input to Single-link/Dual-Link DSI/LVDS or Single DPI output bridge
+-	  chip.
+-	  Please say Y if you have such hardware.
+-
+-config DRM_LONTIUM_LT9611
+-	tristate "Lontium LT9611 DSI/HDMI bridge"
+-	select SND_SOC_HDMI_CODEC if SND_SOC
+-	depends on OF
+-	select DRM_PANEL_BRIDGE
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select REGMAP_I2C
+-	help
+-	  Driver for Lontium LT9611 DSI to HDMI bridge
+-	  chip driver that converts dual DSI and I2S to
+-	  HDMI signals
+-	  Please say Y if you have such hardware.
+-
+-config DRM_LONTIUM_LT9611UXC
+-	tristate "Lontium LT9611UXC DSI/HDMI bridge"
+-	select SND_SOC_HDMI_CODEC if SND_SOC
+-	depends on OF
+-	select DRM_PANEL_BRIDGE
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select REGMAP_I2C
+-	help
+-	  Driver for Lontium LT9611UXC DSI to HDMI bridge
+-	  chip driver that converts dual DSI and I2S to
+-	  HDMI signals
+-	  Please say Y if you have such hardware.
+-
+-config DRM_ITE_IT66121
+-	tristate "ITE IT66121 HDMI bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	help
+-	  Support for ITE IT66121 HDMI bridge.
+-
+-config DRM_LVDS_CODEC
+-	tristate "Transparent LVDS encoders and decoders support"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select DRM_PANEL_BRIDGE
+-	help
+-	  Support for transparent LVDS encoders and decoders that don't
+-	  require any configuration.
+-
+-config DRM_MEGACHIPS_STDPXXXX_GE_B850V3_FW
+-	tristate "MegaChips stdp4028-ge-b850v3-fw and stdp2690-ge-b850v3-fw"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select DRM_PANEL
+-	help
+-	  This is a driver for the display bridges of
+-	  GE B850v3 that convert dual channel LVDS
+-	  to DP++. This is used with the i.MX6 imx-ldb
+-	  driver. You are likely to say N here.
+-
+-config DRM_MICROCHIP_LVDS_SERIALIZER
+-	tristate "Microchip LVDS serializer support"
+-	depends on OF
+-	depends on DRM_ATMEL_HLCDC
+-	help
+-	  Support for Microchip's LVDS serializer.
+-
+-config DRM_NWL_MIPI_DSI
+-	tristate "Northwest Logic MIPI DSI Host controller"
+-	depends on DRM
+-	depends on COMMON_CLK
+-	depends on OF && HAS_IOMEM
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select DRM_PANEL_BRIDGE
+-	select GENERIC_PHY
+-	select GENERIC_PHY_MIPI_DPHY
+-	select MFD_SYSCON
+-	select MULTIPLEXER
+-	select REGMAP_MMIO
+-	help
+-	  This enables the Northwest Logic MIPI DSI Host controller as
+-	  for example found on NXP's i.MX8 Processors.
+-
+-config DRM_NXP_PTN3460
+-	tristate "NXP PTN3460 DP/LVDS bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select DRM_PANEL
+-	help
+-	  NXP PTN3460 eDP-LVDS bridge chip driver.
+-
+-config DRM_PARADE_PS8622
+-	tristate "Parade eDP/LVDS bridge"
+-	depends on OF
+-	select DRM_PANEL
+-	select DRM_KMS_HELPER
+-	select BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Parade eDP-LVDS bridge chip driver.
+-
+-config DRM_PARADE_PS8640
+-	tristate "Parade PS8640 MIPI DSI to eDP Converter"
+-	depends on OF
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_DISPLAY_DP_AUX_BUS
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select DRM_PANEL
+-	help
+-	  Choose this option if you have PS8640 for display
+-	  The PS8640 is a high-performance and low-power
+-	  MIPI DSI to eDP converter
+-
+-config DRM_SAMSUNG_DSIM
+-	tristate "Samsung MIPI DSIM bridge driver"
+-	depends on COMMON_CLK
+-	depends on OF && HAS_IOMEM
+-	select DRM_KMS_HELPER
+-	select DRM_MIPI_DSI
+-	select DRM_PANEL_BRIDGE
+-	select GENERIC_PHY
+-	select GENERIC_PHY_MIPI_DPHY
+-	help
+-	  The Samsung MIPI DSIM bridge controller driver.
+-	  This MIPI DSIM bridge can be found it on Exynos SoCs and
+-	  NXP's i.MX8M Mini/Nano.
+-
+-config DRM_SIL_SII8620
+-	tristate "Silicon Image SII8620 HDMI/MHL bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select EXTCON
+-	depends on RC_CORE || !RC_CORE
+-	help
+-	  Silicon Image SII8620 HDMI/MHL bridge chip driver.
+-
+-config DRM_SII902X
+-	tristate "Silicon Image sii902x RGB/HDMI bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	select I2C_MUX
+-	select SND_SOC_HDMI_CODEC if SND_SOC
+-	help
+-	  Silicon Image sii902x bridge chip driver.
+-
+-config DRM_SII9234
+-	tristate "Silicon Image SII9234 HDMI/MHL bridge"
+-	depends on OF
+-	help
+-	  Say Y here if you want support for the MHL interface.
+-	  It is an I2C driver, that detects connection of MHL bridge
+-	  and starts encapsulation of HDMI signal.
+-
+-config DRM_SIMPLE_BRIDGE
+-	tristate "Simple DRM bridge support"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	help
+-	  Support for non-programmable DRM bridges, such as ADI ADV7123, TI
+-	  THS8134 and THS8135 or passive resistor ladder DACs.
+-
+-config DRM_THINE_THC63LVD1024
+-	tristate "Thine THC63LVD1024 LVDS decoder bridge"
+-	depends on OF
+-	help
+-	  Thine THC63LVD1024 LVDS/parallel converter driver.
+-
+-config DRM_TOSHIBA_TC358762
+-	tristate "TC358762 DSI/DPI bridge"
+-	depends on OF
+-	select DRM_MIPI_DSI
+-	select DRM_KMS_HELPER
+-	select DRM_PANEL_BRIDGE
+-	help
+-	  Toshiba TC358762 DSI/DPI bridge driver.
+-
+-config DRM_TOSHIBA_TC358764
+-	tristate "TC358764 DSI/LVDS bridge"
+-	depends on OF
+-	select DRM_MIPI_DSI
+-	select DRM_KMS_HELPER
+-	select DRM_PANEL
+-	help
+-	  Toshiba TC358764 DSI/LVDS bridge driver.
+-
+-config DRM_TOSHIBA_TC358767
+-	tristate "Toshiba TC358767 eDP bridge"
+-	depends on OF
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	select DRM_MIPI_DSI
+-	select DRM_PANEL
+-	help
+-	  Toshiba TC358767 eDP bridge chip driver.
+-
+-config DRM_TOSHIBA_TC358768
+-	tristate "Toshiba TC358768 MIPI DSI bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	select DRM_PANEL
+-	select DRM_MIPI_DSI
+-	select VIDEOMODE_HELPERS
+-	help
+-	  Toshiba TC358768AXBG/TC358778XBG DSI bridge chip driver.
+-
+-config DRM_TOSHIBA_TC358775
+-	tristate "Toshiba TC358775 DSI/LVDS bridge"
+-	depends on OF
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	select DRM_PANEL
+-	select DRM_MIPI_DSI
+-	help
+-	  Toshiba TC358775 DSI/LVDS bridge chip driver.
+-
+-config DRM_TI_DLPC3433
+-	tristate "TI DLPC3433 Display controller"
+-	depends on DRM && DRM_PANEL
+-	depends on OF
+-	select DRM_MIPI_DSI
+-	help
+-	  TI DLPC3433 is a MIPI DSI based display controller bridge
+-	  for processing high resolution DMD based projectors.
+-
+-	  It has a flexible configuration of MIPI DSI and DPI signal
+-	  input that produces a DMD output in RGB565, RGB666, RGB888
+-	  formats.
+-
+-	  It supports up to 720p resolution with 60 and 120 Hz refresh
+-	  rates.
+-
+-config DRM_TI_TFP410
+-	tristate "TI TFP410 DVI/HDMI bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	help
+-	  Texas Instruments TFP410 DVI/HDMI Transmitter driver
+-
+-config DRM_TI_SN65DSI83
+-	tristate "TI SN65DSI83 and SN65DSI84 DSI to LVDS bridge"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	select DRM_PANEL
+-	select DRM_MIPI_DSI
+-	help
+-	  Texas Instruments SN65DSI83 and SN65DSI84 DSI to LVDS Bridge driver
+-
+-config DRM_TI_SN65DSI86
+-	tristate "TI SN65DSI86 DSI to eDP bridge"
+-	depends on OF
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_BRIDGE_CONNECTOR
+-	select DRM_KMS_HELPER
+-	select REGMAP_I2C
+-	select DRM_PANEL
+-	select DRM_MIPI_DSI
+-	select AUXILIARY_BUS
+-	select DRM_DISPLAY_DP_AUX_BUS
+-	help
+-	  Texas Instruments SN65DSI86 DSI to eDP Bridge driver
+-
+-config DRM_TI_TPD12S015
+-	tristate "TI TPD12S015 HDMI level shifter and ESD protection"
+-	depends on OF
+-	select DRM_KMS_HELPER
+-	help
+-	  Texas Instruments TPD12S015 HDMI level shifter and ESD protection
+-	  driver.
+-
+-source "drivers/gpu/drm/bridge/analogix/Kconfig"
+-
+-source "drivers/gpu/drm/bridge/adv7511/Kconfig"
+-
+-source "drivers/gpu/drm/bridge/cadence/Kconfig"
+-
+-source "drivers/gpu/drm/bridge/imx/Kconfig"
+-
+-source "drivers/gpu/drm/bridge/synopsys/Kconfig"
+-
+-endmenu
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -5,987 +5,3 @@
+ 	help
+ 	  Panel registration and lookup framework.
+ 
+-menu "Display Panels"
+-	depends on DRM && DRM_PANEL
+-
+-config DRM_PANEL_ABT_Y030XX067A
+-	tristate "ABT Y030XX067A 320x480 LCD panel"
+-	depends on OF && SPI
+-	select REGMAP_SPI
+-	help
+-	  Say Y here to enable support for the Asia Better Technology Ltd.
+-	  Y030XX067A 320x480 3.0" panel as found in the YLM RG-280M, RG-300
+-	  and RG-99 handheld gaming consoles.
+-
+-config DRM_PANEL_ARM_VERSATILE
+-	tristate "ARM Versatile panel driver"
+-	depends on OF
+-	depends on MFD_SYSCON
+-	select VIDEOMODE_HELPERS
+-	help
+-	  This driver supports the ARM Versatile panels connected to ARM
+-	  reference designs. The panel is detected using special registers
+-	  in the Versatile family syscon registers.
+-
+-config DRM_PANEL_ASUS_Z00T_TM5P5_NT35596
+-	tristate "ASUS Z00T TM5P5 NT35596 panel"
+-	depends on GPIOLIB && OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the ASUS TMP5P5
+-	  NT35596 1080x1920 video mode panel as found in some Asus
+-	  Zenfone 2 Laser Z00T devices.
+-
+-config DRM_PANEL_AUO_A030JTN01
+-	tristate "AUO A030JTN01"
+-	depends on SPI
+-	select REGMAP_SPI
+-	help
+-	  Say Y here to enable support for the AUO A030JTN01 320x480 3.0" panel
+-	  as found in the YLM RS-97 handheld gaming console.
+-
+-config DRM_PANEL_BOE_BF060Y8M_AJ0
+-	tristate "Boe BF060Y8M-AJ0 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Boe BF060Y8M-AJ0
+-	  5.99" AMOLED modules. The panel has a 1080x2160 resolution and
+-	  uses 24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host and backlight is controlled through DSI commands.
+-
+-config DRM_PANEL_BOE_HIMAX8279D
+-	tristate "Boe Himax8279d panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Boe Himax8279d
+-	  TFT-LCD modules. The panel has a 1200x1920 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host and has a built-in LED backlight.
+-
+-config DRM_PANEL_BOE_TH101MB31UIG002_28A
+-	tristate "Boe TH101MB31UIG002-28A panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Boe
+-	  TH101MB31UIG002-28A TFT-LCD modules. The panel has a 800x1280
+-	  resolution and uses 24 bit RGB per pixel. It provides a MIPI DSI
+-	  interface to the host and has a built-in LED backlight.
+-
+-config DRM_PANEL_BOE_TV101WUM_NL6
+-	tristate "BOE TV101WUM and AUO KD101N80 45NA 1200x1920 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to support for BOE TV101WUM and AUO KD101N80
+-	  45NA WUXGA PANEL DSI Video Mode panel
+-
+-config DRM_PANEL_BOE_TV101WUM_LL2
+-	tristate "BOE TV101WUM LL2 1200x1920 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to support for BOE TV101WUM-LL2
+-	  WUXGA PANEL DSI Video Mode panel
+-
+-config DRM_PANEL_EBBG_FT8719
+-	tristate "EBBG FT8719 panel driver"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the EBBG FT8719
+-	  video mode panel. Mainly found on Xiaomi Poco F1 mobile phone.
+-	  The panel has a resolution of 1080x2246. It provides a MIPI DSI
+-	  interface to the host.
+-
+-config DRM_PANEL_ELIDA_KD35T133
+-	tristate "Elida KD35T133 panel driver"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Elida
+-	  KD35T133 controller for 320x480 LCD panels with MIPI-DSI
+-	  system interfaces.
+-
+-config DRM_PANEL_FEIXIN_K101_IM2BA02
+-	tristate "Feixin K101 IM2BA02 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Feixin K101 IM2BA02
+-	  4-lane 800x1280 MIPI DSI panel.
+-
+-config DRM_PANEL_FEIYANG_FY07024DI26A30D
+-	tristate "Feiyang FY07024DI26A30-D MIPI-DSI LCD panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Feiyang FY07024DI26A30-D MIPI-DSI interface.
+-
+-config DRM_PANEL_DSI_CM
+-	tristate "Generic DSI command mode panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  DRM panel driver for DSI command mode panels with support for
+-	  embedded and external backlights.
+-
+-config DRM_PANEL_LVDS
+-	tristate "Generic LVDS panel driver"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-	help
+-	  This driver supports LVDS panels that don't require device-specific
+-	  handling of power supplies or control signals. It implements automatic
+-	  backlight handling if the panel is attached to a backlight controller.
+-
+-config DRM_PANEL_HIMAX_HX83102
+-	tristate "Himax HX83102-based panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Himax HX83102 controller.
+-
+-config DRM_PANEL_HIMAX_HX83112A
+-	tristate "Himax HX83112A-based DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_KMS_HELPER
+-	help
+-	  Say Y here if you want to enable support for Himax HX83112A-based
+-	  display panels, such as the one found in the Fairphone 4 smartphone.
+-
+-config DRM_PANEL_HIMAX_HX8394
+-	tristate "HIMAX HX8394 MIPI-DSI LCD panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Himax HX8394 controller, such as the HannStar HSD060BHW4
+-	  720x1440 TFT LCD panel that uses a MIPI-DSI interface.
+-
+-	  If M is selected the module will be called panel-himax-hx8394.
+-
+-config DRM_PANEL_ILITEK_IL9322
+-	tristate "Ilitek ILI9322 320x240 QVGA panels"
+-	depends on OF && SPI
+-	select REGMAP
+-	help
+-	  Say Y here if you want to enable support for Ilitek IL9322
+-	  QVGA (320x240) RGB, YUV and ITU-T BT.656 panels.
+-
+-config DRM_PANEL_ILITEK_ILI9341
+-	tristate "Ilitek ILI9341 240x320 QVGA panels"
+-	depends on SPI
+-	select DRM_KMS_HELPER
+-	select DRM_GEM_DMA_HELPER
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_MIPI_DBI
+-	help
+-	  Say Y here if you want to enable support for Ilitek IL9341
+-	  QVGA (240x320) RGB panels. support serial & parallel rgb
+-	  interface.
+-
+-config DRM_PANEL_ILITEK_ILI9805
+-	tristate "Ilitek ILI9805-based panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Ilitek ILI9805 controller.
+-
+-config DRM_PANEL_ILITEK_ILI9806E
+-	tristate "Ilitek ILI9806E-based panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Ilitek ILI9806E controller.
+-
+-config DRM_PANEL_ILITEK_ILI9881C
+-	tristate "Ilitek ILI9881C-based panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Ilitek ILI9881c controller.
+-
+-config DRM_PANEL_ILITEK_ILI9882T
+-	tristate "Ilitek ILI9882t-based panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Ilitek ILI9882t controller.
+-
+-config DRM_PANEL_INNOLUX_EJ030NA
+-        tristate "Innolux EJ030NA 320x480 LCD panel"
+-        depends on OF && SPI
+-        select REGMAP_SPI
+-        help
+-          Say Y here to enable support for the Innolux/Chimei EJ030NA
+-          320x480 3.0" panel as found in the RS97 V2.1, RG300(non-ips)
+-          and LDK handheld gaming consoles.
+-
+-config DRM_PANEL_INNOLUX_P079ZCA
+-	tristate "Innolux P079ZCA panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Innolux P079ZCA
+-	  TFT-LCD modules. The panel has a 1024x768 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host and has a built-in LED backlight.
+-
+-config DRM_PANEL_JADARD_JD9365DA_H3
+-	tristate "Jadard JD9365DA-H3 WXGA DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Jadard JD9365DA-H3
+-	  WXGA MIPI DSI panel. The panel support TFT dot matrix LCD with
+-	  800RGBx1280 dots at maximum.
+-
+-config DRM_PANEL_JDI_LPM102A188A
+-	tristate "JDI LPM102A188A DSI panel"
+-	depends on OF && GPIOLIB
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for JDI LPM102A188A DSI
+-	  command mode panel as found in Google Pixel C devices.
+-	  The panel has a 2560×1800 resolution. It provides a MIPI DSI interface
+-	  to the host.
+-
+-config DRM_PANEL_JDI_LT070ME05000
+-	tristate "JDI LT070ME05000 WUXGA DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for JDI DSI video mode
+-	  panel as found in Google Nexus 7 (2013) devices.
+-	  The panel has a 1200(RGB)×1920 (WUXGA) resolution and uses
+-	  24 bit per pixel.
+-
+-config DRM_PANEL_JDI_R63452
+-	tristate "JDI R63452 Full HD DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the JDI R63452
+-	  DSI command mode panel as found in Xiaomi Mi 5 Devices.
+-
+-config DRM_PANEL_KHADAS_TS050
+-	tristate "Khadas TS050 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Khadas TS050 TFT-LCD
+-	  panel module. The panel has a 1080x1920 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host, a built-in LED backlight and touch controller.
+-
+-config DRM_PANEL_KINGDISPLAY_KD097D04
+-	tristate "Kingdisplay kd097d04 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Kingdisplay kd097d04
+-	  TFT-LCD modules. The panel has a 1536x2048 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host and has a built-in LED backlight.
+-
+-config DRM_PANEL_LEADTEK_LTK050H3146W
+-	tristate "Leadtek LTK050H3146W panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Leadtek LTK050H3146W
+-	  TFT-LCD modules. The panel has a 720x1280 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host and has a built-in LED backlight.
+-
+-config DRM_PANEL_LEADTEK_LTK500HD1829
+-	tristate "Leadtek LTK500HD1829 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Kingdisplay kd097d04
+-	  TFT-LCD modules. The panel has a 1536x2048 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host and has a built-in LED backlight.
+-
+-config DRM_PANEL_LINCOLNTECH_LCD197
+-	tristate "Lincoln Technologies lcd197 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for lincolntech lcd197
+-	  TFT-LCD modules. The panel has a 1080x1920 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host.
+-
+-config DRM_PANEL_LG_LB035Q02
+-	tristate "LG LB035Q024573 RGB panel"
+-	depends on GPIOLIB && OF && SPI
+-	help
+-	  Say Y here if you want to enable support for the LB035Q02 RGB panel
+-	  (found on the Gumstix Overo Palo35 board). To compile this driver as
+-	  a module, choose M here.
+-
+-config DRM_PANEL_LG_LG4573
+-	tristate "LG4573 RGB/SPI panel"
+-	depends on OF && SPI
+-	select VIDEOMODE_HELPERS
+-	help
+-	  Say Y here if you want to enable support for LG4573 RGB panel.
+-	  To compile this driver as a module, choose M here.
+-
+-config DRM_PANEL_LG_SW43408
+-	tristate "LG SW43408 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	help
+-	  Say Y here if you want to enable support for LG sw43408 panel.
+-	  The panel has a 1080x2160@60Hz resolution and uses 24 bit RGB per
+-	  pixel. It provides a MIPI DSI interface to the host and has a
+-	  built-in LED backlight.
+-
+-config DRM_PANEL_MAGNACHIP_D53E6EA8966
+-	tristate "Magnachip D53E6EA8966 DSI panel"
+-	depends on OF && SPI
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_MIPI_DBI
+-	help
+-	  DRM panel driver for the Samsung AMS495QA01 panel controlled
+-	  with the Magnachip D53E6EA8966 panel IC. This panel receives
+-	  video data via DSI but commands via 9-bit SPI using DBI.
+-
+-config DRM_PANEL_MANTIX_MLAF057WE51
+-	tristate "Mantix MLAF057WE51-X MIPI-DSI LCD panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Mantix
+-	  MLAF057WE51-X MIPI DSI panel as e.g. used in the Librem 5. It
+-	  has a resolution of 720x1440 pixels, a built in backlight and touch
+-	  controller.
+-
+-config DRM_PANEL_NEC_NL8048HL11
+-	tristate "NEC NL8048HL11 RGB panel"
+-	depends on GPIOLIB && OF && SPI
+-	help
+-	  Say Y here if you want to enable support for the NEC NL8048HL11 RGB
+-	  panel (found on the Zoom2/3/3630 SDP boards). To compile this driver
+-	  as a module, choose M here.
+-
+-config DRM_PANEL_NEWVISION_NV3051D
+-	tristate "NewVision NV3051D DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  This driver supports the NV3051D based panel found on the Anbernic
+-	  RG353P and RG353V.
+-
+-config DRM_PANEL_NEWVISION_NV3052C
+-	tristate "NewVision NV3052C RGB/SPI panel"
+-	depends on OF && SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_MIPI_DBI
+-	help
+-	  Say Y here if you want to enable support for the panels built
+-	  around the NewVision NV3052C display controller.
+-
+-config DRM_PANEL_NOVATEK_NT35510
+-	tristate "Novatek NT35510 RGB panel driver"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the panels built
+-	  around the Novatek NT35510 display controller, such as some
+-	  Hydis panels.
+-
+-config DRM_PANEL_NOVATEK_NT35560
+-	tristate "Novatek NT35560 DSI command mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-	help
+-	  Say Y here if you want to enable the Novatek NT35560 display
+-	  controller. This panel supports DSI in both command and video
+-	  mode. This supports several panels such as Sony ACX424AKM and
+-	  ACX424AKP.
+-
+-config DRM_PANEL_NOVATEK_NT35950
+-	tristate "Novatek NT35950 DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the panels built
+-	  around the Novatek NT35950 display controller, such as some
+-	  Sharp panels used in Sony Xperia Z5 Premium and XZ Premium
+-	  mobile phones.
+-
+-config DRM_PANEL_NOVATEK_NT36523
+-	tristate "Novatek NT36523 panel driver"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the panels built
+-	  around the Novatek NT36523 display controller, such as some
+-	  Boe panels used in Xiaomi Mi Pad 5 and 5 Pro tablets.
+-
+-config DRM_PANEL_NOVATEK_NT36672A
+-	tristate "Novatek NT36672A DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the panels built
+-	  around the Novatek NT36672A display controller, such as some
+-	  Tianma panels used in a few Xiaomi Poco F1 mobile phones.
+-
+-config DRM_PANEL_NOVATEK_NT36672E
+-	tristate "Novatek NT36672E DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Novatek NT36672E DSI Video Mode
+-	  LCD panel module. The panel has a resolution of 1080x2408 and uses 24 bit
+-	  RGB per pixel.
+-
+-config DRM_PANEL_NOVATEK_NT39016
+-	tristate "Novatek NT39016 RGB/SPI panel"
+-	depends on OF && SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select REGMAP_SPI
+-	help
+-	  Say Y here if you want to enable support for the panels built
+-	  around the Novatek NT39016 display controller.
+-
+-config DRM_PANEL_OLIMEX_LCD_OLINUXINO
+-	tristate "Olimex LCD-OLinuXino panel"
+-	depends on OF
+-	depends on I2C
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select CRC32
+-	help
+-	  The panel is used with different sizes LCDs, from 480x272 to
+-	  1280x800, and 24 bit per pixel.
+-
+-	  Say Y here if you want to enable support for Olimex Ltd.
+-	  LCD-OLinuXino panel.
+-
+-config DRM_PANEL_ORISETECH_OTA5601A
+-        tristate "Orise Technology ota5601a RGB/SPI panel"
+-        depends on SPI
+-        depends on BACKLIGHT_CLASS_DEVICE
+-        select REGMAP_SPI
+-        help
+-          Say Y here if you want to enable support for the panels built
+-          around the Orise Technology OTA9601A display controller.
+-
+-config DRM_PANEL_ORISETECH_OTM8009A
+-	tristate "Orise Technology otm8009a 480x800 dsi 2dl panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Orise Technology
+-	  otm8009a 480x800 dsi 2dl panel.
+-
+-config DRM_PANEL_OSD_OSD101T2587_53TS
+-	tristate "OSD OSD101T2587-53TS DSI 1920x1200 video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for One Stop Displays
+-	  OSD101T2587-53TS 10.1" 1920x1200 dsi panel.
+-
+-config DRM_PANEL_PANASONIC_VVX10F034N00
+-	tristate "Panasonic VVX10F034N00 1920x1200 video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Panasonic VVX10F034N00
+-	  WUXGA (1920x1200) Novatek NT1397-based DSI panel as found in some
+-	  Xperia Z2 tablets
+-
+-config DRM_PANEL_RASPBERRYPI_TOUCHSCREEN
+-	tristate "Raspberry Pi 7-inch touchscreen panel"
+-	depends on DRM_MIPI_DSI
+-	help
+-	  Say Y here if you want to enable support for the Raspberry
+-	  Pi 7" Touchscreen.  To compile this driver as a module,
+-	  choose M here.
+-
+-config DRM_PANEL_RAYDIUM_RM67191
+-	tristate "Raydium RM67191 FHD 1080x1920 DSI video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Raydium RM67191 FHD
+-	  (1080x1920) DSI panel.
+-
+-config DRM_PANEL_RAYDIUM_RM68200
+-	tristate "Raydium RM68200 720x1280 DSI video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Raydium RM68200
+-	  720x1280 DSI video mode panel.
+-
+-config DRM_PANEL_RAYDIUM_RM692E5
+-	tristate "Raydium RM692E5-based DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	help
+-	  Say Y here if you want to enable support for Raydium RM692E5-based
+-	  display panels, such as the one found in the Fairphone 5 smartphone.
+-
+-config DRM_PANEL_RAYDIUM_RM69380
+-	tristate "Raydium RM69380-based DSI panel"
+-	depends on OF && GPIOLIB
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Raydium RM69380-based
+-	  display panels.
+-
+-	  This panel controller can be found in the Lenovo Xiaoxin Pad Pro 2021
+-	  in combination with an EDO OLED panel.
+-
+-config DRM_PANEL_RONBO_RB070D30
+-	tristate "Ronbo Electronics RB070D30 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Ronbo Electronics
+-	  RB070D30 1024x600 DSI panel.
+-
+-config DRM_PANEL_SAMSUNG_S6E88A0_AMS452EF01
+-	tristate "Samsung AMS452EF01 panel with S6E88A0 DSI video mode controller"
+-	depends on OF
+-	select DRM_MIPI_DSI
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_ATNA33XC20
+-	tristate "Samsung ATNA33XC20 eDP panel"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	depends on PM
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_DISPLAY_DP_AUX_BUS
+-	help
+-	  DRM panel driver for the Samsung ATNA33XC20 panel. This panel can't
+-	  be handled by the DRM_PANEL_SIMPLE driver because its power
+-	  sequencing is non-standard.
+-
+-config DRM_PANEL_SAMSUNG_DB7430
+-	tristate "Samsung DB7430-based DPI panels"
+-	depends on OF && SPI && GPIOLIB
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_MIPI_DBI
+-	help
+-	  Say Y here if you want to enable support for the Samsung
+-	  DB7430 DPI display controller used in such devices as the
+-	  LMS397KF04 480x800 DPI panel.
+-
+-config DRM_PANEL_SAMSUNG_LD9040
+-	tristate "Samsung LD9040 RGB/SPI panel"
+-	depends on OF && SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_S6E3FA7
+-	tristate "Samsung S6E3FA7 panel driver"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Samsung S6E3FA7
+-	  1920x2220 panel.
+-
+-config DRM_PANEL_SAMSUNG_S6D16D0
+-	tristate "Samsung S6D16D0 DSI video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_S6D27A1
+-	tristate "Samsung S6D27A1 DPI panel driver"
+-	depends on OF && SPI && GPIOLIB
+-	select DRM_MIPI_DBI
+-	help
+-	  Say Y here if you want to enable support for the Samsung
+-	  S6D27A1 DPI 480x800 panel.
+-
+-	  This panel can be found in Samsung Galaxy Ace 2
+-	  GT-I8160 mobile phone.
+-
+-config DRM_PANEL_SAMSUNG_S6D7AA0
+-	tristate "Samsung S6D7AA0 MIPI-DSI video mode panel controller"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_MIPI_DSI
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_S6E3HA2
+-	tristate "Samsung S6E3HA2 DSI video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_S6E63J0X03
+-	tristate "Samsung S6E63J0X03 DSI command mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_S6E63M0
+-	tristate "Samsung S6E63M0 RGB panel"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Samsung S6E63M0
+-	  AMOLED LCD panel. This panel can be accessed using SPI or
+-	  DSI.
+-
+-config DRM_PANEL_SAMSUNG_S6E63M0_SPI
+-	tristate "Samsung S6E63M0 RGB SPI interface"
+-	depends on SPI
+-	depends on DRM_PANEL_SAMSUNG_S6E63M0
+-	default DRM_PANEL_SAMSUNG_S6E63M0
+-	select DRM_MIPI_DBI
+-	help
+-	  Say Y here if you want to be able to access the Samsung
+-	  S6E63M0 panel using SPI.
+-
+-config DRM_PANEL_SAMSUNG_S6E63M0_DSI
+-	tristate "Samsung S6E63M0 RGB DSI interface"
+-	depends on DRM_MIPI_DSI
+-	depends on DRM_PANEL_SAMSUNG_S6E63M0
+-	help
+-	  Say Y here if you want to be able to access the Samsung
+-	  S6E63M0 panel using DSI.
+-
+-config DRM_PANEL_SAMSUNG_S6E8AA0
+-	tristate "Samsung S6E8AA0 DSI video mode panel"
+-	depends on OF
+-	select DRM_MIPI_DSI
+-	select VIDEOMODE_HELPERS
+-
+-config DRM_PANEL_SAMSUNG_SOFEF00
+-	tristate "Samsung sofef00/s6e3fc2x01 OnePlus 6/6T DSI cmd mode panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-	help
+-	  Say Y or M here if you want to enable support for the Samsung AMOLED
+-	  command mode panels found in the OnePlus 6/6T smartphones.
+-
+-	  The panels are 2280x1080@60Hz and 2340x1080@60Hz respectively
+-
+-config DRM_PANEL_SEIKO_43WVF1G
+-	tristate "Seiko 43WVF1G panel"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select VIDEOMODE_HELPERS
+-	help
+-	  Say Y here if you want to enable support for the Seiko
+-	  43WVF1G controller for 800x480 LCD panels
+-
+-config DRM_PANEL_SHARP_LQ101R1SX01
+-	tristate "Sharp LQ101R1SX01 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Sharp LQ101R1SX01
+-	  TFT-LCD modules. The panel has a 2560x1600 resolution and uses
+-	  24 bit RGB per pixel. It provides a dual MIPI DSI interface to
+-	  the host and has a built-in LED backlight.
+-
+-	  To compile this driver as a module, choose M here: the module
+-	  will be called panel-sharp-lq101r1sx01.
+-
+-config DRM_PANEL_SHARP_LS037V7DW01
+-	tristate "Sharp LS037V7DW01 VGA LCD panel"
+-	depends on GPIOLIB && OF && REGULATOR
+-	help
+-	  Say Y here if you want to enable support for Sharp LS037V7DW01 VGA
+-	  (480x640) LCD panel (found on the TI SDP3430 board).
+-
+-config DRM_PANEL_SHARP_LS043T1LE01
+-	tristate "Sharp LS043T1LE01 qHD video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Sharp LS043T1LE01 qHD
+-	  (540x960) DSI panel as found on the Qualcomm APQ8074 Dragonboard
+-
+-config DRM_PANEL_SHARP_LS060T1SX01
+-	tristate "Sharp LS060T1SX01 FullHD video mode panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Sharp LS060T1SX01 6.0"
+-	  FullHD (1080x1920) DSI panel as found in Dragonboard Display Adapter
+-	  Bundle.
+-
+-config DRM_PANEL_SITRONIX_ST7701
+-	tristate "Sitronix ST7701 panel driver"
+-	depends on OF
+-	depends on SPI || DRM_MIPI_DSI
+-	select DRM_MIPI_DBI if SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Sitronix
+-	  ST7701 controller for 480X864 LCD panels with MIPI/RGB/SPI
+-	  system interfaces.
+-
+-config DRM_PANEL_SITRONIX_ST7703
+-	tristate "Sitronix ST7703 based MIPI touchscreen panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Sitronix ST7703 based
+-	  panels, souch as Rocktech JH057N00900 MIPI DSI panel as e.g. used in
+-	  the Librem 5 devkit. It has a resolution of 720x1440 pixels, a built
+-	  in backlight and touch controller.
+-	  Touch input support is provided by the goodix driver and needs to be
+-	  selected separately.
+-
+-config DRM_PANEL_SITRONIX_ST7789V
+-	tristate "Sitronix ST7789V panel"
+-	depends on OF && SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Sitronix
+-	  ST7789V controller for 240x320 LCD panels
+-
+-config DRM_PANEL_SONY_ACX565AKM
+-	tristate "Sony ACX565AKM panel"
+-	depends on GPIOLIB && OF && SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Sony ACX565AKM
+-	  800x600 3.5" panel (found on the Nokia N900).
+-
+-config DRM_PANEL_SONY_TD4353_JDI
+-	tristate "Sony TD4353 JDI panel"
+-	depends on GPIOLIB && OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Sony Tama
+-	  TD4353 JDI command mode panel as found on some Sony Xperia
+-	  XZ2 and XZ2 Compact smartphones.
+-
+-config DRM_PANEL_SONY_TULIP_TRULY_NT35521
+-	tristate "Sony Tulip Truly NT35521 panel"
+-	depends on GPIOLIB && OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Sony Tulip
+-	  NT35521 1280x720 video mode panel as found on Sony Xperia M4
+-	  Aqua phone.
+-
+-config DRM_PANEL_STARTEK_KD070FHFID015
+-	tristate "STARTEK KD070FHFID015 panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for STARTEK KD070FHFID015 DSI panel
+-	  based on RENESAS-R69429 controller. The pannel is a 7-inch TFT LCD display
+-	  with a resolution of 1024 x 600 pixels. It provides a MIPI DSI interface to
+-	  the host, a built-in LED backlight and touch controller.
+-
+-config DRM_PANEL_EDP
+-	tristate "support for simple Embedded DisplayPort panels"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	depends on PM
+-	select VIDEOMODE_HELPERS
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	select DRM_DISPLAY_DP_AUX_BUS
+-	select DRM_KMS_HELPER
+-	help
+-	  DRM panel driver for dumb eDP panels that need at most a regulator and
+-	  a GPIO to be powered up. Optionally a backlight can be attached so
+-	  that it can be automatically turned off when the panel goes into a
+-	  low power state.
+-
+-config DRM_PANEL_SIMPLE
+-	tristate "support for simple panels (other than eDP ones)"
+-	depends on OF
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	depends on PM
+-	select VIDEOMODE_HELPERS
+-	help
+-	  DRM panel driver for dumb non-eDP panels that need at most a regulator
+-	  and a GPIO to be powered up. Optionally a backlight can be attached so
+-	  that it can be automatically turned off when the panel goes into a
+-	  low power state.
+-
+-config DRM_PANEL_SYNAPTICS_R63353
+-	tristate "Synaptics R63353-based panels"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y if you want to enable support for panels based on the
+-	  Synaptics R63353 controller.
+-
+-config DRM_PANEL_TDO_TL070WSH30
+-	tristate "TDO TL070WSH30 DSI panel"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for TDO TL070WSH30 TFT-LCD
+-	  panel module. The panel has a 1024×600 resolution and uses
+-	  24 bit RGB per pixel. It provides a MIPI DSI interface to
+-	  the host, a built-in LED backlight and touch controller.
+-
+-config DRM_PANEL_TPO_TD028TTEC1
+-	tristate "Toppoly (TPO) TD028TTEC1 panel driver"
+-	depends on OF && SPI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for TPO TD028TTEC1 480x640
+-	  2.8" panel (found on the OpenMoko Neo FreeRunner and Neo 1973).
+-
+-config DRM_PANEL_TPO_TD043MTEA1
+-	tristate "Toppoly (TPO) TD043MTEA1 panel driver"
+-	depends on GPIOLIB && OF && REGULATOR && SPI
+-	help
+-	  Say Y here if you want to enable support for TPO TD043MTEA1 800x480
+-	  4.3" panel (found on the OMAP3 Pandora board).
+-
+-config DRM_PANEL_TPO_TPG110
+-	tristate "TPO TPG 800x400 panel"
+-	depends on OF && SPI && GPIOLIB
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for TPO TPG110
+-	  400CH LTPS TFT LCD Single Chip Digital Driver for up to
+-	  800x400 LCD panels.
+-
+-config DRM_PANEL_TRULY_NT35597_WQXGA
+-	tristate "Truly WQXGA"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	help
+-	  Say Y here if you want to enable support for Truly NT35597 WQXGA Dual DSI
+-	  Video Mode panel
+-
+-config DRM_PANEL_VISIONOX_R66451
+-	tristate "Visionox R66451"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_DISPLAY_DP_HELPER
+-	select DRM_DISPLAY_HELPER
+-	help
+-	  Say Y here if you want to enable support for Visionox
+-	  R66451 1080x2340 AMOLED DSI panel.
+-
+-config DRM_PANEL_VISIONOX_RM69299
+-	tristate "Visionox RM69299"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	help
+-	  Say Y here if you want to enable support for Visionox
+-	  RM69299  DSI Video Mode panel.
+-
+-config DRM_PANEL_VISIONOX_VTDR6130
+-	tristate "Visionox VTDR6130"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for Visionox
+-	  VTDR6130 1080x2400 AMOLED DSI panel.
+-
+-config DRM_PANEL_WIDECHIPS_WS2401
+-	tristate "Widechips WS2401 DPI panel driver"
+-	depends on SPI && GPIOLIB
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	select DRM_MIPI_DBI
+-	help
+-	  Say Y here if you want to enable support for the Widechips WS2401 DPI
+-	  480x800 display controller used in panels such as Samsung LMS380KF01.
+-	  This display is used in the Samsung Galaxy Ace 2 GT-I8160 (Codina).
+-
+-config DRM_PANEL_XINPENG_XPP055C272
+-	tristate "Xinpeng XPP055C272 panel driver"
+-	depends on OF
+-	depends on DRM_MIPI_DSI
+-	depends on BACKLIGHT_CLASS_DEVICE
+-	help
+-	  Say Y here if you want to enable support for the Xinpeng
+-	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+-	  system interfaces.
+-endmenu
+diff --git a/drivers/pci/pci-sysfs.c b/drivers/pci/pci-sysfs.c
+--- a/drivers/pci/pci-sysfs.c
++++ b/drivers/pci/pci-sysfs.c
+@@ -668,7 +668,7 @@
+ static DEVICE_ATTR_RO(boot_vga);
+ 
+ static ssize_t pci_read_config(struct file *filp, struct kobject *kobj,
+-			       struct bin_attribute *bin_attr, char *buf,
++			       const struct bin_attribute *bin_attr, char *buf,
+ 			       loff_t off, size_t count)
+ {
+ 	struct pci_dev *dev = to_pci_dev(kobj_to_dev(kobj));
+@@ -743,7 +743,7 @@
+ }
+ 
+ static ssize_t pci_write_config(struct file *filp, struct kobject *kobj,
+-				struct bin_attribute *bin_attr, char *buf,
++				const struct bin_attribute *bin_attr, char *buf,
+ 				loff_t off, size_t count)
+ {
+ 	struct pci_dev *dev = to_pci_dev(kobj_to_dev(kobj));
+@@ -813,19 +813,19 @@
+ }
+ static BIN_ATTR(config, 0644, pci_read_config, pci_write_config, 0);
+ 
+-static struct bin_attribute *pci_dev_config_attrs[] = {
++static const struct bin_attribute *const pci_dev_config_attrs[] = {
+ 	&bin_attr_config,
+ 	NULL,
+ };
+ 
+ static umode_t pci_dev_config_attr_is_visible(struct kobject *kobj,
+-					      struct bin_attribute *a, int n)
++					      const struct bin_attribute *a, int n)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+ 
+-	a->size = PCI_CFG_SPACE_SIZE;
++	((struct bin_attribute *)a)->size = PCI_CFG_SPACE_SIZE;
+ 	if (pdev->cfg_size > PCI_CFG_SPACE_SIZE)
+-		a->size = PCI_CFG_SPACE_EXP_SIZE;
++		((struct bin_attribute *)a)->size = PCI_CFG_SPACE_EXP_SIZE;
+ 
+ 	return a->attr.mode;
+ }
+@@ -842,7 +842,7 @@
+ static __maybe_unused loff_t
+ pci_llseek_resource(struct file *filep,
+ 		    struct kobject *kobj __always_unused,
+-		    struct bin_attribute *attr,
++		    const struct bin_attribute *attr,
+ 		    loff_t offset, int whence)
+ {
+ 	return fixed_size_llseek(filep, offset, whence, attr->size);
+@@ -862,7 +862,7 @@
+  * callback routine (pci_legacy_read).
+  */
+ static ssize_t pci_read_legacy_io(struct file *filp, struct kobject *kobj,
+-				  struct bin_attribute *bin_attr, char *buf,
++				  const struct bin_attribute *bin_attr, char *buf,
+ 				  loff_t off, size_t count)
+ {
+ 	struct pci_bus *bus = to_pci_bus(kobj_to_dev(kobj));
+@@ -887,7 +887,7 @@
+  * callback routine (pci_legacy_write).
+  */
+ static ssize_t pci_write_legacy_io(struct file *filp, struct kobject *kobj,
+-				   struct bin_attribute *bin_attr, char *buf,
++				   const struct bin_attribute *bin_attr, char *buf,
+ 				   loff_t off, size_t count)
+ {
+ 	struct pci_bus *bus = to_pci_bus(kobj_to_dev(kobj));
+@@ -911,7 +911,7 @@
+  * memory space.
+  */
+ static int pci_mmap_legacy_mem(struct file *filp, struct kobject *kobj,
+-			       struct bin_attribute *attr,
++			       const struct bin_attribute *attr,
+ 			       struct vm_area_struct *vma)
+ {
+ 	struct pci_bus *bus = to_pci_bus(kobj_to_dev(kobj));
+@@ -931,7 +931,7 @@
+  * memory space. Returns -ENOSYS if the operation isn't supported
+  */
+ static int pci_mmap_legacy_io(struct file *filp, struct kobject *kobj,
+-			      struct bin_attribute *attr,
++			      const struct bin_attribute *attr,
+ 			      struct vm_area_struct *vma)
+ {
+ 	struct pci_bus *bus = to_pci_bus(kobj_to_dev(kobj));
+@@ -1035,7 +1035,7 @@
+  *
+  * Use the regular PCI mapping routines to map a PCI resource into userspace.
+  */
+-static int pci_mmap_resource(struct kobject *kobj, struct bin_attribute *attr,
++static int pci_mmap_resource(struct kobject *kobj, const struct bin_attribute *attr,
+ 			     struct vm_area_struct *vma, int write_combine)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+@@ -1060,21 +1060,21 @@
+ }
+ 
+ static int pci_mmap_resource_uc(struct file *filp, struct kobject *kobj,
+-				struct bin_attribute *attr,
++				const struct bin_attribute *attr,
+ 				struct vm_area_struct *vma)
+ {
+ 	return pci_mmap_resource(kobj, attr, vma, 0);
+ }
+ 
+ static int pci_mmap_resource_wc(struct file *filp, struct kobject *kobj,
+-				struct bin_attribute *attr,
++				const struct bin_attribute *attr,
+ 				struct vm_area_struct *vma)
+ {
+ 	return pci_mmap_resource(kobj, attr, vma, 1);
+ }
+ 
+ static ssize_t pci_resource_io(struct file *filp, struct kobject *kobj,
+-			       struct bin_attribute *attr, char *buf,
++			       const struct bin_attribute *attr, char *buf,
+ 			       loff_t off, size_t count, bool write)
+ {
+ #ifdef CONFIG_HAS_IOPORT
+@@ -1117,14 +1117,14 @@
+ }
+ 
+ static ssize_t pci_read_resource_io(struct file *filp, struct kobject *kobj,
+-				    struct bin_attribute *attr, char *buf,
++				    const struct bin_attribute *attr, char *buf,
+ 				    loff_t off, size_t count)
+ {
+ 	return pci_resource_io(filp, kobj, attr, buf, off, count, false);
+ }
+ 
+ static ssize_t pci_write_resource_io(struct file *filp, struct kobject *kobj,
+-				     struct bin_attribute *attr, char *buf,
++				     const struct bin_attribute *attr, char *buf,
+ 				     loff_t off, size_t count)
+ {
+ 	int ret;
+@@ -1267,7 +1267,7 @@
+  * writing anything except 0 enables it
+  */
+ static ssize_t pci_write_rom(struct file *filp, struct kobject *kobj,
+-			     struct bin_attribute *bin_attr, char *buf,
++			     const struct bin_attribute *bin_attr, char *buf,
+ 			     loff_t off, size_t count)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+@@ -1293,7 +1293,7 @@
+  * device corresponding to @kobj.
+  */
+ static ssize_t pci_read_rom(struct file *filp, struct kobject *kobj,
+-			    struct bin_attribute *bin_attr, char *buf,
++			    const struct bin_attribute *bin_attr, char *buf,
+ 			    loff_t off, size_t count)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+@@ -1321,13 +1321,13 @@
+ }
+ static BIN_ATTR(rom, 0600, pci_read_rom, pci_write_rom, 0);
+ 
+-static struct bin_attribute *pci_dev_rom_attrs[] = {
++static const struct bin_attribute *const pci_dev_rom_attrs[] = {
+ 	&bin_attr_rom,
+ 	NULL,
+ };
+ 
+ static umode_t pci_dev_rom_attr_is_visible(struct kobject *kobj,
+-					   struct bin_attribute *a, int n)
++					   const struct bin_attribute *a, int n)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+ 	size_t rom_size;
+@@ -1337,7 +1337,7 @@
+ 	if (!rom_size)
+ 		return 0;
+ 
+-	a->size = rom_size;
++	((struct bin_attribute *)a)->size = rom_size;
+ 
+ 	return a->attr.mode;
+ }
+@@ -1446,7 +1446,7 @@
+ 			pci_release_resource(pdev, i);
+ 	}
+ 
+-	ret = pci_resize_resource(pdev, n, size);
++	ret = pci_resize_resource(pdev, n, size, 0);
+ 
+ 	pci_assign_unassigned_bus_resources(pdev->bus);
+ 
+diff --git a/drivers/pci/setup-res.c b/drivers/pci/setup-res.c
+--- a/drivers/pci/setup-res.c
++++ b/drivers/pci/setup-res.c
+@@ -427,7 +427,7 @@
+ }
+ EXPORT_SYMBOL(pci_release_resource);
+ 
+-int pci_resize_resource(struct pci_dev *dev, int resno, int size)
++int pci_resize_resource(struct pci_dev *dev, int resno, int size, int exclude_bars)
+ {
+ 	struct resource *res = dev->resource + resno;
+ 	struct pci_host_bridge *host;
+diff --git a/drivers/pci/vpd.c b/drivers/pci/vpd.c
+--- a/drivers/pci/vpd.c
++++ b/drivers/pci/vpd.c
+@@ -271,7 +271,7 @@
+ }
+ 
+ static ssize_t vpd_read(struct file *filp, struct kobject *kobj,
+-			struct bin_attribute *bin_attr, char *buf, loff_t off,
++			const struct bin_attribute *bin_attr, char *buf, loff_t off,
+ 			size_t count)
+ {
+ 	struct pci_dev *dev = to_pci_dev(kobj_to_dev(kobj));
+@@ -295,7 +295,7 @@
+ }
+ 
+ static ssize_t vpd_write(struct file *filp, struct kobject *kobj,
+-			 struct bin_attribute *bin_attr, char *buf, loff_t off,
++			 const struct bin_attribute *bin_attr, char *buf, loff_t off,
+ 			 size_t count)
+ {
+ 	struct pci_dev *dev = to_pci_dev(kobj_to_dev(kobj));
+@@ -319,13 +319,13 @@
+ }
+ static BIN_ATTR(vpd, 0600, vpd_read, vpd_write, 0);
+ 
+-static struct bin_attribute *vpd_attrs[] = {
++static const struct bin_attribute *const vpd_attrs[] = {
+ 	&bin_attr_vpd,
+ 	NULL,
+ };
+ 
+ static umode_t vpd_attr_is_visible(struct kobject *kobj,
+-				   struct bin_attribute *a, int n)
++				   const struct bin_attribute *a, int n)
+ {
+ 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+ 
+diff --git a/drivers/video/Kconfig b/drivers/video/Kconfig
+--- a/drivers/video/Kconfig
++++ b/drivers/video/Kconfig
+@@ -37,6 +37,7 @@
+ 
+ source "drivers/gpu/vga/Kconfig"
+ 
++source "drivers/gpu/Kconfig"
+ source "drivers/gpu/host1x/Kconfig"
+ source "drivers/gpu/ipu-v3/Kconfig"
+ 
+diff --git a/fs/sysfs/file.c b/fs/sysfs/file.c
+--- a/fs/sysfs/file.c
++++ b/fs/sysfs/file.c
+@@ -805,7 +805,7 @@
+  * Returns number of bytes written to @buf.
+  */
+ ssize_t sysfs_bin_attr_simple_read(struct file *file, struct kobject *kobj,
+-				   struct bin_attribute *attr, char *buf,
++				   const struct bin_attribute *attr, char *buf,
+ 				   loff_t off, size_t count)
+ {
+ 	memcpy(buf, attr->private + off, count);
+diff --git a/fs/sysfs/group.c b/fs/sysfs/group.c
+--- a/fs/sysfs/group.c
++++ b/fs/sysfs/group.c
+@@ -21,7 +21,7 @@
+ 			 const struct attribute_group *grp)
+ {
+ 	struct attribute *const *attr;
+-	struct bin_attribute *const *bin_attr;
++	const struct bin_attribute *const *bin_attr;
+ 
+ 	if (grp->attrs)
+ 		for (attr = grp->attrs; *attr; attr++)
+@@ -47,7 +47,7 @@
+ 			const struct attribute_group *grp, int update)
+ {
+ 	struct attribute *const *attr;
+-	struct bin_attribute *const *bin_attr;
++	const struct bin_attribute *const *bin_attr;
+ 	int error = 0, i;
+ 
+ 	if (grp->attrs) {
+@@ -518,7 +518,7 @@
+ 	}
+ 
+ 	if (grp->bin_attrs) {
+-		struct bin_attribute *const *bin_attr;
++		const struct bin_attribute *const *bin_attr;
+ 
+ 		for (bin_attr = grp->bin_attrs; *bin_attr; bin_attr++) {
+ 			kn = kernfs_find_and_get(grp_kn, (*bin_attr)->attr.name);
+diff --git a/include/linux/compiler.h b/include/linux/compiler.h
+--- a/include/linux/compiler.h
++++ b/include/linux/compiler.h
+@@ -316,4 +316,9 @@
+ 
+ #include <asm/rwonce.h>
+ 
++/* drm73 backport: begin const_true */
++#ifndef const_true
++#define const_true(x) __builtin_choose_expr(__is_constexpr(x), x, false)
++#endif
++/* drm73 backport: end const_true */
+ #endif /* __LINUX_COMPILER_H */
+diff --git a/include/linux/dma-mapping.h b/include/linux/dma-mapping.h
+--- a/include/linux/dma-mapping.h
++++ b/include/linux/dma-mapping.h
+@@ -639,4 +639,67 @@
+ #define dma_unmap_len_set(PTR, LEN_NAME, VAL)    do { } while (0)
+ #endif
+ 
++/* drm73 backport: begin dma_phys_iova */
++#define DMA_ATTR_MMIO		(1UL << 10)
++
++static inline dma_addr_t dma_map_phys(struct device *dev, phys_addr_t phys, size_t size,
++				      enum dma_data_direction dir, unsigned long attrs)
++{
++	if (attrs & DMA_ATTR_MMIO)
++		return dma_map_resource(dev, phys, size, dir, attrs & ~DMA_ATTR_MMIO);
++	return dma_map_page_attrs(dev, pfn_to_page(PHYS_PFN(phys)), offset_in_page(phys),
++				  size, dir, attrs);
++}
++static inline void dma_unmap_phys(struct device *dev, dma_addr_t addr, size_t size,
++				  enum dma_data_direction dir, unsigned long attrs)
++{
++	if (attrs & DMA_ATTR_MMIO)
++		dma_unmap_resource(dev, addr, size, dir, attrs & ~DMA_ATTR_MMIO);
++	else
++		dma_unmap_page_attrs(dev, addr, size, dir, attrs);
++}
++
++struct dma_iova_state {
++	dma_addr_t addr;
++	u64 __size;
++};
++static inline size_t dma_iova_size(struct dma_iova_state *state)
++{
++	return (size_t)(state->__size & ~(1ULL << 63));
++}
++static inline bool dma_use_iova(struct dma_iova_state *state)
++{
++	return false;
++}
++static inline bool dma_iova_try_alloc(struct device *dev,
++		struct dma_iova_state *state, phys_addr_t phys, size_t size)
++{
++	return false;
++}
++static inline void dma_iova_free(struct device *dev,
++		struct dma_iova_state *state)
++{
++}
++static inline void dma_iova_destroy(struct device *dev,
++		struct dma_iova_state *state, size_t mapped_len,
++		enum dma_data_direction dir, unsigned long attrs)
++{
++}
++static inline int dma_iova_sync(struct device *dev,
++		struct dma_iova_state *state, size_t offset, size_t size)
++{
++	return -EOPNOTSUPP;
++}
++static inline int dma_iova_link(struct device *dev,
++		struct dma_iova_state *state, phys_addr_t phys, size_t offset,
++		size_t size, enum dma_data_direction dir, unsigned long attrs)
++{
++	return -EOPNOTSUPP;
++}
++static inline void dma_iova_unlink(struct device *dev,
++		struct dma_iova_state *state, size_t offset, size_t size,
++		enum dma_data_direction dir, unsigned long attrs)
++{
++}
++/* drm73 backport: end dma_phys_iova */
+ #endif /* _LINUX_DMA_MAPPING_H */
+diff --git a/include/linux/folio_batch.h b/include/linux/folio_batch.h
+--- a/include/linux/folio_batch.h
++++ b/include/linux/folio_batch.h
+@@ -1,105 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+-/*
+- * include/linux/folio_batch.h
+- *
+- * In many places it is efficient to batch an operation up against multiple
+- * folios.  A folio_batch is a container which is used for that.
+- */
+-
++/* drm73 backport: 7.x renamed linux/pagevec.h to linux/folio_batch.h */
+ #ifndef _LINUX_FOLIO_BATCH_H
+ #define _LINUX_FOLIO_BATCH_H
+-
+-#include <linux/types.h>
+-
+-/* 31 pointers + header align the folio_batch structure to a power of two */
+-#define FOLIO_BATCH_SIZE	31
+-
+-struct folio;
+-
+-/**
+- * struct folio_batch - A collection of folios.
+- *
+- * The folio_batch is used to amortise the cost of retrieving and
+- * operating on a set of folios.  The order of folios in the batch may be
+- * significant (eg delete_from_page_cache_batch()).  Some users of the
+- * folio_batch store "exceptional" entries in it which can be removed
+- * by calling folio_batch_remove_exceptionals().
+- */
+-struct folio_batch {
+-	unsigned char nr;
+-	unsigned char i;
+-	bool percpu_pvec_drained;
+-	struct folio *folios[FOLIO_BATCH_SIZE];
+-};
+-
+-/**
+- * folio_batch_init() - Initialise a batch of folios
+- * @fbatch: The folio batch.
+- *
+- * A freshly initialised folio_batch contains zero folios.
+- */
+-static inline void folio_batch_init(struct folio_batch *fbatch)
+-{
+-	fbatch->nr = 0;
+-	fbatch->i = 0;
+-	fbatch->percpu_pvec_drained = false;
+-}
+-
+-static inline void folio_batch_reinit(struct folio_batch *fbatch)
+-{
+-	fbatch->nr = 0;
+-	fbatch->i = 0;
+-}
+-
+-static inline unsigned int folio_batch_count(const struct folio_batch *fbatch)
+-{
+-	return fbatch->nr;
+-}
+-
+-static inline unsigned int folio_batch_space(const struct folio_batch *fbatch)
+-{
+-	return FOLIO_BATCH_SIZE - fbatch->nr;
+-}
+-
+-/**
+- * folio_batch_add() - Add a folio to a batch.
+- * @fbatch: The folio batch.
+- * @folio: The folio to add.
+- *
+- * The folio is added to the end of the batch.
+- * The batch must have previously been initialised using folio_batch_init().
+- *
+- * Return: The number of slots still available.
+- */
+-static inline unsigned folio_batch_add(struct folio_batch *fbatch,
+-		struct folio *folio)
+-{
+-	fbatch->folios[fbatch->nr++] = folio;
+-	return folio_batch_space(fbatch);
+-}
+-
+-/**
+- * folio_batch_next - Return the next folio to process.
+- * @fbatch: The folio batch being processed.
+- *
+- * Use this function to implement a queue of folios.
+- *
+- * Return: The next folio in the queue, or NULL if the queue is empty.
+- */
+-static inline struct folio *folio_batch_next(struct folio_batch *fbatch)
+-{
+-	if (fbatch->i == fbatch->nr)
+-		return NULL;
+-	return fbatch->folios[fbatch->i++];
+-}
+-
+-void __folio_batch_release(struct folio_batch *fbatch);
+-
+-static inline void folio_batch_release(struct folio_batch *fbatch)
+-{
+-	if (folio_batch_count(fbatch))
+-		__folio_batch_release(fbatch);
+-}
+-
+-void folio_batch_remove_exceptionals(struct folio_batch *fbatch);
+-#endif /* _LINUX_FOLIO_BATCH_H */
++#include <linux/pagevec.h>
++#endif
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -1029,8 +1029,20 @@
+  * @f_ra: file's readahead state
+  * @f_freeptr: Pointer used by SLAB_TYPESAFE_BY_RCU file cache (don't touch.)
+  */
++/* drm73 backport: begin file_ref_t */
++typedef struct {
++	atomic_long_t refcnt;
++} file_ref_t;
++static inline __must_check bool file_ref_get(file_ref_t *ref)
++{
++	return atomic_long_inc_not_zero(&ref->refcnt);
++}
++/* drm73 backport: end file_ref_t */
+ struct file {
+-	atomic_long_t			f_count;
++	union {
++		atomic_long_t		f_count;
++		file_ref_t			f_ref;	/* drm73 backport */
++	};
+ 	spinlock_t			f_lock;
+ 	fmode_t				f_mode;
+ 	const struct file_operations	*f_op;
+diff --git a/include/linux/gfp.h b/include/linux/gfp.h
+--- a/include/linux/gfp.h
++++ b/include/linux/gfp.h
+@@ -469,4 +469,10 @@
+ /* This should be paired with folio_put() rather than free_contig_range(). */
+ #define folio_alloc_gigantic(...) alloc_hooks(folio_alloc_gigantic_noprof(__VA_ARGS__))
+ 
++/* drm73 backport: begin default_gfp */
++#ifndef default_gfp
++#define __default_gfp(a, b, ...) b
++#define default_gfp(...) __default_gfp(, ##__VA_ARGS__, GFP_KERNEL)
++#endif
++/* drm73 backport: end default_gfp */
+ #endif /* __LINUX_GFP_H */
+diff --git a/include/linux/highmem-internal.h b/include/linux/highmem-internal.h
+--- a/include/linux/highmem-internal.h
++++ b/include/linux/highmem-internal.h
+@@ -282,4 +282,13 @@
+ 	__kunmap_local(__addr);					\
+ } while (0)
+ 
+-#endif
++/* drm73 backport: begin kmap_try_from_panic */
++static inline void *kmap_local_page_try_from_panic(const struct page *page)
++{
++	if (!PageHighMem(page))
++		return page_address(page);
++	/* If the page is in HighMem, it's not safe to kmap it.*/
++	return NULL;
++}
++/* drm73 backport: end kmap_try_from_panic */
++#endif
+diff --git a/include/linux/hrtimer.h b/include/linux/hrtimer.h
+--- a/include/linux/hrtimer.h
++++ b/include/linux/hrtimer.h
+@@ -385,4 +385,13 @@
+ #define hrtimers_cpu_dying	NULL
+ #endif
+ 
+-#endif
++/* drm73 backport: begin hrtimer_setup */
++static inline void hrtimer_setup(struct hrtimer *timer,
++				 enum hrtimer_restart (*function)(struct hrtimer *),
++				 clockid_t clock_id, enum hrtimer_mode mode)
++{
++	hrtimer_init(timer, clock_id, mode);
++	timer->function = function;
++}
++/* drm73 backport: end hrtimer_setup */
++#endif
+diff --git a/include/linux/init.h b/include/linux/init.h
+--- a/include/linux/init.h
++++ b/include/linux/init.h
+@@ -347,6 +347,21 @@
+  * Force the alignment so the compiler doesn't space elements of the
+  * obs_kernel_param "array" too far apart in .init.setup.
+  */
++#if defined(__MACH__)
++/* macOS/Mach-O: __section() is neutralized by the compat header, so the
++ * obs_kernel_param entries would scatter into .data and every boot option
++ * handled by __setup/early_param (mem=, loglevel=, noirqdebug, ...) would be
++ * ignored. Place them in one real Mach-O section; the Darwin boot glue
++ * brackets it with section$start$/$end$__DATA$__ksetup as __setup_start/end.
++ * Order is irrelevant: options are matched by name. */
++#define __setup_param(str, unique_id, fn, early)			\
++	static const char __setup_str_##unique_id[] __initconst		\
++		__aligned(1) = str; 					\
++	static struct obs_kernel_param __setup_##unique_id		\
++		__used __attribute__((__section__("__DATA,__ksetup")))	\
++		__aligned(__alignof__(struct obs_kernel_param))		\
++		= { __setup_str_##unique_id, fn, early }
++#else
+ #define __setup_param(str, unique_id, fn, early)			\
+ 	static const char __setup_str_##unique_id[] __initconst		\
+ 		__aligned(1) = str; 					\
+@@ -354,6 +369,7 @@
+ 		__used __section(".init.setup")				\
+ 		__aligned(__alignof__(struct obs_kernel_param))		\
+ 		= { __setup_str_##unique_id, fn, early }
++#endif
+ 
+ /*
+  * NOTE: __setup functions return values:
+diff --git a/include/linux/jiffies.h b/include/linux/jiffies.h
+--- a/include/linux/jiffies.h
++++ b/include/linux/jiffies.h
+@@ -598,4 +598,9 @@
+ 
+ #define TIMESTAMP_SIZE	30
+ 
+-#endif
++/* drm73 backport: begin secs_to_jiffies */
++#ifndef secs_to_jiffies
++#define secs_to_jiffies(_secs) (unsigned long)((_secs) * HZ)
++#endif
++/* drm73 backport: end secs_to_jiffies */
++#endif
+diff --git a/include/linux/kernel.h b/include/linux/kernel.h
+--- a/include/linux/kernel.h
++++ b/include/linux/kernel.h
+@@ -402,4 +402,7 @@
+ 	 /* OTHER_WRITABLE?  Generally considered a bad idea. */		\
+ 	 BUILD_BUG_ON_ZERO((perms) & 2) +					\
+ 	 (perms))
++/* drm73 backport: begin util_macros */
++#include <linux/util_macros.h>
++/* drm73 backport: end util_macros */
+ #endif
+diff --git a/include/linux/kthread.h b/include/linux/kthread.h
+--- a/include/linux/kthread.h
++++ b/include/linux/kthread.h
+@@ -224,4 +224,9 @@
+ #else
+ static inline void kthread_associate_blkcg(struct cgroup_subsys_state *css) { }
+ #endif
++/* drm73 backport: begin kthread_run_worker */
++/* 6.12 kthread_create_worker() already wakes the worker it creates. */
++#define kthread_run_worker(flags, namefmt, ...) \
++	kthread_create_worker(flags, namefmt, ## __VA_ARGS__)
++/* drm73 backport: end kthread_run_worker */
+ #endif /* _LINUX_KTHREAD_H */
+diff --git a/include/linux/ktime.h b/include/linux/ktime.h
+--- a/include/linux/ktime.h
++++ b/include/linux/ktime.h
+@@ -229,4 +229,10 @@
+ 
+ # include <linux/timekeeping.h>
+ 
++/* drm73 backport: begin us_to_ktime */
++static inline ktime_t us_to_ktime(u64 us)
++{
++	return us * NSEC_PER_USEC;
++}
++/* drm73 backport: end us_to_ktime */
+ #endif
+diff --git a/include/linux/list.h b/include/linux/list.h
+--- a/include/linux/list.h
++++ b/include/linux/list.h
+@@ -1210,4 +1210,13 @@
+ 	return count;
+ }
+ 
++/* drm73 backport: begin list_last_entry_or_null */
++#ifndef list_last_entry_or_null
++#define list_last_entry_or_null(ptr, type, member) ({ \
++	struct list_head *head__ = (ptr); \
++	struct list_head *pos__ = READ_ONCE(head__->prev); \
++	pos__ != head__ ? list_entry(pos__, type, member) : NULL; \
++})
+ #endif
++/* drm73 backport: end list_last_entry_or_null */
++#endif
+diff --git a/include/linux/list_lru.h b/include/linux/list_lru.h
+--- a/include/linux/list_lru.h
++++ b/include/linux/list_lru.h
+@@ -252,4 +252,36 @@
+ 	}
+ 	return isolated;
+ }
++/* drm73 backport: begin walk_cb73 */
++typedef enum lru_status (*list_lru_walk_cb73)(struct list_head *item,
++		struct list_lru_one *list, void *cb_arg);
++struct list_lru_walk73 {
++	list_lru_walk_cb73 isolate;
++	void *cb_arg;
++};
++enum lru_status list_lru_walk73_trampoline(struct list_head *item, struct list_lru_one *list,
++					   spinlock_t *lock, void *cb_arg);
++static inline unsigned long list_lru_walk_node73(struct list_lru *lru, int nid,
++		list_lru_walk_cb73 isolate, void *cb_arg, unsigned long *nr_to_walk)
++{
++	struct list_lru_walk73 walk = { isolate, cb_arg };
++
++	return list_lru_walk_node(lru, nid, list_lru_walk73_trampoline, &walk, nr_to_walk);
++}
++static inline unsigned long list_lru_walk73(struct list_lru *lru, list_lru_walk_cb73 isolate,
++		void *cb_arg, unsigned long nr_to_walk)
++{
++	struct list_lru_walk73 walk = { isolate, cb_arg };
++
++	return list_lru_walk(lru, list_lru_walk73_trampoline, &walk, nr_to_walk);
++}
++#define list_lru_walk_node(lru, nid, isolate, cb_arg, nr_to_walk)			\
++	_Generic((isolate),								\
++		 list_lru_walk_cb73: list_lru_walk_node73,				\
++		 default: (list_lru_walk_node))(lru, nid, isolate, cb_arg, nr_to_walk)
++#define list_lru_walk(lru, isolate, cb_arg, nr_to_walk)					\
++	_Generic((isolate),								\
++		 list_lru_walk_cb73: list_lru_walk73,					\
++		 default: (list_lru_walk))(lru, isolate, cb_arg, nr_to_walk)
++/* drm73 backport: end walk_cb73 */
+ #endif /* _LRU_LIST_H */
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -2043,7 +2043,7 @@
+  *
+  * Return: A positive power of two.
+  */
+-static inline long folio_nr_pages(const struct folio *folio)
++static inline unsigned long folio_nr_pages(const struct folio *folio)
+ {
+ 	if (!folio_test_large(folio))
+ 		return 1;
+@@ -4220,4 +4220,20 @@
+ }
+ #endif /* CONFIG_MEM_ALLOC_PROFILING */
+ 
++/* drm73 backport: begin vma_helpers */
++/* 7.x VMA helpers expressed with the 6.12 vm_flags word. */
++static_assert(VM_NORESERVE == 1UL << VMA_NORESERVE_BIT);
++static inline bool vma_is_cow_mapping(const struct vm_area_struct *vma)
++{
++	return is_cow_mapping(vma->vm_flags);
++}
++static inline pgoff_t vma_end_pgoff(const struct vm_area_struct *vma)
++{
++	return vma->vm_pgoff + ((vma->vm_end - vma->vm_start) >> PAGE_SHIFT);
++}
++static inline pgprot_t vma_get_page_prot(const struct vm_area_struct *vma)
++{
++	return vm_get_page_prot(vma->vm_flags);
++}
++/* drm73 backport: end vma_helpers */
+ #endif /* _LINUX_MM_H */
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1499,4 +1499,14 @@
+ 	/* See also internal only FOLL flags in mm/internal.h */
+ };
+ 
++/* drm73 backport: begin vma_flags_t */
++/* 7.x describes VMA flags as a bitmap type built from bit numbers; here it is the 6.12 flags word. */
++typedef unsigned long vma_flags_t;
++#define EMPTY_VMA_FLAGS ((vma_flags_t)0)
++#define VMA_NORESERVE_BIT 21	/* VM_NORESERVE */
++#define __mk_vma_flag(bit) ((bit) < 0 ? 0UL : 1UL << (bit))
++#define __mk_vma_flags(a, b, c, d, ...) \
++	((vma_flags_t)(__mk_vma_flag(a) | __mk_vma_flag(b) | __mk_vma_flag(c) | __mk_vma_flag(d)))
++#define mk_vma_flags(...) __mk_vma_flags(__VA_ARGS__, -1, -1, -1)
++/* drm73 backport: end vma_flags_t */
+ #endif /* _LINUX_MM_TYPES_H */
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -220,6 +220,10 @@
+ 	PGDEMOTE_KSWAPD,
+ 	PGDEMOTE_DIRECT,
+ 	PGDEMOTE_KHUGEPAGED,
++/* drm73 backport: begin nr_gpu */
++	NR_GPU_ACTIVE,	/* Pages assigned to GPU objects */
++	NR_GPU_RECLAIM,	/* Pages in shrinkable GPU pools */
++/* drm73 backport: end nr_gpu */
+ 	NR_VM_NODE_STAT_ITEMS
+ };
+ 
+diff --git a/include/linux/overflow.h b/include/linux/overflow.h
+--- a/include/linux/overflow.h
++++ b/include/linux/overflow.h
+@@ -440,4 +440,32 @@
+ #define DEFINE_FLEX(TYPE, NAME, MEMBER, COUNTER, COUNT)	\
+ 	_DEFINE_FLEX(TYPE, NAME, MEMBER, COUNT, = { .obj.COUNTER = COUNT, })
+ 
++/* drm73 backport: begin overflow */
++#ifndef range_overflows
++#define range_overflows(start, size, max) ({ \
++	typeof(start) start__ = (start); \
++	typeof(size) size__ = (size); \
++	typeof(max) max__ = (max); \
++	(void)(&start__ == &size__); \
++	(void)(&start__ == &max__); \
++	start__ >= max__ || size__ > max__ - start__; \
++})
++#define range_overflows_t(type, start, size, max) \
++	range_overflows((type)(start), (type)(size), (type)(max))
++#define range_end_overflows(start, size, max) ({ \
++	typeof(start) start__ = (start); \
++	typeof(size) size__ = (size); \
++	typeof(max) max__ = (max); \
++	(void)(&start__ == &size__); \
++	(void)(&start__ == &max__); \
++	start__ > max__ || size__ > max__ - start__; \
++})
++#define range_end_overflows_t(type, start, size, max) \
++	range_end_overflows((type)(start), (type)(size), (type)(max))
++#endif
++/* Without __builtin_counted_by_ref() the counter is left to the caller, as upstream does. */
++#ifndef __set_flex_counter
++#define __set_flex_counter(FAM, COUNT) ((void)(COUNT))
++#endif
++/* drm73 backport: end overflow */
+ #endif /* __LINUX_OVERFLOW_H */
+diff --git a/include/linux/pci-p2pdma.h b/include/linux/pci-p2pdma.h
+--- a/include/linux/pci-p2pdma.h
++++ b/include/linux/pci-p2pdma.h
+@@ -104,4 +104,22 @@
+ 	return pci_p2pmem_find_many(&client, 1);
+ }
+ 
++/* drm73 backport: begin p2pdma_provider */
++#include <linux/dma-map-ops.h>
++struct p2pdma_provider {
++	struct device *owner;
++	u64 bus_offset;
++};
++/* 6.12 has no provider-based P2PDMA; exporters asking for it are told it is unsupported. */
++static inline enum pci_p2pdma_map_type
++pci_p2pdma_map_type(struct p2pdma_provider *provider, struct device *dev)
++{
++	return PCI_P2PDMA_MAP_NOT_SUPPORTED;
++}
++static inline dma_addr_t
++pci_p2pdma_bus_addr_map(struct p2pdma_provider *provider, phys_addr_t paddr)
++{
++	return paddr + provider->bus_offset;
++}
++/* drm73 backport: end p2pdma_provider */
+ #endif /* _LINUX_PCI_P2P_H */
+diff --git a/include/linux/pci.h b/include/linux/pci.h
+--- a/include/linux/pci.h
++++ b/include/linux/pci.h
+@@ -1394,7 +1394,8 @@
+ }
+ 
+ u32 pci_rebar_get_possible_sizes(struct pci_dev *pdev, int bar);
+-int __must_check pci_resize_resource(struct pci_dev *dev, int i, int size);
++int __must_check pci_resize_resource(struct pci_dev *dev, int i, int size,
++				     int exclude_bars); /* 6.12.107 signature */
+ int pci_select_bars(struct pci_dev *dev, unsigned long flags);
+ bool pci_device_is_present(struct pci_dev *pdev);
+ void pci_ignore_hotplug(struct pci_dev *dev);
+@@ -2710,4 +2711,14 @@
+ 	WARN_ONCE(condition, "%s %s: " fmt, \
+ 		  dev_driver_string(&(pdev)->dev), pci_name(pdev), ##arg)
+ 
++/* drm73 backport: begin pci_rebar_get_max_size */
++static inline int pci_rebar_get_max_size(struct pci_dev *pdev, int bar)
++{
++	u32 sizes = pci_rebar_get_possible_sizes(pdev, bar);
++
++	if (!sizes)
++		return -ENOTSUPP;
++	return __fls(sizes);
++}
++/* drm73 backport: end pci_rebar_get_max_size */
+ #endif /* LINUX_PCI_H */
+diff --git a/include/linux/percpu_counter.h b/include/linux/percpu_counter.h
+--- a/include/linux/percpu_counter.h
++++ b/include/linux/percpu_counter.h
+@@ -134,6 +134,11 @@
+ 
+ struct percpu_counter {
+ 	s64 count;
++#ifdef CONFIG_LKL
++	/* The UP LKL implementation has no per-CPU backing. Keep the member
++	 * available to modules that inspect it before optional MM accounting. */
++	void *counters;
++#endif
+ };
+ 
+ static inline int percpu_counter_init_many(struct percpu_counter *fbc,
+@@ -144,6 +149,10 @@
+ 
+ 	for (i = 0; i < nr_counters; i++)
+ 		fbc[i].count = amount;
++#ifdef CONFIG_LKL
++	for (i = 0; i < nr_counters; i++)
++		fbc[i].counters = NULL;
++#endif
+ 
+ 	return 0;
+ }
+diff --git a/include/linux/ratelimit.h b/include/linux/ratelimit.h
+--- a/include/linux/ratelimit.h
++++ b/include/linux/ratelimit.h
+@@ -76,4 +76,17 @@
+ 
+ #endif
+ 
++/* drm73 backport: begin ratelimit_reset_interval */
++static inline void ratelimit_state_reset_interval(struct ratelimit_state *rs, int interval_init)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&rs->lock, flags);
++	rs->interval = interval_init;
++	rs->begin = 0;
++	rs->printed = 0;
++	rs->missed = 0;
++	raw_spin_unlock_irqrestore(&rs->lock, flags);
++}
++/* drm73 backport: end ratelimit_reset_interval */
+ #endif /* _LINUX_RATELIMIT_H */
+diff --git a/include/linux/sched/mm.h b/include/linux/sched/mm.h
+--- a/include/linux/sched/mm.h
++++ b/include/linux/sched/mm.h
+@@ -562,4 +562,15 @@
+ }
+ #endif
+ 
++/* drm73 backport: begin mm_get_unmapped_area5 */
++static inline unsigned long __mm_get_unmapped_area5(struct file *filp, unsigned long addr,
++		unsigned long len, unsigned long pgoff, unsigned long flags)
++{
++	return mm_get_unmapped_area(current->mm, filp, addr, len, pgoff, flags);
++}
++#define __mm_get_unmapped_area_pick(_1, _2, _3, _4, _5, _6, NAME, ...) NAME
++#define mm_get_unmapped_area(...) \
++	__mm_get_unmapped_area_pick(__VA_ARGS__, mm_get_unmapped_area, \
++				    __mm_get_unmapped_area5)(__VA_ARGS__)
++/* drm73 backport: end mm_get_unmapped_area5 */
+ #endif /* _LINUX_SCHED_MM_H */
+diff --git a/include/linux/shmem_fs.h b/include/linux/shmem_fs.h
+--- a/include/linux/shmem_fs.h
++++ b/include/linux/shmem_fs.h
+@@ -212,4 +212,7 @@
+ extern struct quota_format_type shmem_quota_format;
+ #endif /* CONFIG_TMPFS_QUOTA */
+ 
+-#endif
++/* drm73 backport: begin shmem_write_folio */
++int shmem_write_folio(struct folio *folio);
++/* drm73 backport: end shmem_write_folio */
++#endif
+diff --git a/include/linux/slab.h b/include/linux/slab.h
+--- a/include/linux/slab.h
++++ b/include/linux/slab.h
+@@ -1077,4 +1077,46 @@
+ 
+ void __init kmem_cache_init_late(void);
+ 
++/* drm73 backport: begin alloc_obj */
++#ifndef kmalloc_obj
++#define __alloc_objs(KMALLOC, GFP, TYPE, COUNT)				\
++({									\
++	const size_t __obj_size = size_mul(sizeof(TYPE), COUNT);	\
++	(TYPE *)KMALLOC(__obj_size, GFP);				\
++})
++#define __alloc_flex(KMALLOC, GFP, TYPE, FAM, COUNT)			\
++({									\
++	const size_t __count = (COUNT);					\
++	const size_t __obj_size = struct_size_t(TYPE, FAM, __count);	\
++	TYPE *__obj_ptr = KMALLOC(__obj_size, GFP);			\
++	if (__obj_ptr)							\
++		__set_flex_counter(__obj_ptr->FAM, __count);		\
++	__obj_ptr;							\
++})
++#define kmalloc_obj(VAR_OR_TYPE, ...) \
++	__alloc_objs(kmalloc, default_gfp(__VA_ARGS__), typeof(VAR_OR_TYPE), 1)
++#define kmalloc_objs(VAR_OR_TYPE, COUNT, ...) \
++	__alloc_objs(kmalloc, default_gfp(__VA_ARGS__), typeof(VAR_OR_TYPE), COUNT)
++#define kmalloc_flex(VAR_OR_TYPE, FAM, COUNT, ...) \
++	__alloc_flex(kmalloc, default_gfp(__VA_ARGS__), typeof(VAR_OR_TYPE), FAM, COUNT)
++#define kzalloc_obj(P, ...) \
++	__alloc_objs(kzalloc, default_gfp(__VA_ARGS__), typeof(P), 1)
++#define kzalloc_objs(P, COUNT, ...) \
++	__alloc_objs(kzalloc, default_gfp(__VA_ARGS__), typeof(P), COUNT)
++#define kzalloc_flex(P, FAM, COUNT, ...) \
++	__alloc_flex(kzalloc, default_gfp(__VA_ARGS__), typeof(P), FAM, COUNT)
++#define kvmalloc_obj(P, ...) \
++	__alloc_objs(kvmalloc, default_gfp(__VA_ARGS__), typeof(P), 1)
++#define kvmalloc_objs(P, COUNT, ...) \
++	__alloc_objs(kvmalloc, default_gfp(__VA_ARGS__), typeof(P), COUNT)
++#define kvmalloc_flex(P, FAM, COUNT, ...) \
++	__alloc_flex(kvmalloc, default_gfp(__VA_ARGS__), typeof(P), FAM, COUNT)
++#define kvzalloc_obj(P, ...) \
++	__alloc_objs(kvzalloc, default_gfp(__VA_ARGS__), typeof(P), 1)
++#define kvzalloc_objs(P, COUNT, ...) \
++	__alloc_objs(kvzalloc, default_gfp(__VA_ARGS__), typeof(P), COUNT)
++#define kvzalloc_flex(P, FAM, COUNT, ...) \
++	__alloc_flex(kvzalloc, default_gfp(__VA_ARGS__), typeof(P), FAM, COUNT)
++#endif
++/* drm73 backport: end alloc_obj */
+ #endif	/* _LINUX_SLAB_H */
+diff --git a/include/linux/suspend.h b/include/linux/suspend.h
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -582,4 +582,8 @@
+ void dpm_save_failed_dev(const char *name);
+ void dpm_save_failed_step(enum suspend_stat_step step);
+ 
++/* drm73 backport: begin hibernate_state */
++static inline bool pm_hibernation_mode_is_suspend(void) { return false; }
++static inline bool pm_hibernate_is_recovering(void) { return false; }
++/* drm73 backport: end hibernate_state */
+ #endif /* _LINUX_SUSPEND_H */
+diff --git a/include/linux/sysfs.h b/include/linux/sysfs.h
+--- a/include/linux/sysfs.h
++++ b/include/linux/sysfs.h
+@@ -96,9 +96,9 @@
+ 	umode_t			(*is_visible)(struct kobject *,
+ 					      struct attribute *, int);
+ 	umode_t			(*is_bin_visible)(struct kobject *,
+-						  struct bin_attribute *, int);
++						  const struct bin_attribute *, int);
+ 	struct attribute	**attrs;
+-	struct bin_attribute	**bin_attrs;
++	const struct bin_attribute	*const *bin_attrs;
+ };
+ 
+ #define SYSFS_PREALLOC		010000
+@@ -193,7 +193,7 @@
+  */
+ #define DEFINE_SYSFS_BIN_GROUP_VISIBLE(name)                             \
+ 	static inline umode_t sysfs_group_visible_##name(                \
+-		struct kobject *kobj, struct bin_attribute *attr, int n) \
++		struct kobject *kobj, const struct bin_attribute *attr, int n) \
+ 	{                                                                \
+ 		if (n == 0 && !name##_group_visible(kobj))               \
+ 			return SYSFS_GROUP_INVISIBLE;                    \
+@@ -202,7 +202,7 @@
+ 
+ #define DEFINE_SIMPLE_SYSFS_BIN_GROUP_VISIBLE(name)                   \
+ 	static inline umode_t sysfs_group_visible_##name(             \
+-		struct kobject *kobj, struct bin_attribute *a, int n) \
++		struct kobject *kobj, const struct bin_attribute *a, int n) \
+ 	{                                                             \
+ 		if (n == 0 && !name##_group_visible(kobj))            \
+ 			return SYSFS_GROUP_INVISIBLE;                 \
+@@ -295,13 +295,13 @@
+ 	size_t			size;
+ 	void			*private;
+ 	struct address_space *(*f_mapping)(void);
+-	ssize_t (*read)(struct file *, struct kobject *, struct bin_attribute *,
++	ssize_t (*read)(struct file *, struct kobject *, const struct bin_attribute *,
+ 			char *, loff_t, size_t);
+-	ssize_t (*write)(struct file *, struct kobject *, struct bin_attribute *,
++	ssize_t (*write)(struct file *, struct kobject *, const struct bin_attribute *,
+ 			 char *, loff_t, size_t);
+-	loff_t (*llseek)(struct file *, struct kobject *, struct bin_attribute *,
++	loff_t (*llseek)(struct file *, struct kobject *, const struct bin_attribute *,
+ 			 loff_t, int);
+-	int (*mmap)(struct file *, struct kobject *, struct bin_attribute *attr,
++	int (*mmap)(struct file *, struct kobject *, const struct bin_attribute *attr,
+ 		    struct vm_area_struct *vma);
+ };
+ 
+@@ -490,7 +490,7 @@
+ int sysfs_emit_at(char *buf, int at, const char *fmt, ...);
+ 
+ ssize_t sysfs_bin_attr_simple_read(struct file *file, struct kobject *kobj,
+-				   struct bin_attribute *attr, char *buf,
++				   const struct bin_attribute *attr, char *buf,
+ 				   loff_t off, size_t count);
+ 
+ #else /* CONFIG_SYSFS */
+@@ -753,7 +753,7 @@
+ 
+ static inline ssize_t sysfs_bin_attr_simple_read(struct file *file,
+ 						 struct kobject *kobj,
+-						 struct bin_attribute *attr,
++						 const struct bin_attribute *attr,
+ 						 char *buf, loff_t off,
+ 						 size_t count)
+ {
+diff --git a/include/linux/timer.h b/include/linux/timer.h
+--- a/include/linux/timer.h
++++ b/include/linux/timer.h
+@@ -224,4 +224,10 @@
+ #define timers_dead_cpu		NULL
+ #endif
+ 
+-#endif
++/* drm73 backport: begin timer_container_of */
++#ifndef timer_container_of
++#define timer_container_of(var, callback_timer, timer_fieldname)	\
++	container_of(callback_timer, typeof(*var), timer_fieldname)
++#endif
++/* drm73 backport: end timer_container_of */
++#endif
+diff --git a/include/linux/types.h b/include/linux/types.h
+--- a/include/linux/types.h
++++ b/include/linux/types.h
+@@ -248,4 +248,12 @@
+ typedef int (*cmp_func_t)(const void *a, const void *b);
+ 
+ #endif /*  __ASSEMBLY__ */
++/* drm73 backport: begin phys_vec */
++#ifndef __ASSEMBLY__
++struct phys_vec {
++	phys_addr_t	paddr;
++	size_t		len;
++};
++#endif
++/* drm73 backport: end phys_vec */
+ #endif /* _LINUX_TYPES_H */
+diff --git a/include/linux/util_macros.h b/include/linux/util_macros.h
+--- a/include/linux/util_macros.h
++++ b/include/linux/util_macros.h
+@@ -52,4 +52,9 @@
+ 	((uintptr_t)(ptr) >= (uintptr_t)(var) &&			\
+ 	 (uintptr_t)(ptr) <  (uintptr_t)(var) + sizeof(var))
+ 
++/* drm73 backport: begin for_each_if */
++#ifndef for_each_if
++#define for_each_if(condition) if (!(condition)) {} else
+ #endif
++/* drm73 backport: end for_each_if */
++#endif
+diff --git a/include/linux/workqueue.h b/include/linux/workqueue.h
+--- a/include/linux/workqueue.h
++++ b/include/linux/workqueue.h
+@@ -884,4 +884,12 @@
+ void __init workqueue_init(void);
+ void __init workqueue_init_topology(void);
+ 
++/* drm73 backport: begin system_wq_names */
++/* 6.17 names: system_percpu_wq is system_wq, system_dfl_wq is system_unbound_wq. */
++#define system_percpu_wq system_wq
++#define system_dfl_wq system_unbound_wq
++#ifndef WQ_PERCPU
++#define WQ_PERCPU 0
+ #endif
++/* drm73 backport: end system_wq_names */
++#endif
+diff --git a/include/trace/trace_events.h b/include/trace/trace_events.h
+--- a/include/trace/trace_events.h
++++ b/include/trace/trace_events.h
+@@ -19,6 +19,15 @@
+  */
+ 
+ #include <linux/trace_events.h>
++
++#ifndef __ftrace_events_section
++#if defined(__MACH__)
++/* bracketed by section$start$/$end$__DATA$__ftrace_ev in tools/lkl/darwin/boot_glue.S */
++#define __ftrace_events_section __attribute__((__section__("__DATA,__ftrace_ev")))
++#else
++#define __ftrace_events_section __section("_ftrace_events")
++#endif
++#endif
+ 
+ #ifndef TRACE_SYSTEM_VAR
+ #define TRACE_SYSTEM_VAR TRACE_SYSTEM
+@@ -447,7 +456,7 @@
+ 	.flags			= TRACE_EVENT_FL_TRACEPOINT,		\
+ };									\
+ static struct trace_event_call __used					\
+-__section("_ftrace_events") *__event_##call = &event_##call
++__ftrace_events_section *__event_##call = &event_##call
+ 
+ #undef DEFINE_EVENT_PRINT
+ #define DEFINE_EVENT_PRINT(template, call, proto, args, print)		\
+@@ -464,6 +473,6 @@
+ 	.flags			= TRACE_EVENT_FL_TRACEPOINT,		\
+ };									\
+ static struct trace_event_call __used					\
+-__section("_ftrace_events") *__event_##call = &event_##call
+-
+-#include TRACE_INCLUDE(TRACE_INCLUDE_FILE)
++__ftrace_events_section *__event_##call = &event_##call
++
++#include TRACE_INCLUDE(TRACE_INCLUDE_FILE)
+diff --git a/kernel/ksysfs.c b/kernel/ksysfs.c
+--- a/kernel/ksysfs.c
++++ b/kernel/ksysfs.c
+@@ -240,7 +240,7 @@
+ #define	notes_size (&__stop_notes - &__start_notes)
+ 
+ static ssize_t notes_read(struct file *filp, struct kobject *kobj,
+-			  struct bin_attribute *bin_attr,
++			  const struct bin_attribute *bin_attr,
+ 			  char *buf, loff_t off, size_t count)
+ {
+ 	memcpy(buf, &__start_notes + off, count);
+diff --git a/kernel/module/main.c b/kernel/module/main.c
+--- a/kernel/module/main.c
++++ b/kernel/module/main.c
+@@ -1071,7 +1071,15 @@
+ 	namespace = kernel_symbol_namespace(sym);
+ 	if (namespace && namespace[0]) {
+ 		for_each_modinfo_entry(imported_namespace, info, "import_ns") {
++			size_t len = strlen(imported_namespace);
++
+ 			if (strcmp(namespace, imported_namespace) == 0)
++				return 0;
++			/* drm73 backport: MODULE_IMPORT_NS("NS") arrives quoted */
++			if (len >= 2 && imported_namespace[0] == '"' &&
++			    imported_namespace[len - 1] == '"' &&
++			    strlen(namespace) == len - 2 &&
++			    strncmp(namespace, imported_namespace + 1, len - 2) == 0)
+ 				return 0;
+ 		}
+ #ifdef CONFIG_MODULE_ALLOW_MISSING_NAMESPACE_IMPORTS
+@@ -1958,6 +1966,26 @@
+ }
+ 
+ /* Sets info->hdr and info->len. */
++static void *lkl_module_copy_alloc(unsigned long bytes)
++{
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	extern void *lkl_host_execmem_alloc(size_t bytes, int text);
++	return lkl_host_execmem_alloc(bytes, 0);
++#else
++	return __vmalloc(bytes, GFP_KERNEL | __GFP_NOWARN);
++#endif
++}
++
++static void lkl_module_copy_free(void *address)
++{
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	extern void lkl_host_execmem_free(void *address);
++	lkl_host_execmem_free(address);
++#else
++	vfree(address);
++#endif
++}
++
+ static int copy_module_from_user(const void __user *umod, unsigned long len,
+ 				  struct load_info *info)
+ {
+@@ -1972,7 +2000,7 @@
+ 		return err;
+ 
+ 	/* Suck in entire file: we'll want most of it. */
+-	info->hdr = __vmalloc(info->len, GFP_KERNEL | __GFP_NOWARN);
++	info->hdr = lkl_module_copy_alloc(info->len);
+ 	if (!info->hdr)
+ 		return -ENOMEM;
+ 
+@@ -1985,7 +2013,7 @@
+ 					     LOADING_MODULE, "init_module");
+ out:
+ 	if (err)
+-		vfree(info->hdr);
++		lkl_module_copy_free(info->hdr);
+ 
+ 	return err;
+ }
+@@ -1995,7 +2023,7 @@
+ 	if (flags & MODULE_INIT_COMPRESSED_FILE)
+ 		module_decompress_cleanup(info);
+ 	else
+-		vfree(info->hdr);
++		lkl_module_copy_free(info->hdr);
+ }
+ 
+ static int rewrite_section_headers(struct load_info *info, int flags)
+diff --git a/kernel/module/sysfs.c b/kernel/module/sysfs.c
+--- a/kernel/module/sysfs.c
++++ b/kernel/module/sysfs.c
+@@ -32,7 +32,7 @@
+ 
+ #define MODULE_SECT_READ_SIZE (3 /* "0x", "\n" */ + (BITS_PER_LONG / 4))
+ static ssize_t module_sect_read(struct file *file, struct kobject *kobj,
+-				struct bin_attribute *battr,
++				const struct bin_attribute *battr,
+ 				char *buf, loff_t pos, size_t count)
+ {
+ 	struct module_sect_attr *sattr =
+@@ -74,7 +74,7 @@
+ 	unsigned int nloaded = 0, i, size[2];
+ 	struct module_sect_attrs *sect_attrs;
+ 	struct module_sect_attr *sattr;
+-	struct bin_attribute **gattr;
++	const struct bin_attribute **gattr;
+ 	int ret;
+ 
+ 	/* Count loaded sections and allocate structures */
+@@ -94,7 +94,7 @@
+ 
+ 	sect_attrs->nsections = 0;
+ 	sattr = &sect_attrs->attrs[0];
+-	gattr = &sect_attrs->grp.bin_attrs[0];
++	gattr = (const struct bin_attribute **)&sect_attrs->grp.bin_attrs[0];
+ 	for (i = 0; i < info->hdr->e_shnum; i++) {
+ 		Elf_Shdr *sec = &info->sechdrs[i];
+ 
+diff --git a/lib/bitmap-str.c b/lib/bitmap-str.c
+--- a/lib/bitmap-str.c
++++ b/lib/bitmap-str.c
+@@ -132,7 +132,7 @@
+  *
+  *   static ssize_t
+  *   example_bin_attribute_show(struct file *filp, struct kobject *kobj,
+- *		struct bin_attribute *attr, char *buf,
++ *		const struct bin_attribute *attr, char *buf,
+  *		loff_t offset, size_t count)
+  *   {
+  *	...
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -145,3 +145,4 @@
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
++obj-y += drm73_backport.o
+diff --git a/mm/drm73_backport.c b/mm/drm73_backport.c
+new file mode 100644
+--- /dev/null
++++ b/mm/drm73_backport.c
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Out-of-line parts of the 7.3.8 graphics-stack backports (see drm73_backport.py). */
++#include <linux/mm.h>
++#include <linux/swap.h>
++#include <linux/writeback.h>
++#include <linux/shmem_fs.h>
++#include <linux/list_lru.h>
++#include <linux/export.h>
++
++/* 7.x shmem_write_folio(): start writeback (swap-out) of one shmem folio, as reclaim would. */
++int shmem_write_folio(struct folio *folio)
++{
++	struct writeback_control wbc = {
++		.sync_mode = WB_SYNC_NONE,
++		.nr_to_write = SWAP_CLUSTER_MAX,
++		.range_start = 0,
++		.range_end = LLONG_MAX,
++		.for_reclaim = 1,
++	};
++
++	return folio->mapping->a_ops->writepage(&folio->page, &wbc);
++}
++EXPORT_SYMBOL_GPL(shmem_write_folio);
++
++enum lru_status list_lru_walk73_trampoline(struct list_head *item, struct list_lru_one *list,
++					   spinlock_t *lock, void *cb_arg)
++{
++	struct list_lru_walk73 *walk = cb_arg;
++
++	return walk->isolate(item, list, walk->cb_arg);
++}
++EXPORT_SYMBOL_GPL(list_lru_walk73_trampoline);
+diff --git a/mm/execmem.c b/mm/execmem.c
+--- a/mm/execmem.c
++++ b/mm/execmem.c
+@@ -54,13 +54,23 @@
+ 
+ void *execmem_alloc(enum execmem_type type, size_t size)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	extern void *lkl_host_execmem_alloc(size_t bytes, int text);
++	return lkl_host_execmem_alloc(size, type != EXECMEM_MODULE_DATA);
++#else
+ 	struct execmem_range *range = &execmem_info->ranges[type];
+ 
+ 	return __execmem_alloc(range, size);
++#endif
+ }
+ 
+ void execmem_free(void *ptr)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	extern void lkl_host_execmem_free(void *address);
++	lkl_host_execmem_free(ptr);
++	return;
++#endif
+ 	/*
+ 	 * This memory may be RO, and freeing RO memory in an interrupt is not
+ 	 * supported by vmalloc.
+@@ -71,6 +81,11 @@
+ 
+ static bool execmem_validate(struct execmem_info *info)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	/* LKL delegates executable mappings to its Darwin host process. */
++	(void)info;
++	return true;
++#endif
+ 	struct execmem_range *r = &info->ranges[EXECMEM_DEFAULT];
+ 
+ 	if (!r->alignment || !r->start || !r->end || !pgprot_val(r->pgprot)) {
+diff --git a/mm/list_lru.c b/mm/list_lru.c
+--- a/mm/list_lru.c
++++ b/mm/list_lru.c
+@@ -13,6 +13,10 @@
+ #include <linux/mutex.h>
+ #include <linux/memcontrol.h>
+ #include "slab.h"
++/* drm73 backport: begin undef_walk73 */
++#undef list_lru_walk_node
++#undef list_lru_walk
++/* drm73 backport: end undef_walk73 */
+ #include "internal.h"
+ 
+ #ifdef CONFIG_MEMCG
+diff --git a/mm/nommu.c b/mm/nommu.c
+--- a/mm/nommu.c
++++ b/mm/nommu.c
+@@ -42,6 +42,12 @@
+ #include <asm/mmu_context.h>
+ #include "internal.h"
+ 
++#if defined(CONFIG_LKL) && defined(__MACH__)
++extern void *lkl_host_vmap_pages(const void *const *pages, unsigned int count,
++				 unsigned long page_size);
++extern void lkl_host_vunmap_pages(const void *address);
++#endif
++
+ void *high_memory;
+ EXPORT_SYMBOL(high_memory);
+ struct page *mem_map;
+@@ -112,12 +118,25 @@
+ 
+ void vfree(const void *addr)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	extern int lkl_host_large_free(const void *address);
++	if (addr && lkl_host_large_free(addr))
++		return;
++#endif
+ 	kfree(addr);
+ }
+ EXPORT_SYMBOL(vfree);
+ 
+ void *__vmalloc_noprof(unsigned long size, gfp_t gfp_mask)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	if (size >= (1UL << 20)) {
++		extern void *lkl_host_large_alloc(unsigned long bytes);
++		void *address = lkl_host_large_alloc(size);
++		if (address)
++			return address;
++	}
++#endif
+ 	/*
+ 	 *  You can't specify __GFP_HIGHMEM with kmalloc() since kmalloc()
+ 	 * returns only a logical address.
+@@ -297,14 +316,47 @@
+ 
+ void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	/* LKL's NOMMU pages are already addresses in this host process.  A
++	 * contiguous run needs no second mapping.  Refuse fragmented runs rather
++	 * than returning a copy that would break DMA coherence. */
++	unsigned int i;
++	char *base;
++	void **addresses;
++	void *mapped;
++
++	if (!pages || !count || !pages[0])
++		return NULL;
++	base = page_to_virt(pages[0]);
++	for (i = 1; i < count; ++i) {
++		if (!pages[i]) return NULL;
++		if (page_to_virt(pages[i]) != base + (size_t)i * PAGE_SIZE)
++			break;
++	}
++	if (i == count) return base;
++	addresses = kmalloc_array(count, sizeof(*addresses), GFP_KERNEL);
++	if (!addresses) return NULL;
++	for (i = 0; i < count; ++i)
++		addresses[i] = page_to_virt(pages[i]);
++	mapped = lkl_host_vmap_pages((const void *const *)addresses, count, PAGE_SIZE);
++	kfree(addresses);
++	if (!mapped) pr_err("LKL host vmap failed: count=%u\n", count);
++	return mapped;
++#else
+ 	BUG();
+ 	return NULL;
++#endif
+ }
+ EXPORT_SYMBOL(vmap);
+ 
+ void vunmap(const void *addr)
+ {
++#if defined(CONFIG_LKL) && defined(__MACH__)
++	/* Direct contiguous runs need no unmap; the host tracks remapped runs. */
++	lkl_host_vunmap_pages(addr);
++#else
+ 	BUG();
++#endif
+ }
+ EXPORT_SYMBOL(vunmap);
+ 
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1272,6 +1272,10 @@
+ #endif
+ 	"pgdemote_kswapd",
+ 	"pgdemote_direct",
++/* drm73 backport: begin nr_gpu */
++	"nr_gpu_active",
++	"nr_gpu_reclaim",
++/* drm73 backport: end nr_gpu */
+ 	"pgdemote_khugepaged",
+ 	/* system-wide enum vm_stat_item counters */
+ 	"nr_dirty_threshold",
+diff --git a/scripts/headers_install.sh b/scripts/headers_install.sh
+--- a/scripts/headers_install.sh
++++ b/scripts/headers_install.sh
+@@ -24,12 +24,12 @@
+ trap 'rm -f $OUTFILE $TMPFILE' EXIT
+ 
+ # SPDX-License-Identifier with GPL variants must have "WITH Linux-syscall-note"
+-if [ -n "$(sed -n -e "/SPDX-License-Identifier:.*GPL-/{/WITH Linux-syscall-note/!p}" $INFILE)" ]; then
++if [ -n "$(gsed -n -e "/SPDX-License-Identifier:.*GPL-/{/WITH Linux-syscall-note/!p}" $INFILE)" ]; then
+ 	echo "error: $INFILE: missing \"WITH Linux-syscall-note\" for SPDX-License-Identifier" >&2
+ 	exit 1
+ fi
+ 
+-sed -E -e '
++gsed -E -e '
+ 	s/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g
+ 	s/__attribute_const__([[:space:]]|$)/\1/g
+ 	s@^#include <linux/compiler(|_types).h>@@
+@@ -42,7 +42,7 @@
+ [ $? -gt 1 ] && exit 1
+ 
+ # Remove /* ... */ style comments, and find CONFIG_ references in code
+-configs=$(sed -e '
++configs=$(gsed -e '
+ :comment
+ 	s:/\*[^*][^*]*:/*:
+ 	s:/\*\*\**\([^/]\):/*\1:
+diff --git a/scripts/mod/modpost.c b/scripts/mod/modpost.c
+--- a/scripts/mod/modpost.c
++++ b/scripts/mod/modpost.c
+@@ -296,15 +296,32 @@
+ 	return false;
+ }
+ 
+-static void add_namespace(struct list_head *head, const char *namespace)
++/* drm73 backport: "NS" (string-literal spelling, stringified once more) -> NS */
++static char *namespace_unquote(const char *namespace)
++{
++	size_t len = strlen(namespace);
++	char *copy;
++
++	if (len >= 2 && namespace[0] == '"' && namespace[len - 1] == '"') {
++		copy = xstrdup(namespace + 1);
++		copy[len - 2] = '\0';
++	} else {
++		copy = xstrdup(namespace);
++	}
++	return copy;
++}
++
++static void add_namespace(struct list_head *head, const char *quoted_namespace)
+ {
+ 	struct namespace_list *ns_entry;
++	char *namespace = namespace_unquote(quoted_namespace);
+ 
+ 	if (!contains_namespace(head, namespace)) {
+ 		ns_entry = xmalloc(sizeof(*ns_entry) + strlen(namespace) + 1);
+ 		strcpy(ns_entry->namespace, namespace);
+ 		list_add_tail(&ns_entry->list, head);
+ 	}
++	free(namespace);
+ }
+ 
+ static void *sym_get_data_by_offset(const struct elf_info *info,
+@@ -356,7 +373,7 @@
+ 	s = alloc_symbol(name);
+ 	s->module = mod;
+ 	s->is_gpl_only = gpl_only;
+-	s->namespace = xstrdup(namespace);
++	s->namespace = namespace_unquote(namespace);
+ 	list_add_tail(&s->list, &mod->exported_symbols);
+ 	hash_add_symbol(s);
+ 
+diff --git a/tools/lkl/darwin/boot_glue.S b/tools/lkl/darwin/boot_glue.S
+--- a/tools/lkl/darwin/boot_glue.S
++++ b/tools/lkl/darwin/boot_glue.S
+@@ -66,10 +66,11 @@
+ 	.quad 0                          // .setup_func (NULL)
+ 	.long 0                          // .early
+ 	.long 0                          // padding to sizeof(struct obs_kernel_param)
++	// __setup/early_param entries live in __DATA,__ksetup (include/linux/init.h).
+ 	.globl ___setup_start
+-	.set ___setup_start, _mo_setup_sentinel
++	.set ___setup_start, section$start$__DATA$__ksetup
+ 	.globl ___setup_end
+-	.set ___setup_end, _mo_setup_sentinel
++	.set ___setup_end, section$end$__DATA$__ksetup
+ 
+ // init_thread_union / init_stack alias the properly-initialized init_thread_info
+ // (init/init_task.c, INIT_THREAD_INFO(init_task) => .task = &init_task). The
+@@ -130,8 +131,10 @@
+ EMPTY_SYM ___stop___tracepoints_ptrs
+ EMPTY_SYM ___start_ftrace_eval_maps
+ EMPTY_SYM ___stop_ftrace_eval_maps
+-EMPTY_SYM ___start_ftrace_events
+-EMPTY_SYM ___stop_ftrace_events
++	.globl ___start_ftrace_events
++	.set ___start_ftrace_events, section$start$__DATA$__ftrace_ev
++	.globl ___stop_ftrace_events
++	.set ___stop_ftrace_events, section$end$__DATA$__ftrace_ev
+ EMPTY_SYM ___start_notes
+ EMPTY_SYM ___stop_notes
+ // special text ranges (functions all live in plain .text here)
+@@ -214,12 +217,14 @@
+ 
+ // vmalloc_huge_noprof(size, gfp) -> __vmalloc_noprof(size, gfp): the huge
+ // variant is config'd out here; fall back to the normal allocator (same args).
++#ifndef LKL_HOST_CONFIG_MMU
+ 	.globl _vmalloc_huge_noprof
+ _vmalloc_huge_noprof:
+ #if defined(__x86_64__)
+ 	jmp ___vmalloc_noprof
+ #else
+ 	b ___vmalloc_noprof
++#endif
+ #endif
+ 
+ // blake2s_compress is __alias(blake2s_compress_generic) upstream; the alias was
+diff --git a/tools/lkl/darwin/build.py b/tools/lkl/darwin/build.py
+--- a/tools/lkl/darwin/build.py
++++ b/tools/lkl/darwin/build.py
+@@ -12,12 +12,18 @@
+ def main():
+     here = Path(__file__).resolve().parent
+     source = here.parents[2]
+-    profile = here / "profile"
++    default_profile = here / "profile"
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
+     parser.add_argument("--output", type=Path, required=True)
+     parser.add_argument("--work", type=Path, required=True)
++    parser.add_argument("--profile", type=Path, default=default_profile,
++                        help="Prepared Kbuild profile to compile")
+     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 4, 8))
++    parser.add_argument("--arch", choices=("arm64", "x86_64", "universal"),
++                        default="universal", help="Build one native architecture or both")
++    parser.add_argument("--incremental", action="store_true",
++                        help="Keep object files and recompile changed source units")
+     args = parser.parse_args()
+     if args.jobs < 1:
+         parser.error("--jobs must be positive")
+@@ -29,6 +35,9 @@
+         parser.error("This fixed profile requires upstream LLVM clang 19")
+     args.output = args.output.resolve()
+     args.work = args.work.resolve()
++    profile = args.profile.resolve()
++    host_mmu_flags = ["-DLKL_HOST_CONFIG_MMU"] if "CONFIG_MMU=y\n" in (
++        profile / "kernel.config").read_text() else []
+     args.output.mkdir(parents=True, exist_ok=True)
+     args.work.mkdir(parents=True, exist_ok=True)
+     sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+@@ -39,7 +48,8 @@
+         return subprocess.run(command, cwd=source, check=True, text=True, **kwargs)
+ 
+     archives = []
+-    for arch in ("arm64", "x86_64"):
++    arches = ("arm64", "x86_64") if args.arch == "universal" else (args.arch,)
++    for arch in arches:
+         work = args.work / arch
+         work.mkdir(parents=True, exist_ok=True)
+         target = [f"--target={arch}-apple-macos15.4", "-mmacosx-version-min=15.4"]
+@@ -60,7 +70,22 @@
+             unit = profile / member["source"]
+             if not unit.is_file():
+                 unit = source / member["source"]
+-            command = [compiler, *target, "-ffreestanding", "-nostdinc",
++            # GPU drivers write device memory (VRAM through a BAR) with plain
++            # stores. Host BAR mappings are Device memory on Apple silicon,
++            # which faults on unaligned accesses, so never let the compiler
++            # merge stores into wider unaligned ones there.
++            device_flags = ["-mstrict-align"] if member["source"].startswith("drivers/gpu/") else []
++            stamp = output.with_suffix(".flags")
++            if args.incremental and stamp.is_file() and stamp.read_text() != " ".join(device_flags):
++                output.unlink(missing_ok=True)
++            # A configuration change reaches every unit through autoconf.h:
++            # the profile's kernel.config counts as an input of each object.
++            if args.incremental and output.is_file() and output.stat().st_mtime_ns >= max(
++                unit.stat().st_mtime_ns, (here / "macho_section_compat.h").stat().st_mtime_ns,
++                (profile / "kernel.config").stat().st_mtime_ns
++            ):
++                return
++            command = [compiler, *target, *device_flags, "-ffreestanding", "-nostdinc",
+                        "-I" + str(profile / "include"), "-I" + str(profile / "lib"),
+                        "-I" + str(source / "lib/raid6"), *flags,
+                        "-include", str(here / "macho_section_compat.h"),
+@@ -70,6 +95,7 @@
+                        "-c", str(unit), "-o", str(output)]
+             result = subprocess.run(command, cwd=source, text=True, capture_output=True)
+             output.with_suffix(".log").write_text(result.stdout + result.stderr)
++            stamp.write_text(" ".join(device_flags))
+             if result.returncode:
+                 raise RuntimeError(f"{member['source']}: {result.stderr[:2000]}")
+ 
+@@ -97,23 +123,29 @@
+              sdk_version, "-unexported_symbols_list", str(hidden), "-filelist", str(filelist),
+              "-o", str(kernel)])
+         boot = work / "boot_glue.o"
+-        run([compiler, *target, "-c", str(here / "boot_glue.S"), "-o", str(boot)])
++        run([compiler, *target, *host_mmu_flags, "-c",
++             str(here / "boot_glue.S"), "-o", str(boot)])
+         host_objects = [kernel, boot]
+-        for name in ("posix-host", "utils", "iomem", "jmp_buf", "virtio", "virtio_blk", "fs"):
++        host_names = ["posix-host", "utils", "iomem", "jmp_buf", "virtio", "virtio_blk", "fs"]
++        if host_mmu_flags:
++            host_names.append("lkl_darwin_mmu_map")
++        for name in host_names:
+             obj = work / (name + ".o")
+             run([compiler, *target, "-isysroot", sdk, "-O2", "-g",
+                  "-I" + str(profile / "host-include"), "-I" + str(source / "tools/lkl/lib"),
+-                 "-D_FILE_OFFSET_BITS=64", "-DLKL_HOST_CONFIG_POSIX", "-c",
++                 "-D_FILE_OFFSET_BITS=64", "-DLKL_HOST_CONFIG_POSIX",
++                 *host_mmu_flags, "-c",
+                  str(source / "tools/lkl/lib" / (name + ".c")), "-o", str(obj)])
+             host_objects.append(obj)
+         archive = work / "liblkl.a"
+         run(["xcrun", "libtool", "-static", "-o", str(archive), *map(str, host_objects)])
+         archives.append(archive)
+-        for obj in set(objects + host_objects):
+-            obj.unlink()
++        if not args.incremental:
++            for obj in set(objects + host_objects):
++                obj.unlink()
+     temporary = args.output / "liblkl.new.a"
+     run(["xcrun", "lipo", "-create", *map(str, archives), "-output", str(temporary)])
+-    for arch in ("arm64", "x86_64"):
++    for arch in arches:
+         run(["xcrun", "lipo", str(temporary), "-verify_arch", arch])
+     shutil.copytree(profile / "host-include", args.output / "include", dirs_exist_ok=True)
+     temporary.replace(args.output / "liblkl.a")
+diff --git a/tools/lkl/lib/jmp_buf.c b/tools/lkl/lib/jmp_buf.c
+--- a/tools/lkl/lib/jmp_buf.c
++++ b/tools/lkl/lib/jmp_buf.c
+@@ -1,13 +1,31 @@
+ #include <setjmp.h>
+ #include <lkl_host.h>
+ 
++/*
++ * Kernel context switches must not touch the host thread's signal mask.
++ * On Darwin (and BSDs) setjmp/longjmp save and restore the signal mask, so
++ * a jump back restores whatever mask the thread had when the jump buffer was
++ * set: a host thread entering LKL with signals unblocked could come back out
++ * with the mask of another moment (for example all asynchronous signals
++ * blocked, as on libdispatch worker threads that deliver interrupts), and an
++ * application relying on its signals (Wine's SIGUSR1/SIGUSR2) stops working.
++ * _setjmp/_longjmp (POSIX) leave the mask alone, as glibc's setjmp does.
++ */
++#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
++#define lkl_setjmp(buffer) _setjmp(buffer)
++#define lkl_longjmp(buffer, value) _longjmp(buffer, value)
++#else
++#define lkl_setjmp(buffer) setjmp(buffer)
++#define lkl_longjmp(buffer, value) longjmp(buffer, value)
++#endif
++
+ void jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void))
+ {
+-	if (!setjmp(*((jmp_buf *)jmpb->buf)))
++	if (!lkl_setjmp(*((jmp_buf *)jmpb->buf)))
+ 		f();
+ }
+ 
+ void jmp_buf_longjmp(struct lkl_jmp_buf *jmpb, int val)
+ {
+-	longjmp(*((jmp_buf *)jmpb->buf), val);
++	lkl_longjmp(*((jmp_buf *)jmpb->buf), val);
+ }
+diff --git a/tools/lkl/lib/lkl_darwin_mmu_map.c b/tools/lkl/lib/lkl_darwin_mmu_map.c
+new file mode 100644
+--- /dev/null
++++ b/tools/lkl/lib/lkl_darwin_mmu_map.c
+@@ -0,0 +1,202 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include "lkl_darwin_mmu_map.h"
++#include <errno.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
++#include <mach/vm_statistics.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <sys/mman.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++/* Host ranges Linux owns (its user window; its RAM and kernel virtual
++ * area), reserved as PROT_NONE so no host allocation can land in them.
++ * Inside them, Linux mappings replace the placeholder; outside them a Linux
++ * mapping never overwrites anything. */
++struct reserved_range { mach_vm_address_t base, end; };
++static struct reserved_range reserved_ranges[4];
++static unsigned reserved_count;
++
++int lkl_darwin_mmu_reserve(void *base, size_t length)
++{
++    if (reserved_count >= sizeof(reserved_ranges) / sizeof(reserved_ranges[0])) {
++        fprintf(stderr, "LKL_MMU_RESERVE_FAIL base=%p length=0x%zx too many ranges\n", base, length);
++        return -1;
++    }
++    mach_vm_address_t address = (mach_vm_address_t)(uintptr_t)base;
++    kern_return_t kr = mach_vm_map(mach_task_self(), &address, length, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0,
++                                   FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE);
++    if (kr != KERN_SUCCESS || address != (mach_vm_address_t)(uintptr_t)base) {
++        fprintf(stderr, "LKL_MMU_RESERVE_FAIL base=%p length=0x%zx kr=0x%x\n", base, length, kr);
++        return -1;
++    }
++    reserved_ranges[reserved_count++] = (struct reserved_range){address, address + length};
++    return 0;
++}
++
++/* READY_LKL_MMU_TRACE=<hex address>: log every host map/unmap at or above it. */
++static int trace_state = -1;
++static mach_vm_address_t trace_minimum;
++static int traced(mach_vm_address_t address)
++{
++    if (trace_state < 0) {
++        const char *value = getenv("READY_LKL_MMU_TRACE");
++        trace_minimum = value ? strtoull(value, NULL, 16) : 0;
++        trace_state = value && trace_minimum ? 1 : 0;
++    }
++    return trace_state && address >= trace_minimum;
++}
++
++/* Ranges adopted from Linux user code (see the header). Few and long-lived. */
++#include <os/lock.h>
++static struct reserved_range adopted_ranges[64];
++static unsigned adopted_count;
++static os_unfair_lock adopted_lock = OS_UNFAIR_LOCK_INIT;
++
++int lkl_darwin_mmu_adopt(void *base, size_t length)
++{
++    const mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)base;
++    int status = -1;
++    os_unfair_lock_lock(&adopted_lock);
++    if (length && adopted_count < sizeof(adopted_ranges) / sizeof(adopted_ranges[0])) {
++        adopted_ranges[adopted_count++] = (struct reserved_range){start, start + length};
++        status = 0;
++    }
++    os_unfair_lock_unlock(&adopted_lock);
++    return status;
++}
++
++void lkl_darwin_mmu_disown(void *base, size_t length)
++{
++    const mach_vm_address_t start = (mach_vm_address_t)(uintptr_t)base, end = start + length;
++    os_unfair_lock_lock(&adopted_lock);
++    for (unsigned i = 0; i < adopted_count; ++i) {
++        struct reserved_range *r = &adopted_ranges[i];
++        if (end <= r->base || start >= r->end) continue;
++        if (start <= r->base && end >= r->end) {            /* all of it */
++            *r = adopted_ranges[--adopted_count];
++            --i;
++        } else if (start <= r->base) {                       /* its head */
++            r->base = end;
++        } else if (end >= r->end) {                          /* its tail */
++            r->end = start;
++        } else {                                             /* a hole: two ranges */
++            const mach_vm_address_t tail_end = r->end;
++            r->end = start;
++            if (adopted_count < sizeof(adopted_ranges) / sizeof(adopted_ranges[0]))
++                adopted_ranges[adopted_count++] = (struct reserved_range){end, tail_end};
++        }
++    }
++    os_unfair_lock_unlock(&adopted_lock);
++}
++
++static int reserved(mach_vm_address_t address, size_t length)
++{
++    for (unsigned i = 0; i < reserved_count; ++i)
++        if (address >= reserved_ranges[i].base && address < reserved_ranges[i].end &&
++            length <= reserved_ranges[i].end - address)
++            return 1;
++    int found = 0;
++    os_unfair_lock_lock(&adopted_lock);
++    for (unsigned i = 0; i < adopted_count && !found; ++i)
++        found = address >= adopted_ranges[i].base && address < adopted_ranges[i].end &&
++                length <= adopted_ranges[i].end - address;
++    os_unfair_lock_unlock(&adopted_lock);
++    return found;
++}
++
++/* Put the placeholder back over a Linux mapping that is going away. */
++int lkl_darwin_mmu_unmap(void *address, size_t length)
++{
++    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)address;
++    if (traced(target))
++        fprintf(stderr, "LKL_MMU_TRACE unmap addr=%p length=0x%zx reserved=%d\n", address, length,
++                reserved(target, length));
++    if (!reserved(target, length)) return munmap(address, length);
++    kern_return_t kr = mach_vm_map(mach_task_self(), &target, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
++                                   MACH_PORT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE);
++    if (kr != KERN_SUCCESS) { errno = EINVAL; return -1; }
++    return 0;
++}
++
++void *lkl_darwin_mmu_map(void *address, size_t length, int prot, int flags,
++                         int fd, off_t offset)
++{
++    if (!length) { errno = EINVAL; return NULL; }
++    size_t page = (size_t)getpagesize();
++    if (address && ((uintptr_t)address % page)) {
++        fprintf(stderr, "LKL_MMU_MAP_FAIL stage=address addr=%p length=%zu offset=0x%llx host_page=%zu errno=%d\n",
++                address, length, (unsigned long long)offset, page, EINVAL);
++        errno = EINVAL;
++        return NULL;
++    }
++    void *source = mmap(NULL, length, prot, flags & ~MAP_FIXED, fd, offset);
++    if (source == MAP_FAILED) {
++        fprintf(stderr, "LKL_MMU_MAP_FAIL stage=source addr=%p length=%zu offset=0x%llx host_page=%zu errno=%d\n",
++                address, length, (unsigned long long)offset, page, errno);
++        return NULL;
++    }
++    if (address && traced((mach_vm_address_t)(uintptr_t)address))
++        fprintf(stderr, "LKL_MMU_TRACE map addr=%p length=0x%zx fd=%d offset=0x%llx\n", address, length, fd,
++                (unsigned long long)offset);
++    if (!address || source == address) return source;
++
++    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)address;
++    vm_prot_t current = VM_PROT_NONE, maximum = VM_PROT_NONE;
++    kern_return_t kr = mach_vm_remap(mach_task_self(), &target, length, 0,
++                                     VM_FLAGS_FIXED | (reserved(target, length) ? VM_FLAGS_OVERWRITE : 0),
++                                     mach_task_self(), (mach_vm_address_t)(uintptr_t)source,
++                                     FALSE, &current, &maximum,
++                                     VM_INHERIT_NONE);
++    int saved = kr == KERN_NO_SPACE ? EEXIST : kr == KERN_PROTECTION_FAILURE ?
++                EACCES : kr == KERN_INVALID_ADDRESS ? EFAULT : EINVAL;
++    (void)munmap(source, length);
++    if (kr != KERN_SUCCESS) {
++        fprintf(stderr, "LKL_MMU_MAP_FAIL stage=remap addr=%p length=%zu offset=0x%llx kr=0x%x errno=%d\n",
++                address, length, (unsigned long long)offset, kr, saved);
++        errno = saved;
++        return NULL;
++    }
++    if (target != (mach_vm_address_t)(uintptr_t)address) {
++        (void)mach_vm_deallocate(mach_task_self(), target, length);
++        errno = EFAULT;
++        return NULL;
++    }
++    return (void *)(uintptr_t)target;
++}
++
++void *lkl_darwin_mmu_alias(void *address, const void *source, size_t length)
++{
++    size_t page = (size_t)getpagesize();
++    if (!address || !source || !length || ((uintptr_t)address | (uintptr_t)source | length) % page) {
++        fprintf(stderr, "LKL_MMU_ALIAS_FAIL stage=align addr=%p source=%p length=%zu host_page=%zu errno=%d\n",
++                address, source, length, page, EINVAL);
++        errno = EINVAL;
++        return NULL;
++    }
++    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)address;
++    if (traced(target))
++        fprintf(stderr, "LKL_MMU_TRACE alias addr=%p source=%p length=0x%zx\n", address, source, length);
++    vm_prot_t current = VM_PROT_NONE, maximum = VM_PROT_NONE;
++    /* copy=FALSE shares the source object, so device memory keeps its
++     * cache attributes and stores reach the device. */
++    kern_return_t kr = mach_vm_remap(mach_task_self(), &target, length, 0,
++                                     VM_FLAGS_FIXED | (reserved(target, length) ? VM_FLAGS_OVERWRITE : 0),
++                                     mach_task_self(), (mach_vm_address_t)(uintptr_t)source,
++                                     FALSE, &current, &maximum, VM_INHERIT_NONE);
++    if (kr != KERN_SUCCESS) {
++        int saved = kr == KERN_NO_SPACE ? EEXIST : kr == KERN_PROTECTION_FAILURE ?
++                    EACCES : kr == KERN_INVALID_ADDRESS ? EFAULT : EINVAL;
++        fprintf(stderr, "LKL_MMU_ALIAS_FAIL stage=remap addr=%p source=%p length=%zu kr=0x%x errno=%d\n",
++                address, source, length, kr, saved);
++        errno = saved;
++        return NULL;
++    }
++    if (target != (mach_vm_address_t)(uintptr_t)address) {
++        (void)mach_vm_deallocate(mach_task_self(), target, length);
++        errno = EFAULT;
++        return NULL;
++    }
++    return address;
++}
+diff --git a/tools/lkl/lib/lkl_darwin_mmu_map.h b/tools/lkl/lib/lkl_darwin_mmu_map.h
+new file mode 100644
+--- /dev/null
++++ b/tools/lkl/lib/lkl_darwin_mmu_map.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#ifndef LKL_DARWIN_MMU_MAP_H
++#define LKL_DARWIN_MMU_MAP_H
++
++#include <sys/types.h>
++#include <stddef.h>
++
++/* Returns NULL with errno set if the requested VA cannot be mapped exactly.
++ * Never overwrites an existing host mapping. */
++void *lkl_darwin_mmu_map(void *address, size_t length, int prot, int flags,
++                         int fd, off_t offset);
++
++/* Shares the host pages at @source (for example a device BAR view) at exactly
++ * @address. Returns NULL with errno set and never overwrites a mapping. */
++void *lkl_darwin_mmu_alias(void *address, const void *source, size_t length);
++
++/* Reserve [base, base+length) for Linux user mappings (call before lkl_init). */
++int lkl_darwin_mmu_reserve(void *base, size_t length);
++/* munmap that restores the reservation inside it. */
++int lkl_darwin_mmu_unmap(void *address, size_t length);
++
++/* Host ranges Linux user code reserved for itself (an inaccessible anonymous
++ * mapping it made outside Linux's own window, to place fixed mappings in
++ * later, as libraries with a unified CPU/device address space do). Linux
++ * mappings may replace the placeholder inside an adopted range, as inside a
++ * reserved one. disown removes [base, base+length) from the adopted ranges
++ * (the user code unmapped it). */
++int lkl_darwin_mmu_adopt(void *base, size_t length);
++void lkl_darwin_mmu_disown(void *base, size_t length);
++
++#endif
+diff --git a/tools/lkl/lib/posix-host.c b/tools/lkl/lib/posix-host.c
+--- a/tools/lkl/lib/posix-host.c
++++ b/tools/lkl/lib/posix-host.c
+@@ -27,6 +27,9 @@
+ #include <lkl_host.h>
+ #include "iomem.h"
+ #include "jmp_buf.h"
++#if defined(__APPLE__) && defined(LKL_HOST_CONFIG_MMU)
++#include "lkl_darwin_mmu_map.h"
++#endif
+ 
+ /* Let's see if the host has semaphore.h */
+ #include <unistd.h>
+@@ -67,8 +70,38 @@
+ 	pthread_mutex_t lock;
+ 	int count;
+ 	pthread_cond_t cond;
++	unsigned long long up_ns; /* time of the last up (wake statistics) */
+ #endif /* _POSIX_SEMAPHORES */
+ };
++
++#if defined(__APPLE__)
++/* Wake latency of blocked sem_down callers: the time from the up that
++ * released them to the moment they run again. Every Linux context switch is
++ * one such hand-off between two host threads.
++ * out: [0] wakes, [1] total ns, [2] max ns, [3..12] wakes below
++ * 5, 10, 20, 50, 100, 200, 500, 1000, 5000 us and above. */
++static unsigned long long sem_wake_stats[13];
++static const unsigned long long sem_wake_edges_ns[9] = {
++	5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000, 5000000};
++static void sem_wake_record(unsigned long long ns)
++{
++	unsigned int bucket = 0;
++
++	while (bucket < 9 && ns >= sem_wake_edges_ns[bucket])
++		bucket++;
++	__sync_fetch_and_add(&sem_wake_stats[0], 1);
++	__sync_fetch_and_add(&sem_wake_stats[1], ns);
++	if (ns > sem_wake_stats[2])
++		sem_wake_stats[2] = ns;
++	__sync_fetch_and_add(&sem_wake_stats[3 + bucket], 1);
++}
++void lkl_host_sem_wake_stats(unsigned long long out[13], int reset_max)
++{
++	memcpy(out, sem_wake_stats, sizeof(sem_wake_stats));
++	if (reset_max)
++		sem_wake_stats[2] = 0;
++}
++#endif
+ 
+ struct lkl_tls_key {
+ 	pthread_key_t key;
+@@ -132,6 +165,9 @@
+ #else
+ 	WARN_PTHREAD(pthread_mutex_lock(&sem->lock));
+ 	sem->count++;
++#if defined(__APPLE__)
++	sem->up_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#endif
+ 	if (sem->count > 0)
+ 		WARN_PTHREAD(pthread_cond_signal(&sem->cond));
+ 	WARN_PTHREAD(pthread_mutex_unlock(&sem->lock));
+@@ -150,10 +186,22 @@
+ 	if (err < 0 && errno != EINTR)
+ 		lkl_printf("sem_wait: %s\n", strerror(errno));
+ #else
++	int waited = 0;
++
+ 	WARN_PTHREAD(pthread_mutex_lock(&sem->lock));
+-	while (sem->count <= 0)
++	while (sem->count <= 0) {
++		waited = 1;
+ 		WARN_PTHREAD(pthread_cond_wait(&sem->cond, &sem->lock));
++	}
+ 	sem->count--;
++#if defined(__APPLE__)
++	if (waited) {
++		const unsigned long long now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++
++		if (now > sem->up_ns)
++			sem_wake_record(now - sem->up_ns);
++	}
++#endif
+ 	WARN_PTHREAD(pthread_mutex_unlock(&sem->lock));
+ #endif /* _POSIX_SEMAPHORES */
+ }
+@@ -585,10 +633,14 @@
+ 	void *ret;
+ 	int fl = MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE | MAP_NORESERVE;
+ 
++#if defined(__APPLE__) && defined(LKL_HOST_CONFIG_MMU)
++	ret = lkl_darwin_mmu_map(addr, size, get_prot(prot), fl, -1, 0);
++#else
+ 	ret = mmap(addr, size, get_prot(prot), fl, -1, 0);
++#endif
+ 	if (ret != addr) {
+-		if (ret != NULL)
+-			munmap(addr, size);
++		if (ret != MAP_FAILED && ret != NULL)
++			munmap(ret, size);
+ 		return NULL;
+ 	}
+ 
+@@ -597,7 +649,11 @@
+ 
+ static int lkl_munmap(void *addr, unsigned long size)
+ {
++#if defined(__APPLE__) && defined(LKL_HOST_CONFIG_MMU)
++	return lkl_darwin_mmu_unmap(addr, size);
++#else
+ 	return munmap(addr, size);
++#endif
+ }
+ 
+ #ifdef LKL_HOST_CONFIG_VFIO_PCI
+@@ -616,21 +672,63 @@
+ 	snprintf(lkl_shmem_id, sizeof(lkl_shmem_id), "/lkl_phys_mem_%d", getpid());
+ 	shared_mem_fd = shm_open(lkl_shmem_id, O_RDWR | O_CREAT, rwx);
+ 	assert(shared_mem_fd >= 0);
++	/* Keep only the open descriptor: a crash must not leave a named object. */
++	assert(shm_unlink(lkl_shmem_id) == 0);
+ 	shared_mem_size = size;
+ 	assert(ftruncate(shared_mem_fd, shared_mem_size) == 0);
+ }
+ 
++/* The descriptor of Linux's RAM. Hosts that run foreign code which manages
++ * descriptors by number (Wine) can check it and move it out of the way. */
++int lkl_host_shmem_fd(void)
++{
++	return shared_mem_fd;
++}
++
++int lkl_host_shmem_move(int minimum)
++{
++	int moved, previous = shared_mem_fd;
++
++	if (previous < 0)
++		return -1;
++	moved = fcntl(previous, F_DUPFD_CLOEXEC, minimum);
++	if (moved < 0)
++		return -1;
++	/* Publish the new descriptor before the old one goes away. */
++	__atomic_store_n(&shared_mem_fd, moved, __ATOMIC_SEQ_CST);
++	close(previous);
++	return moved;
++}
++
+ static void *lkl_shmem_mmap(void *addr, unsigned long pg_off,
+ 		unsigned long size, enum lkl_prot mem_prot_flags)
+ {
+ 	int prot = get_prot(mem_prot_flags);
+ 	int flags = MAP_SHARED | MAP_FIXED_NOREPLACE;
++#if defined(__APPLE__)
++	void *ret = lkl_darwin_mmu_map(addr, size, prot, flags,
++					shared_mem_fd, pg_off);
++#else
+ 	void *ret = mmap(addr, size, prot, flags, shared_mem_fd, pg_off);
+-
+-	if (ret == MAP_FAILED)
+-		return NULL;
++#endif
++
++	if (ret == MAP_FAILED || ret == NULL)
++		return NULL;
++	if (addr && ret != addr) {
++		munmap(ret, size);
++		return NULL;
++	}
+ 	return ret;
+ }
++
++#if defined(__APPLE__)
++static void *lkl_iomem_mmap(void *addr, unsigned long phys, unsigned long size,
++			    enum lkl_prot prot)
++{
++	(void)prot;
++	return lkl_darwin_mmu_alias(addr, (const void *)phys, size);
++}
++#endif
+ #endif // LKL_HOST_CONFIG_MMU
+ 
+ static void *posix_malloc(unsigned long size)
+@@ -696,6 +794,9 @@
+ #ifdef LKL_HOST_CONFIG_MMU
+ 	.shmem_init = shmem_init,
+ 	.shmem_mmap = lkl_shmem_mmap,
++#if defined(__APPLE__)
++	.iomem_mmap = lkl_iomem_mmap,
++#endif
+ #endif
+ #ifdef LKL_HOST_CONFIG_VFIO_PCI
+ 	.pci_ops = &vfio_pci_ops,

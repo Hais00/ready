@@ -1,0 +1,384 @@
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -449,6 +449,7 @@
+     /// The set of set 0 written last, and whether the current segment's command buffer has it
+     /// bound at the compute bind point (`crate::bound`).
+     views: crate::bound::Held,
++    first_descriptor_cache: Option<Box<crate::descriptor_buffer::FirstCache>>,
+     /// Where the device keeps its descriptors in buffers (`crate::descriptor_buffer`), the ring
+     /// block the current segment's command buffer has bound beside the device's buffer, 0 for the
+     /// device's buffer alone; `None` where it has bound neither.
+@@ -1215,6 +1216,7 @@
+                         sized: None,
+                         arrays: false,
+                         views: crate::bound::Held::default(),
++                        first_descriptor_cache: None,
+                         buffers: None,
+                         again: Again::default(),
+                         drawn: None,
+@@ -4224,9 +4226,15 @@
+                 let (placed, host) = self.gpu.ring.place(core, len, align, (0, 0))?;
+                 // SAFETY: the bytes placed are this command buffer's alone, and each descriptor's
+                 // buffer it keeps, by the caller.
+-                let written = unsafe { buffers.write_first(size, descriptors, host) };
++                let (written, skipped) = unsafe {
++                    buffers.write_first(size, descriptors, host, &mut self.first_descriptor_cache)
++                };
+                 self.tally.count(Metric::RingWrites);
+                 self.tally.count_by(Metric::DescriptorBytesWritten, written);
++                self.tally.count_by(Metric::BufferDescriptorSlotsWritten, descriptors.len() as u64);
++                if skipped != 0 {
++                    self.tally.count_by(Metric::BufferDescriptorSerializationsSkipped, skipped);
++                }
+                 let region = (placed.address - placed.offset, placed.offset);
+                 self.views.wrote_region(lookup, region);
+                 (region, SetUse::Written)
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -1830,15 +1830,20 @@
+ 
+     /// A lock-free snapshot of the recording counts used by Ready's sampled frame diagnostics:
+     /// terminal blit barriers folded, previous buffer sets reused, buffer sets written, and
+-    /// bound dispatches, in that order. Individual counters can advance between loads.
+-    pub fn ready_frame_costs(&self) -> [u64; 4] {
++    /// bound dispatches, buffered set 0 slots written, and their cached serializations, in that
++    /// order. Individual counters can advance between loads.
++    pub fn ready_frame_costs(&self) -> [u64; 6] {
++        let counts = &self.atomics.counts;
++        // Read the subset before the total to narrow races with tally publication.
++        let skipped = counts[Metric::BufferDescriptorSerializationsSkipped].load(Relaxed);
+         [
+-            Metric::TerminalBlitBarriersFolded,
+-            Metric::BufferSetsPrevious,
+-            Metric::BufferSetsWritten,
+-            Metric::BoundDispatches,
++            counts[Metric::TerminalBlitBarriersFolded].load(Relaxed),
++            counts[Metric::BufferSetsPrevious].load(Relaxed),
++            counts[Metric::BufferSetsWritten].load(Relaxed),
++            counts[Metric::BoundDispatches].load(Relaxed),
++            counts[Metric::BufferDescriptorSlotsWritten].load(Relaxed),
++            skipped,
+         ]
+-        .map(|metric| self.atomics.counts[metric].load(Relaxed))
+     }
+ 
+     /// No Metal counterpart: the cumulative counts since the device was made.
+@@ -3947,6 +3952,11 @@
+     /// and 2 written after the device's making filled them, and those of that fill, and each
+     /// dispatch's set 0.
+     descriptor_bytes_written: u64 = DescriptorBytesWritten,
++    /// Slots written into new set 0 descriptor buffer regions, including cached encodings.
++    buffer_descriptor_slots_written: u64 = BufferDescriptorSlotsWritten,
++    /// The subset of [`buffer_descriptor_slots_written`](Self::buffer_descriptor_slots_written)
++    /// copied into the ring from a per-slot cache instead of calling `vkGetDescriptorEXT`.
++    buffer_descriptor_serializations_skipped: u64 = BufferDescriptorSerializationsSkipped,
+     /// Recordings of the runtime's own command buffers on the submit thread (an upload's begin, a
+     /// hand-over of memory another API shares, the moves of heap textures from undefined that a
+     /// withdrawn submission's command buffers made) whose Vulkan call answered out of host or
+--- a/crates/metal2vulkan-runtime/src/descriptor_buffer.rs
++++ b/crates/metal2vulkan-runtime/src/descriptor_buffer.rs
+@@ -39,6 +39,88 @@
+ 
+ /// The longest descriptor of the types the runtime writes that it takes.
+ const LONGEST: usize = 256;
++
++/// Cache typical buffer descriptor sizes only. A driver with a larger representation still
++/// serializes and writes its set exactly as it did without the cache.
++const FIRST_CACHE_MAX_STRIDE: usize = 64;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct FirstKey {
++    buffer: vk::Buffer,
++    address: u64,
++    range: u64,
++    uniform: bool,
++}
++
++impl From<Descriptor> for FirstKey {
++    fn from((buffer, _, range, uniform, address): Descriptor) -> Self {
++        // A null descriptor passes a null pointer to Vulkan, with no address or range.
++        let (address, range) = if buffer == vk::Buffer::null() { (0, 0) } else { (address, range) };
++        Self { buffer, address, range, uniform }
++    }
++}
++
++impl FirstKey {
++    fn ty(self) -> vk::DescriptorType {
++        if self.uniform { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER }
++    }
++}
++
++#[derive(Default)]
++struct FirstSlot {
++    keys: [Option<FirstKey>; 2],
++    recent: usize,
++}
++
++/// The two most recent encodings per slot, with a compact device-sized byte stride. A
++/// Building owns this cache, so resource identities cannot outlive its kept resources.
++/// A hit copies bytes into a fresh ring allocation just like a serialization does.
++#[derive(Default)]
++pub(crate) struct FirstCache {
++    slots: Vec<FirstSlot>,
++    bytes: Vec<u8>,
++}
++
++impl FirstCache {
++    fn stride(uniform: usize, storage: usize) -> Option<usize> {
++        let stride = uniform.max(storage);
++        (uniform != 0 && storage != 0 && stride <= FIRST_CACHE_MAX_STRIDE).then_some(stride)
++    }
++
++    fn encoded(
++        &mut self,
++        slot: usize,
++        key: FirstKey,
++        stride: usize,
++        len: usize,
++        serialize: impl FnOnce(&mut [u8]),
++    ) -> (&[u8], bool) {
++        debug_assert!(slot < KERNEL_BUFFER_BINDINGS as usize && len <= stride);
++        if slot >= self.slots.len() {
++            self.slots.resize_with(slot + 1, FirstSlot::default);
++            self.bytes.resize((slot + 1) * 2 * stride, 0);
++        }
++        let state = &mut self.slots[slot];
++        let recent = state.recent;
++        let other = 1 - recent;
++        let (way, reused) = if state.keys[recent] == Some(key) {
++            (recent, true)
++        } else {
++            (other, state.keys[other] == Some(key))
++        };
++        let at = (slot * 2 + way) * stride;
++        let bytes = &mut self.bytes[at..at + len];
++        if !reused {
++            // Preserve the fresh scratch buffer's zero padding, including when reusing an entry
++            // of a different descriptor type or size.
++            bytes.fill(0);
++            serialize(bytes);
++            state.keys[way] = Some(key);
++        }
++        state.recent = way;
++        (bytes, reused)
++    }
++}
+ 
+ /// What the device's descriptors are made with: each type's descriptor size, the robust one where
+ /// `robustBufferAccess` is enabled, and the limits of the buffers.
+@@ -494,56 +576,75 @@
+         self.first[size.at()].size
+     }
+ 
+-    /// Writes set 0 of `size` at `into`, its first bindings holding `descriptors`, and answers the
+-    /// bytes of descriptors written. The other bindings are no kernel's that takes the set.
++    /// Encodes one buffer descriptor at the size negotiated for its type.
+     ///
+     /// # Safety
+     ///
++    /// The nonnull address range lies in a live buffer of the device, and `into` has the
++    /// correct descriptor size for `key.ty()`.
++    unsafe fn encode_first(&self, key: FirstKey, into: &mut [u8]) {
++        let info = vk::DescriptorAddressInfoEXT::default()
++            .address(key.address)
++            .range(key.range);
++        let info = if key.buffer == vk::Buffer::null() {
++            std::ptr::null()
++        } else {
++            std::ptr::from_ref(&info)
++        };
++        let data = if key.uniform {
++            vk::DescriptorDataEXT { p_uniform_buffer: info }
++        } else {
++            vk::DescriptorDataEXT { p_storage_buffer: info }
++        };
++        let get = vk::DescriptorGetInfoEXT::default().ty(key.ty()).data(data);
++        // SAFETY: the caller's contract, or null under `nullDescriptor`.
++        unsafe { self.fns.get_descriptor(&get, into) };
++    }
++
++    /// Writes set 0 of `size` at `into`, its first bindings holding `descriptors`. Returns the
++    /// bytes written and the number of slots whose driver serialization was skipped.
++    ///
++    /// # Safety
++    ///
+     /// `into` spans [`first_len`](Self::first_len) bytes the caller alone writes, and each
+-    /// descriptor's address range lies in a buffer of the device.
++    /// descriptor's address range lies in a buffer of the device. `cache` belongs to this
++    /// command buffer and device throughout; its descriptor resources remain kept.
+     pub(crate) unsafe fn write_first(
+         &self,
+         size: Size,
+         descriptors: &[Descriptor],
+         into: crate::memory::Mapping,
+-    ) -> u64 {
++        cache: &mut Option<Box<FirstCache>>,
++    ) -> (u64, u64) {
+         let set = &self.first[size.at()];
+-        let mut written = 0;
+-        for (place, &(buffer, _, range, uniform, address)) in descriptors.iter().enumerate() {
+-            let (binding, ty) = match uniform {
+-                true => (
+-                    KERNEL_BUFFER_BINDINGS as usize + place,
+-                    vk::DescriptorType::UNIFORM_BUFFER,
+-                ),
+-                false => (place, vk::DescriptorType::STORAGE_BUFFER),
+-            };
+-            let info = vk::DescriptorAddressInfoEXT::default()
+-                .address(address)
+-                .range(range);
+-            let info = match buffer == vk::Buffer::null() {
+-                true => std::ptr::null(),
+-                false => std::ptr::from_ref(&info),
+-            };
+-            let data = match uniform {
+-                true => vk::DescriptorDataEXT {
+-                    p_uniform_buffer: info,
+-                },
+-                false => vk::DescriptorDataEXT {
+-                    p_storage_buffer: info,
+-                },
+-            };
+-            let get = vk::DescriptorGetInfoEXT::default().ty(ty).data(data);
+-            let len = self.size_of(ty);
+-            let mut descriptor = [0u8; LONGEST];
+-            // SAFETY: the caller's contract, or null under `nullDescriptor`.
+-            unsafe {
+-                self.fns.get_descriptor(&get, &mut descriptor[..len]);
+-                let at = into.at(set.offsets[binding]).as_ptr();
+-                std::ptr::copy_nonoverlapping(descriptor.as_ptr(), at, len);
++        let mut active = FirstCache::stride(self.props.uniform_buffer, self.props.storage_buffer)
++            .map(|stride| (cache.get_or_insert_with(Box::default).as_mut(), stride));
++        let (mut written, mut skipped) = (0, 0);
++        for (place, &descriptor) in descriptors.iter().enumerate() {
++            let key = FirstKey::from(descriptor);
++            let binding = if key.uniform { KERNEL_BUFFER_BINDINGS as usize + place } else { place };
++            let len = self.size_of(key.ty());
++            // SAFETY: the binding's descriptor lies inside the caller's reserved ring region.
++            let at = unsafe { into.at(set.offsets[binding]).as_ptr() };
++            if let Some((cache, stride)) = active.as_mut() {
++                let (encoded, reused) = cache.encoded(place, key, *stride, len, |bytes| {
++                    // SAFETY: this is the caller's descriptor in device-sized storage.
++                    unsafe { self.encode_first(key, bytes) };
++                });
++                // SAFETY: the owned bytes and the ring region do not overlap.
++                unsafe { std::ptr::copy_nonoverlapping(encoded.as_ptr(), at, len) };
++                skipped += u64::from(reused);
++            } else {
++                let mut encoded = [0u8; LONGEST];
++                // SAFETY: as above, with the original scratch storage for larger descriptors.
++                unsafe {
++                    self.encode_first(key, &mut encoded[..len]);
++                    std::ptr::copy_nonoverlapping(encoded.as_ptr(), at, len);
++                }
+             }
+             written += len as u64;
+         }
+-        written
++        (written, skipped)
+     }
+ 
+     /// Binds the device's buffer into `command` as buffer 0, and beside it, where `block` is not 0,
+@@ -661,3 +762,63 @@
+ /// The usage of a ring block as a descriptor buffer, of set 0.
+ pub(crate) const RING_USAGE: vk::BufferUsageFlags =
+     vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT;
++
++
++#[cfg(test)]
++mod first_cache_tests {
++    use super::*;
++
++    fn key(address: u64, range: u64, uniform: bool) -> FirstKey {
++        FirstKey::from((vk::Buffer::from_raw(1), 0, range, uniform, address))
++    }
++
++    #[test]
++    fn alternating_slots_reuse_exact_bytes_without_aliasing_other_slots() {
++        let mut cache = FirstCache::default();
++        let (a, b) = (key(256, 64, false), key(512, 64, false));
++        let mut take = |slot, key, value| {
++            let (bytes, reused) = cache.encoded(slot, key, 32, 16, |bytes| bytes.fill(value));
++            (bytes[0], reused)
++        };
++        assert_eq!(take(0, a, 17), (17, false));
++        assert_eq!(take(0, b, 39), (39, false));
++        assert_eq!(take(0, a, 99), (17, true));
++        assert_eq!(take(0, b, 99), (39, true));
++        assert_eq!(take(1, a, 43), (43, false));
++        assert_eq!(take(0, a, 99), (17, true));
++        assert_eq!(take(0, key(256, 32, false), 81), (81, false));
++        assert_eq!(take(0, b, 97), (97, false), "the less recent entry was evicted");
++    }
++
++    #[test]
++    fn changing_type_clears_the_reused_entry_and_does_not_change_encoded_length() {
++        let mut cache = FirstCache::default();
++        let a = key(256, 64, false);
++        let b = key(512, 64, false);
++        cache.encoded(0, a, 32, 16, |bytes| bytes.fill(77));
++        cache.encoded(0, b, 32, 16, |bytes| bytes.fill(88));
++        let uniform = key(256, 64, true);
++        let (bytes, reused) = cache.encoded(0, uniform, 32, 32, |bytes| bytes[0] = 4);
++        assert!(!reused);
++        assert_eq!(bytes.len(), 32);
++        assert_eq!(bytes[0], 4);
++        assert!(bytes[1..].iter().all(|&byte| byte == 0));
++        let (bytes, reused) = cache.encoded(0, uniform, 32, 32, |_| panic!("a hit serialized"));
++        assert!(reused);
++        assert_eq!(bytes[0], 4);
++    }
++
++    #[test]
++    fn identity_includes_type_and_buffer_and_canonicalizes_only_null() {
++        let a = key(256, 64, false);
++        let other_buffer = FirstKey::from((vk::Buffer::from_raw(2), 0, 64, false, 256));
++        assert!(a != other_buffer);
++        let null = FirstKey::from((vk::Buffer::null(), 0, vk::WHOLE_SIZE, false, 0));
++        let other_null = FirstKey::from((vk::Buffer::null(), 512, 64, false, 256));
++        assert!(null == other_null);
++        assert!(null != key(0, 0, false));
++        assert_eq!(FirstCache::stride(16, 32), Some(32));
++        assert_eq!(FirstCache::stride(16, LONGEST), None);
++        assert_eq!(FirstCache::stride(0, 32), None);
++    }
++}
+--- a/crates/metal2vulkan-runtime/src/tests/set_pools.rs
++++ b/crates/metal2vulkan-runtime/src/tests/set_pools.rs
+@@ -145,6 +145,36 @@
+     fn state(name: &str, device: &Device) -> ComputePipelineState {
+         let library = examples();
+         kernel(name, device, &library, "scale_and_offset")
++    }
++
++    #[test]
++    fn buffered_sets_reuse_individual_slots_even_when_no_full_set_matches() {
++        each_device_with(
++            || DeviceOptions { descriptors: Descriptors::Buffer, ..DeviceOptions::default() },
++            |name, _, device| {
++                let counters = device.counters();
++                if counters.gauges().descriptor_buffer == 0
++                    || !device.translator().profile().binds_kernel_buffers()
++                {
++                    return;
++                }
++                let state = state(name, &device);
++                let queue = device.new_command_queue(4).expect("a queue");
++                let mut arena = Arena::new(&device);
++                let work = Work::new(&mut arena, [2.0, 3.0, 5.0]);
++                let before = counters.metrics();
++                // The input stays fixed, outputs alternate and the three scale buffers cycle.
++                // All six full sets differ, while five input and four output encodings hit.
++                let commands = work.encode(name, &queue, &state, 6);
++                ran(name, &commands);
++                work.check(name, 6);
++                let after = counters.metrics();
++                assert_eq!(after.buffer_sets_written - before.buffer_sets_written, 6, "{name}");
++                assert_eq!(after.buffer_sets_previous - before.buffer_sets_previous, 0, "{name}");
++                assert_eq!(after.buffer_descriptor_slots_written - before.buffer_descriptor_slots_written, 18, "{name}");
++                assert_eq!(after.buffer_descriptor_serializations_skipped - before.buffer_descriptor_serializations_skipped, 9, "{name}");
++            },
++        );
+     }
+ 
+     #[test]

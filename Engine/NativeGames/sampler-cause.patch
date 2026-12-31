@@ -1,0 +1,178 @@
+--- a/crates/metal2vulkan/src/error/mod.rs
++++ b/crates/metal2vulkan/src/error/mod.rs
+@@ -624,6 +624,33 @@
+     /// An argument buffer's texture or sampler handle the handle domain does not lower
+     /// (`Feature::ArgumentBufferTextures`; each cause says which [`Needs`] it comes with).
+     ArgumentBuffer(ArgumentBufferCause),
++    /// A sampled image operation the translator cannot safely lower.
++    Sampler(SamplerCause),
++}
++
++/// Distinguish sampler gaps without disclosing pipeline or shader names.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum SamplerCause {
++    /// Sampling through a null sampler.
++    NullSampler,
++    /// Sampling has no declared texel type.
++    MissingTexel,
++    /// The texture slot was not planned for sampling.
++    SlotAccess,
++    /// The bound image was not planned for sampling.
++    ImageAccess,
++    /// Depth selector is dynamic.
++    DynamicDepthWord,
++    /// An as-yet unmodelled constant depth selector.
++    OtherDepthWord(u64),
++    /// The sampler is a global without a constexpr descriptor.
++    Global,
++    /// The sampler is the result of a call.
++    Call,
++    /// The descriptor cannot resolve a sampler binding.
++    Binding,
++    /// A handle access could not be resolved.
++    Handle,
+ }
+ 
+ impl fmt::Display for Cause {
+@@ -638,6 +665,7 @@
+             Cause::Format(cause) => write!(f, "{cause:?}"),
+             Cause::StageIo(cause) => write!(f, "{cause:?}"),
+             Cause::UnmatchedVarying(cause) => write!(f, "{cause:?}"),
++            Cause::Sampler(cause) => write!(f, "{cause:?}"),
+             Cause::ArgumentBuffer(cause) => write!(f, "{cause:?}"),
+         }
+     }
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -27,8 +27,10 @@
+ };
+ use super::{Hoist, Mixed};
+ 
+-fn refuse() -> Error {
+-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler)).into()
++fn refuse(cause: crate::error::SamplerCause) -> Error {
++    let mut why = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler));
++    why.cause = Some(crate::error::Cause::Sampler(cause));
++    why.into()
+ }
+ 
+ /// A bicubic form no Metal reading establishes.
+@@ -374,7 +376,7 @@
+         // A texture that may be present sampled through the null sampler (a `null`, `undef`, or
+         // `poison` handle; an absent sampler argument's observed samples are absent reads): Metal
+         // defines no result and none is measured.
+-        return Err(refuse());
++        return Err(refuse(crate::error::SamplerCause::NullSampler));
+     }
+     if !texture.switched() && !sampler.switched() {
+         let (HandleTarget::One(Candidate::Texture(index)), HandleTarget::One(s)) =
+@@ -716,7 +718,7 @@
+                     return AbsentArgument::select(cx, at, inst);
+                 }
+                 HandleTarget::One(c) => sampler_of(cx, c)?,
+-                HandleTarget::Null => return Err(refuse()),
++                HandleTarget::Null => return Err(refuse(crate::error::SamplerCause::NullSampler)),
+                 HandleTarget::Switch {
+                     handle: smp_handle,
+                     cands,
+@@ -970,7 +972,9 @@
+ 
+ /// The texel form of a sampling result: `lanes` components of the named texel.
+ fn texel(t: &Texture, lanes: u8) -> Result<(TexelForm, TexelClass), Error> {
+-    let x = t.texel.ok_or_else(refuse)?;
++    let x = t
++        .texel
++        .ok_or_else(|| refuse(crate::error::SamplerCause::MissingTexel))?;
+     let (conv, class) = texel_conv(x.ty.elem, x.sign)?;
+     Ok((TexelForm { conv, lanes }, class))
+ }
+@@ -1351,7 +1355,7 @@
+         .access;
+     // Metal samples only `access::sample` textures.
+     if access != crate::air::abi::Access::Sample {
+-        return Err(refuse());
++        return Err(refuse(crate::error::SamplerCause::SlotAccess));
+     }
+     let fragment = cx.stage == Stage::Fragment;
+     // Where a mip filter's level comes from: an explicit level or a kernel's bias (none, level 0),
+@@ -1689,12 +1693,14 @@
+         }
+     };
+     if !sampled {
+-        return Err(refuse());
++        return Err(refuse(crate::error::SamplerCause::ImageAccess));
+     }
+     if let Some(w) = ops.get(TexRole::DepthWord) {
+         // The depth word's only observed value is 1; any other is not modelled.
+-        if cx.entry.module.int(w) != Some(1) {
+-            return Err(refuse());
++        match cx.entry.module.int(w) {
++            Some(1) => {}
++            Some(value) => return Err(refuse(crate::error::SamplerCause::OtherDepthWord(value))),
++            None => return Err(refuse(crate::error::SamplerCause::DynamicDepthWord)),
+         }
+     }
+     if shape.dim == ImageDim::Cube && shape.array && !cx.profile.fields().images.cube_array {
+--- a/crates/metal2vulkan/src/memory/handles.rs
++++ b/crates/metal2vulkan/src/memory/handles.rs
+@@ -136,6 +136,12 @@
+     }
+ }
+ 
++fn sampler_gap(cause: crate::error::SamplerCause) -> Error {
++    let mut why = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler));
++    why.cause = Some(crate::error::Cause::Sampler(cause));
++    why.into()
++}
++
+ fn not_implemented(f: Feature) -> Error {
+     Unsupported::not_implemented(f).into()
+ }
+@@ -304,7 +310,7 @@
+             Some(Const::GlobalAddr(g)) if class == HandleClass::Sampler => {
+                 constexpr_candidate(e, *g)
+                     .map(|c| vec![c])
+-                    .ok_or_else(|| not_implemented(Feature::Lowering(LowerFamily::Sampler)))
++                    .ok_or_else(|| sampler_gap(crate::error::SamplerCause::Global))
+             }
+             _ => Err(not_implemented(Feature::Lowering(LowerFamily::Texture))),
+         });
+@@ -373,7 +379,7 @@
+             Root::Dynamic => return Err(refused(Abc::StaticAndHeap)),
+             // The read sampler has no value and samples nothing: a sample through it, and a merge
+             // or copy of it, are refused here.
+-            Root::Call(_) => return Err(not_implemented(Feature::Lowering(LowerFamily::Sampler))),
++            Root::Call(_) => return Err(sampler_gap(crate::error::SamplerCause::Call)),
+             Root::BufferElement { .. } | Root::Alloca(_) => {
+                 return Err(not_implemented(Feature::HandleAsPointer))
+             }
+--- a/crates/metal2vulkan/src/lower/access/handle.rs
++++ b/crates/metal2vulkan/src/lower/access/handle.rs
+@@ -1777,7 +1777,13 @@
+     };
+     target(cx, v, class, m).map_err(|e| match e {
+         Error::Unsupported(u) if u.feature == Feature::Lowering(LowerFamily::Access) => {
+-            Unsupported::not_implemented(Feature::Lowering(family)).into()
++            let mut why = Unsupported::not_implemented(Feature::Lowering(family));
++            if class == HandleClass::Sampler {
++                why.cause = u.cause.or(Some(crate::error::Cause::Sampler(
++                    crate::error::SamplerCause::Handle,
++                )));
++            }
++            why.into()
+         }
+         e => e,
+     })
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -192,7 +192,9 @@
+ use crate::spirv::ir::{Dim, ExecMode, ImageUsage, StorageClass, Type as SType};
+ 
+ fn refuse() -> Error {
+-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler)).into()
++    let mut why = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Sampler));
++    why.cause = Some(crate::error::Cause::Sampler(crate::error::SamplerCause::Binding));
++    why.into()
+ }
+ 
+ /// The sampler strategies of the family's own instructions.

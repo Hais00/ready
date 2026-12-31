@@ -1,0 +1,140 @@
+{
+  "steamkit": {
+    "version": "3.5.1-Alpha.1",
+    "license": "LGPL-2.1-only",
+    "url": "https://codeload.github.com/SteamRE/SteamKit/tar.gz/3.5.1-Alpha.1",
+    "sha256": "6782a48ac96b21835783bab97023e0f7acfabb5f79daba10d96289cfa3c4cd53"
+  },
+  "steamtracking_protobufs_submodule": {
+    "commit": "89b77382edac5f747bfc196c2edf8996a7fe92bc",
+    "license": "Unlicense",
+    "url": "https://codeload.github.com/SteamTracking/Protobufs/tar.gz/89b77382edac5f747bfc196c2edf8996a7fe92bc",
+    "sha256": "afdab03964319255c5cfb7dc3dc2f344f77058cdba3aa9639a35d22f70873289"
+  },
+  "files": {
+    "content_manifest.proto": {
+      "upstream_path": "steam/content_manifest.proto",
+      "sha256": "104b66386fd09b195bda60998aaa3568c668c52576143f50d8bae197c4955b04"
+    },
+    "encrypted_app_ticket.proto": {
+      "upstream_path": "steam/encrypted_app_ticket.proto",
+      "sha256": "f4669cdb81c01675917e0e39e16baf75ab1b8bd947667a40a61b2a41f4fdddd2"
+    },
+    "enums.proto": {
+      "upstream_path": "steam/enums.proto",
+      "sha256": "b6dd52a7e97d548630a185001026f49cb6b40d2cb09830946ea2b9d4e99341b5"
+    },
+    "enums_clientserver.proto": {
+      "upstream_path": "steam/enums_clientserver.proto",
+      "sha256": "802c7ef46c8a760eb5874d1a2d5a01efdf17f5abe927226409ad908d754d1236"
+    },
+    "enums_productinfo.proto": {
+      "upstream_path": "steam/enums_productinfo.proto",
+      "sha256": "cd2067a2fc7842e589f264b13de27244f0d7396be7cb775ca711ed0c8903d9d6"
+    },
+    "offline_ticket.proto": {
+      "upstream_path": "steam/offline_ticket.proto",
+      "sha256": "44060df95579b0f3e5764354f2191cd1584150f125f4473385be472979aedbf8"
+    },
+    "steammessages_auth.steamclient.proto": {
+      "upstream_path": "steam/steammessages_auth.steamclient.proto",
+      "sha256": "3bd184b5707aeef245ad9ce09e7b3d0cb68e2ae3496e7b70fd17730dd619c8de"
+    },
+    "steammessages_base.proto": {
+      "upstream_path": "steam/steammessages_base.proto",
+      "sha256": "527a8e6408b7fe1f97069e98c5e5d47bffd321e92009a1a0d7a4b0b7f141089d"
+    },
+    "steammessages_chat.steamclient.proto": {
+      "upstream_path": "steam/steammessages_chat.steamclient.proto",
+      "sha256": "100a50f00b81ed5632e7ec58acd007d1f323e736ba158747c6241aa8eeab5635"
+    },
+    "steammessages_client_objects.proto": {
+      "upstream_path": "steam/steammessages_client_objects.proto",
+      "sha256": "b49d5ff36454fbb0c64932994b39538c0bcf3b5b1509381bade61c086e3467e9"
+    },
+    "steammessages_clientnotificationtypes.proto": {
+      "upstream_path": "steam/steammessages_clientnotificationtypes.proto",
+      "sha256": "7fa6c58dd7af59dbc206c235a67f497f1d2320fabba7dd554c3219f5c9a298ad"
+    },
+    "steammessages_clientserver.proto": {
+      "upstream_path": "steam/steammessages_clientserver.proto",
+      "sha256": "fca809d35108dd06b60ec7bd09427505b0bb30d8c03d98b0fff3d7634b5165aa"
+    },
+    "steammessages_clientserver_2.proto": {
+      "upstream_path": "steam/steammessages_clientserver_2.proto",
+      "sha256": "29772a64601c8c3a1ce3427d4401e2483f0397f2e55ab0fdc861289a92833421"
+    },
+    "steammessages_clientserver_appinfo.proto": {
+      "upstream_path": "steam/steammessages_clientserver_appinfo.proto",
+      "sha256": "493713f7e293fcab7deffdd3d9a0a4bbea964b1d34f9901c9f4facd0ff0d9121"
+    },
+    "steammessages_clientserver_friends.proto": {
+      "upstream_path": "steam/steammessages_clientserver_friends.proto",
+      "sha256": "43cd4412d79a28c617092f5e6e881496193687c6358933b4f4b1fdfdef33d938"
+    },
+    "steammessages_clientserver_gameservers.proto": {
+      "upstream_path": "steam/steammessages_clientserver_gameservers.proto",
+      "sha256": "9e8f8235a9481a7d4260e94a2d2b0cef959424a807425707052fe2b7125533a9"
+    },
+    "steammessages_clientserver_lbs.proto": {
+      "upstream_path": "steam/steammessages_clientserver_lbs.proto",
+      "sha256": "8522ddd24db3c912d741aa6bf1083b50451b2b0a55c7a90927077ac832b77055"
+    },
+    "steammessages_clientserver_login.proto": {
+      "upstream_path": "steam/steammessages_clientserver_login.proto",
+      "sha256": "beedb1526f280ddc59133f4ca8987c1043837003d38fa50f3079c4bee24ced1b"
+    },
+    "steammessages_clientserver_mms.proto": {
+      "upstream_path": "steam/steammessages_clientserver_mms.proto",
+      "sha256": "163e492521bcc520ed0f35516883e2064d6cff72059f0baf7985f22f3ef78ee7"
+    },
+    "steammessages_clientserver_ucm.proto": {
+      "upstream_path": "steam/steammessages_clientserver_ucm.proto",
+      "sha256": "745b62de7ddb954588e590524ae6b09690fd0323a233f8cd990af9475a96179a"
+    },
+    "steammessages_clientserver_uds.proto": {
+      "upstream_path": "steam/steammessages_clientserver_uds.proto",
+      "sha256": "d1d2de29ce51a6b975bc290cc667252ec1af867a7f1f1beb04851571cf8ac2ad"
+    },
+    "steammessages_clientserver_userstats.proto": {
+      "upstream_path": "steam/steammessages_clientserver_userstats.proto",
+      "sha256": "eec49fa103457f141399a84d188413ffda340137d378bfef7dc5c485b32500c6"
+    },
+    "steammessages_clientserver_video.proto": {
+      "upstream_path": "steam/steammessages_clientserver_video.proto",
+      "sha256": "05055a45c4ee7ba1602caa943b01c61ffc287e1efe4aa97a1807497950ef6cf8"
+    },
+    "steammessages_cloud.steamclient.proto": {
+      "upstream_path": "steam/steammessages_cloud.steamclient.proto",
+      "sha256": "393d61fb47fb40a9ac9b6912c0e663502d52da72b4d7f5bd0f021e5bf8a9275c"
+    },
+    "steammessages_contentsystem.steamclient.proto": {
+      "upstream_path": "steam/steammessages_contentsystem.steamclient.proto",
+      "sha256": "2315d394e32e72e001b42e91be412df1e8e4a649651551833095ed415232db72"
+    },
+    "steammessages_credentials.steamclient.proto": {
+      "upstream_path": "steam/steammessages_credentials.steamclient.proto",
+      "sha256": "9c123882a94f3b7d8f6be7b2eba680edf87b98aabdc6ee6e3fe71fa074630719"
+    },
+    "steammessages_friendmessages.steamclient.proto": {
+      "upstream_path": "steam/steammessages_friendmessages.steamclient.proto",
+      "sha256": "f113560f05cc2a848fd85edd3a7c1f282953538bf3772a084c9926aa66cc663e"
+    },
+    "steammessages_notifications.steamclient.proto": {
+      "upstream_path": "steam/steammessages_notifications.steamclient.proto",
+      "sha256": "62e070d823e28e486651408c05619ba13d81903af19fdad4ecea3bf9d89a63db"
+    },
+    "steammessages_offline.steamclient.proto": {
+      "upstream_path": "steam/steammessages_offline.steamclient.proto",
+      "sha256": "fb8872a80d5bfbcf050fdbf02ae5c49e1047901c247a4cf7d8117af631e7d579"
+    },
+    "steammessages_player.steamclient.proto": {
+      "upstream_path": "steam/steammessages_player.steamclient.proto",
+      "sha256": "f92eeff48592306f60963473becb29a55d63e91c1859bf58c9a188d80d804c59"
+    },
+    "steammessages_unified_base.steamclient.proto": {
+      "upstream_path": "steam/steammessages_unified_base.steamclient.proto",
+      "sha256": "b1e07001d591f1df08a8e1f486ef4e08cd3addb429b000756f032b58e0119a3a"
+    }
+  }
+}

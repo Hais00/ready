@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+framework module ReadySteam {
+  umbrella header "ReadySteam.h"
+  export *
+  module * { export * }
+}

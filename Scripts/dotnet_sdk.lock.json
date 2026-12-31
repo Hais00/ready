@@ -1,0 +1,6 @@
+{
+  "description": "Microsoft .NET SDK used to build the managed Steam Windows worker (Windows/Ready.SteamHost)",
+  "version": "10.0.405",
+  "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/10.0.405/dotnet-sdk-10.0.405-osx-arm64.tar.gz",
+  "sha512": "4930fde3d05c805ea811953d18fdad639dc5b06d865a24a5cbfa19552ec136b5cd30795d73c9cac5df4ec7e3f8c9236df154d2edb3ee3adbee0156f674cf4543"
+}

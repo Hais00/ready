@@ -1,0 +1,597 @@
+SPDX-License-Identifier: LGPL-2.1-or-later
+Wine 12.0-rc1, https://gitlab.winehq.org/wine/wine.git
+Based on revision 42c95e676ec8d00245af5839d39ba330dc6576d0.
+macdrv, Copyright 2011, 2012, 2013 Ken Thomases for CodeWeavers Inc.
+
+Apple's D3DMetal looks up "macdrv_functions" in the process and uses all 24
+entries of the table that CrossOver's Mac driver exports, with its 120-byte
+window data: windows, Metal views, blocks on the main thread, registry and
+user32 calls. Export that table. In a window that Ready hosts, the view's
+layer is the hosted one and its bridge sees it before D3DMetal does, since
+D3DMetal keeps the address of nextDrawable from then on.
+
+diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -30,6 +30,7 @@ SOURCES = \
+ 	cocoa_opengl.m \
+ 	cocoa_status_item.m \
+ 	cocoa_window.m \
++	d3dmetal.c \
+ 	display.c \
+ 	dllmain.c \
+ 	event.c \
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3903,6 +3903,95 @@ - (void) dealloc
+ }
+ }
+ 
++/* The "Metal view" of D3DMetal (d3dmetal.c), which asks it for its frame besides the layer. In a window that
++ * Ready hosts the layer is the hosted one, and the view only follows the size of the window. */
++@interface WineD3DMetalView : WineMetalView
++{
++    CAMetalLayer* hosted_layer;
++}
++
++- (CAMetalLayer*) metalLayer;
++
++@end
++
++@implementation WineD3DMetalView
++
++- (instancetype) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device hostedLayer:(CAMetalLayer*)layer
++{
++    if ((self = [super initWithFrame:frame device:device])) hosted_layer = [layer retain];
++    return self;
++}
++
++- (CAMetalLayer*) metalLayer
++{
++    return hosted_layer ? hosted_layer : (CAMetalLayer*)self.layer;
++}
++
++- (void) dealloc
++{
++    [hosted_layer release];
++    [super dealloc];
++}
++
++@end
++
++/* VIEW is the content view of the window that shows the picture. A new view each time, unlike
++ * newMetalViewWithDevice: a game makes and releases swapchains on the same window as it likes. */
++WineMetalView *macdrv_create_d3dmetal_view(WineContentView *view, id<MTLDevice> device)
++{
++@autoreleasepool
++{
++    __block WineD3DMetalView *ret = nil;
++    __block void *hwnd = NULL;
++    __block CGRect bounds;
++    CAMetalLayer *layer = nil;
++
++    if (!view) return nil;
++    if (rwh_enabled)
++    {
++        OnMainThread(^{
++            hwnd = [(WineWindow *)[view window] hwnd];
++            bounds = cgrect_win_from_mac(NSRectToCGRect([view bounds]));
++        });
++        if (!hwnd || !(layer = rwh_surface_layer(hwnd, bounds))) return nil;
++        rwh_prepare_layer(layer);
++    }
++    OnMainThread(^{
++        NSView *earlier = nil;
++
++        for (NSView *other in [view subviews])
++            if ([other isKindOfClass:[WineD3DMetalView class]]) earlier = other;
++        ret = [[WineD3DMetalView alloc] initWithFrame:[view bounds] device:device hostedLayer:layer];
++        [ret setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
++        [view setAutoresizesSubviews:YES];
++        [view addSubview:ret positioned:earlier ? NSWindowAbove : NSWindowBelow relativeTo:earlier];
++        [(WineWindow *)[view window] windowDidDrawContent];
++    });
++    return ret;
++}
++}
++
++CAMetalLayer *macdrv_get_d3dmetal_layer(WineMetalView *view)
++{
++    __block CAMetalLayer *layer;
++
++    OnMainThread(^{ layer = [(WineD3DMetalView *)view metalLayer]; });
++    return layer;
++}
++
++WineContentView *macdrv_get_window_content_view(WineWindow *window)
++{
++    __block WineContentView *view;
++
++    OnMainThread(^{ view = (WineContentView *)[window contentView]; });
++    return view;
++}
++
++void macdrv_on_main_thread(void *block)
++{
++    OnMainThread((dispatch_block_t)block);
++}
++
+ id<WineMetalSwapChain> macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds)
+ {
+ @autoreleasepool
+diff --git a/dlls/winemac.drv/d3dmetal.c b/dlls/winemac.drv/d3dmetal.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/winemac.drv/d3dmetal.c
+@@ -0,0 +1,403 @@
++/*
++ * Mac driver table for Apple's D3DMetal
++ *
++ * Copyright 2026 Ready contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++/* The Unix side of D3DMetal (Game Porting Toolkit) looks "macdrv_functions" up in the process, to put
++ * its Metal layer into a window and to reach the registry and user32 from Unix code. The layout of
++ * the table and of the window data is CrossOver's; Wine itself uses neither. */
++
++#include "config.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "macdrv.h"
++#include "winreg.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
++
++struct d3dmetal_win_data
++{
++    HWND             hwnd;
++    WineWindow      *cocoa_window;
++    WineContentView *cocoa_view;
++    WineContentView *client_cocoa_view;
++    RECT             window_rect;
++    RECT             whole_rect;
++    RECT             client_rect;
++    int              pixel_format;
++    COLORREF         color_key;
++    HANDLE           drag_event;
++    unsigned int     on_screen : 1;
++    unsigned int     shaped : 1;
++    unsigned int     layered : 1;
++    unsigned int     ulw_layered : 1;
++    unsigned int     per_pixel_alpha : 1;
++    unsigned int     minimized : 1;
++    void            *reserved[2];
++};
++C_ASSERT( sizeof(struct d3dmetal_win_data) == 120 );
++
++static void init_display_devices( BOOL force )
++{
++}
++
++/* As get_win_data(), the caller holds the window's lock until release_window(). A child window has no
++ * Cocoa window of its own: its picture goes into the one of its top-level window. */
++static struct d3dmetal_win_data *get_window( HWND hwnd )
++{
++    struct d3dmetal_win_data *ret;
++    struct macdrv_win_data *data;
++    WineWindow *parent = NULL;
++
++    if (!(data = get_win_data( hwnd ))) return NULL;
++    if (!data->cocoa_window)
++    {
++        release_win_data( data );
++        parent = macdrv_get_cocoa_window( NtUserGetAncestor( hwnd, GA_ROOT ), FALSE );
++        if (!(data = get_win_data( hwnd ))) return NULL;
++    }
++    if (!(ret = calloc( 1, sizeof(*ret) )))
++    {
++        release_win_data( data );
++        return NULL;
++    }
++    ret->hwnd = hwnd;
++    ret->cocoa_window = data->cocoa_window ? data->cocoa_window : parent;
++    ret->cocoa_view = ret->cocoa_window ? macdrv_get_window_content_view( ret->cocoa_window ) : NULL;
++    ret->client_cocoa_view = ret->cocoa_view;
++    ret->window_rect = data->rects.window;
++    ret->whole_rect = data->rects.visible;
++    ret->client_rect = data->rects.client;
++    ret->color_key = CLR_INVALID;
++    ret->drag_event = data->drag_event;
++    ret->on_screen = data->on_screen;
++    ret->shaped = data->shaped;
++    ret->layered = data->layered;
++    ret->ulw_layered = data->ulw_layered;
++    ret->per_pixel_alpha = data->per_pixel_alpha;
++    ret->minimized = data->minimized;
++    ret->reserved[0] = data;
++    return ret;
++}
++
++static void release_window( struct d3dmetal_win_data *data )
++{
++    if (!data) return;
++    release_win_data( data->reserved[0] );
++    free( data );
++}
++
++static WineWindow *get_cocoa_window( HWND hwnd, BOOL require_on_screen )
++{
++    return macdrv_get_cocoa_window( hwnd, require_on_screen );
++}
++
++/* Registry with 8-bit names. They are UTF-8, as everything else on this side of Wine. */
++
++static BOOL is_string( DWORD type )
++{
++    return type == REG_SZ || type == REG_EXPAND_SZ || type == REG_MULTI_SZ;
++}
++
++/* Null-terminated, to be freed. The length is in bytes, without the terminator. */
++static WCHAR *to_unicode( const char *text, DWORD size, UNICODE_STRING *str )
++{
++    WCHAR *ret = malloc( (size + 1) * sizeof(WCHAR) );
++    DWORD len = 0;
++
++    if (!ret) return NULL;
++    if (size) RtlUTF8ToUnicodeN( ret, size * sizeof(WCHAR), &len, text, size );
++    ret[len / sizeof(WCHAR)] = 0;
++    if (str)
++    {
++        str->Buffer = ret;
++        str->Length = len;
++        str->MaximumLength = len + sizeof(WCHAR);
++    }
++    return ret;
++}
++
++static HKEY open_root( HKEY key, BOOL *close )
++{
++    static const WCHAR machineW[] = {'\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e'};
++    static const WCHAR userW[] = {'\\','R','e','g','i','s','t','r','y','\\','U','s','e','r'};
++    static const WCHAR classesW[] = {'\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e','\\',
++                                     'S','o','f','t','w','a','r','e','\\','C','l','a','s','s','e','s'};
++
++    *close = TRUE;
++    if (key == HKEY_LOCAL_MACHINE) return reg_open_key( NULL, machineW, sizeof(machineW) );
++    if (key == HKEY_USERS) return reg_open_key( NULL, userW, sizeof(userW) );
++    if (key == HKEY_CLASSES_ROOT) return reg_open_key( NULL, classesW, sizeof(classesW) );
++    if (key == HKEY_CURRENT_USER) return open_hkcu_key( "" );
++    *close = FALSE;
++    return key;
++}
++
++static LSTATUS open_key( HKEY parent, const char *name, BOOL create, HKEY *ret, DWORD *disposition )
++{
++    UNICODE_STRING str;
++    WCHAR *nameW;
++    HKEY root;
++    BOOL close;
++
++    if (!ret) return ERROR_INVALID_PARAMETER;
++    *ret = NULL;
++    if (!(root = open_root( parent, &close ))) return ERROR_INVALID_HANDLE;
++    if ((nameW = to_unicode( name ? name : "", name ? strlen( name ) : 0, &str )))
++    {
++        if (create) *ret = reg_create_key( root, nameW, str.Length, 0, disposition );
++        else *ret = reg_open_key( root, nameW, str.Length );
++        free( nameW );
++    }
++    if (close) NtClose( root );
++    return *ret ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
++}
++
++static LSTATUS WINAPI table_RegOpenKeyExA( HKEY key, LPCSTR name, DWORD options, REGSAM access, HKEY *ret )
++{
++    return open_key( key, name, FALSE, ret, NULL );
++}
++
++static LSTATUS WINAPI table_RegCreateKeyExA( HKEY key, LPCSTR name, DWORD reserved, LPSTR class, DWORD options, REGSAM access,
++                                             SECURITY_ATTRIBUTES *sa, HKEY *ret, DWORD *disposition )
++{
++    return open_key( key, name, TRUE, ret, disposition );
++}
++
++static LSTATUS WINAPI table_RegCloseKey( HKEY key )
++{
++    if (!key) return ERROR_INVALID_HANDLE;
++    if ((ULONG_PTR)key >= (ULONG_PTR)HKEY_CLASSES_ROOT) return ERROR_SUCCESS; /* predefined */
++    return RtlNtStatusToDosError( NtClose( key ));
++}
++
++static LSTATUS WINAPI table_RegQueryValueExA( HKEY key, LPCSTR name, DWORD *reserved, DWORD *type, BYTE *data, DWORD *count )
++{
++    ULONG size = offsetof( KEY_VALUE_PARTIAL_INFORMATION, Data[1024] );
++    KEY_VALUE_PARTIAL_INFORMATION *info = NULL, *grown;
++    UNICODE_STRING str;
++    NTSTATUS status;
++    WCHAR *nameW;
++    char *text = NULL;
++    LSTATUS ret;
++    HKEY root;
++    BOOL close;
++
++    if (data && !count) return ERROR_INVALID_PARAMETER;
++    if (!(root = open_root( key, &close ))) return ERROR_INVALID_HANDLE;
++    if (!(nameW = to_unicode( name ? name : "", name ? strlen( name ) : 0, &str ))) status = STATUS_NO_MEMORY;
++    else do
++    {
++        if (!(grown = realloc( info, size ))) { status = STATUS_NO_MEMORY; break; }
++        info = grown;
++        status = NtQueryValueKey( root, &str, KeyValuePartialInformation, info, size, &size );
++    } while (status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL);
++    if (close) NtClose( root );
++    free( nameW );
++
++    if (!(ret = status ? RtlNtStatusToDosError( status ) : ERROR_SUCCESS))
++    {
++        const void *value = info->Data;
++        DWORD len = info->DataLength;
++
++        if (is_string( info->Type ) && len)
++        {
++            if (!(text = malloc( len / sizeof(WCHAR) * 3 ))) ret = ERROR_NOT_ENOUGH_MEMORY;
++            else RtlUnicodeToUTF8N( text, info->DataLength / sizeof(WCHAR) * 3, &len, (const WCHAR *)info->Data, info->DataLength );
++            value = text;
++        }
++        if (!ret)
++        {
++            if (type) *type = info->Type;
++            if (data && *count < len) ret = ERROR_MORE_DATA;
++            else if (data && len) memcpy( data, value, len );
++            if (count) *count = len;
++        }
++        free( text );
++    }
++    free( info );
++    return ret;
++}
++
++static LSTATUS WINAPI table_RegSetValueExA( HKEY key, LPCSTR name, DWORD reserved, DWORD type, const BYTE *data, DWORD count )
++{
++    UNICODE_STRING str, text = {0};
++    NTSTATUS status = STATUS_NO_MEMORY;
++    WCHAR *nameW;
++    HKEY root;
++    BOOL close;
++
++    if (!(root = open_root( key, &close ))) return ERROR_INVALID_HANDLE;
++    if ((nameW = to_unicode( name ? name : "", name ? strlen( name ) : 0, &str )))
++    {
++        if (!is_string( type ) || !data) status = NtSetValueKey( root, &str, 0, type, data, count );
++        else if (count > 0x7ffe) status = STATUS_INVALID_PARAMETER;
++        else if (to_unicode( (const char *)data, count, &text )) status = NtSetValueKey( root, &str, 0, type, text.Buffer, text.Length );
++        free( text.Buffer );
++        free( nameW );
++    }
++    if (close) NtClose( root );
++    return RtlNtStatusToDosError( status );
++}
++
++/* user32 */
++
++/* The callback is Unix code: NtUserEnumDisplayMonitors() would run it in user mode, as x86-64. win32u numbers its
++ * monitors from 1. A mirrored one has the device of the one before it and is left out, as there. */
++static BOOL WINAPI table_EnumDisplayMonitors( HDC hdc, RECT *rect, MONITORENUMPROC proc, LPARAM param )
++{
++    struct { HMONITOR handle; MONITORINFOEXW info; } monitors[16], monitor;
++    unsigned int count = 0, handle, i;
++
++    for (handle = 1; handle <= 64 && count < ARRAY_SIZE(monitors); handle++)
++    {
++        monitor.handle = UlongToHandle( handle );
++        monitor.info.cbSize = sizeof(monitor.info);
++        if (!NtUserGetMonitorInfo( monitor.handle, (MONITORINFO *)&monitor.info )) continue;
++        for (i = 0; i < count; i++) if (!wcscmp( monitors[i].info.szDevice, monitor.info.szDevice )) break;
++        if (i < count) continue;
++        monitors[count++] = monitor;
++        /* the primary one first */
++        if (!(monitor.info.dwFlags & MONITORINFOF_PRIMARY)) continue;
++        monitors[count - 1] = monitors[0];
++        monitors[0] = monitor;
++    }
++
++    for (i = 0; i < count; i++)
++    {
++        RECT area = monitors[i].info.rcMonitor;
++        if (rect && !intersect_rect( &area, &area, rect )) continue;
++        if (!proc( monitors[i].handle, hdc, &area, param )) return FALSE;
++    }
++    return count > 0;
++}
++
++static BOOL WINAPI table_GetMonitorInfoA( HMONITOR monitor, MONITORINFO *info )
++{
++    MONITORINFOEXW wide = { .cbSize = sizeof(wide) };
++    DWORD len = 0;
++
++    if (info->cbSize == sizeof(MONITORINFO)) return NtUserGetMonitorInfo( monitor, info );
++    if (info->cbSize != sizeof(MONITORINFOEXA) || !NtUserGetMonitorInfo( monitor, (MONITORINFO *)&wide )) return FALSE;
++    info->rcMonitor = wide.rcMonitor;
++    info->rcWork = wide.rcWork;
++    info->dwFlags = wide.dwFlags;
++    RtlUnicodeToUTF8N( ((MONITORINFOEXA *)info)->szDevice, CCHDEVICENAME - 1, &len, wide.szDevice, lstrlenW( wide.szDevice ) * sizeof(WCHAR) );
++    ((MONITORINFOEXA *)info)->szDevice[len] = 0;
++    return TRUE;
++}
++
++static BOOL WINAPI table_AdjustWindowRectEx( RECT *rect, DWORD style, BOOL menu, DWORD ex_style )
++{
++    return NtUserAdjustWindowRect( rect, style, menu, ex_style, NtUserGetSystemDpiForProcess( NULL ));
++}
++
++static LONG_PTR WINAPI table_GetWindowLongPtrW( HWND hwnd, int offset )
++{
++    return NtUserGetWindowLongPtrW( hwnd, offset );
++}
++
++static BOOL WINAPI table_GetWindowRect( HWND hwnd, RECT *rect )
++{
++    return NtUserGetWindowRect( hwnd, rect, NtUserGetWinMonitorDpi( hwnd, MDT_DEFAULT ));
++}
++
++static BOOL WINAPI table_MoveWindow( HWND hwnd, int x, int y, int cx, int cy, BOOL repaint )
++{
++    return NtUserMoveWindow( hwnd, x, y, cx, cy, repaint );
++}
++
++static BOOL WINAPI table_SetWindowPos( HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags )
++{
++    return NtUserSetWindowPos( hwnd, after, x, y, cx, cy, flags );
++}
++
++static INT WINAPI table_GetSystemMetrics( INT index )
++{
++    return NtUserGetSystemMetrics( index );
++}
++
++static LONG_PTR WINAPI table_SetWindowLongPtrW( HWND hwnd, INT offset, LONG_PTR value )
++{
++    return NtUserSetWindowLongPtr( hwnd, offset, value, FALSE );
++}
++
++struct macdrv_functions_t
++{
++    void (*init_display_devices)(BOOL);
++    struct d3dmetal_win_data *(*get_win_data)(HWND);
++    void (*release_win_data)(struct d3dmetal_win_data *);
++    WineWindow *(*get_cocoa_window)(HWND, BOOL);
++    MTLDevice_id (*create_metal_device)(void);
++    void (*release_metal_device)(MTLDevice_id);
++    WineMetalView *(*view_create_metal_view)(WineContentView *, MTLDevice_id);
++    CAMetalLayer *(*view_get_metal_layer)(WineMetalView *);
++    void (*view_release_metal_view)(WineMetalView *);
++    void (*on_main_thread)(void *block);
++    LSTATUS (WINAPI *RegQueryValueExA)(HKEY, LPCSTR, DWORD *, DWORD *, BYTE *, DWORD *);
++    LSTATUS (WINAPI *RegSetValueExA)(HKEY, LPCSTR, DWORD, DWORD, const BYTE *, DWORD);
++    LSTATUS (WINAPI *RegOpenKeyExA)(HKEY, LPCSTR, DWORD, REGSAM, HKEY *);
++    LSTATUS (WINAPI *RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM, SECURITY_ATTRIBUTES *, HKEY *, DWORD *);
++    LSTATUS (WINAPI *RegCloseKey)(HKEY);
++    BOOL (WINAPI *EnumDisplayMonitors)(HDC, RECT *, MONITORENUMPROC, LPARAM);
++    BOOL (WINAPI *GetMonitorInfoA)(HMONITOR, MONITORINFO *);
++    BOOL (WINAPI *AdjustWindowRectEx)(RECT *, DWORD, BOOL, DWORD);
++    LONG_PTR (WINAPI *GetWindowLongPtrW)(HWND, int);
++    BOOL (WINAPI *GetWindowRect)(HWND, RECT *);
++    BOOL (WINAPI *MoveWindow)(HWND, int, int, int, int, BOOL);
++    BOOL (WINAPI *SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
++    INT (WINAPI *GetSystemMetrics)(INT);
++    LONG_PTR (WINAPI *SetWindowLongPtrW)(HWND, INT, LONG_PTR);
++};
++C_ASSERT( sizeof(struct macdrv_functions_t) == 24 * sizeof(void *) );
++
++__attribute__((visibility("default"))) const struct macdrv_functions_t macdrv_functions =
++{
++    init_display_devices,
++    get_window,
++    release_window,
++    get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    macdrv_create_d3dmetal_view,
++    macdrv_get_d3dmetal_layer,
++    macdrv_view_release_metal_view,
++    macdrv_on_main_thread,
++    table_RegQueryValueExA,
++    table_RegSetValueExA,
++    table_RegOpenKeyExA,
++    table_RegCreateKeyExA,
++    table_RegCloseKey,
++    table_EnumDisplayMonitors,
++    table_GetMonitorInfoA,
++    table_AdjustWindowRectEx,
++    table_GetWindowLongPtrW,
++    table_GetWindowRect,
++    table_MoveWindow,
++    table_SetWindowPos,
++    table_GetSystemMetrics,
++    table_SetWindowLongPtrW,
++};
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -481,6 +481,10 @@ extern void macdrv_view_release_metal_view(WineMetalView *view);
+ extern WineMetalSwapChain_id macdrv_create_view_swapchain(WineContentView *view);
+ extern WineMetalSwapChain_id macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds);
+ extern WineMetalSwapChain_id macdrv_create_hosted_swapchain(void* toplevel, CGRect bounds);
++extern WineMetalView *macdrv_create_d3dmetal_view(WineContentView *view, MTLDevice_id device);
++extern CAMetalLayer *macdrv_get_d3dmetal_layer(WineMetalView *view);
++extern WineContentView *macdrv_get_window_content_view(WineWindow *window);
++extern void macdrv_on_main_thread(void *block);
+ extern void ready_wine_hosted_configure(unsigned int pid, const unsigned short *image, unsigned int image_chars);
+ extern bool ready_wine_hosted_enabled(void);
+ extern bool ready_wine_hosted_managed(void);
+diff --git a/dlls/winemac.drv/ready_hosted.m b/dlls/winemac.drv/ready_hosted.m
+--- a/dlls/winemac.drv/ready_hosted.m
++++ b/dlls/winemac.drv/ready_hosted.m
+@@ -221,6 +221,31 @@ static int rwh_geometry(uint64_t hwnd, const struct rwh_geometry *geometry, void
+     return 1;
+ }
+ 
++static const struct rwh_bridge_v1 *rwh_load_bridge(void)
++{
++    const char *path = getenv("READY_WINE_HOSTED_BRIDGE");
++    if (!path || path[0] != '/') { fprintf(stderr, "ready-hosted: no bridge library\n"); _exit(78); }
++    if (!rwh_bridge_handle) rwh_bridge_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    rwh_bridge_entry entry = rwh_bridge_handle ? (rwh_bridge_entry)dlsym(rwh_bridge_handle, READY_WINE_HOSTED_ENTRY) : NULL;
++    const struct rwh_bridge_v1 *api = entry ? entry() : NULL;
++    if (!api || api->version != READY_WINE_HOSTED_ABI || api->size < sizeof(*api))
++    {
++        fprintf(stderr, "ready-hosted: bridge %s rejected (%s)\n", path, rwh_bridge_handle ? "ABI" : dlerror());
++        _exit(78);
++    }
++    return api;
++}
++
++/* D3DMetal keeps the layer's nextDrawable method as it finds it: the bridge must see its frames from the
++ * first one, so it prepares the layer before D3DMetal has it. A Vulkan driver asks the layer every time. */
++static void rwh_prepare_layer(CAMetalLayer *layer)
++{
++    rwh_main(^{
++        const struct rwh_bridge_v1 *api = rwh_load_bridge();
++        if (!api->prepare_layer(layer)) fprintf(stderr, "ready-hosted: the layer's frames cannot be observed\n");
++    });
++}
++
+ /* Main thread. The first surface connects to Ready; later surfaces (a new
+  * swapchain, another top-level window) reuse the same layer and context and
+  * only move input and size to their window. */
+@@ -248,16 +273,7 @@ static void rwh_export_attempt(uint64_t hwnd, unsigned int attempt)
+     }
+     if (rwh_bridge) return;
+ 
+-    const char *path = getenv("READY_WINE_HOSTED_BRIDGE");
+-    if (!path || path[0] != '/') { fprintf(stderr, "ready-hosted: no bridge library\n"); _exit(78); }
+-    if (!rwh_bridge_handle) rwh_bridge_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+-    rwh_bridge_entry entry = rwh_bridge_handle ? (rwh_bridge_entry)dlsym(rwh_bridge_handle, READY_WINE_HOSTED_ENTRY) : NULL;
+-    const struct rwh_bridge_v1 *api = entry ? entry() : NULL;
+-    if (!api || api->version != READY_WINE_HOSTED_ABI || api->size < sizeof(*api))
+-    {
+-        fprintf(stderr, "ready-hosted: bridge %s rejected (%s)\n", path, rwh_bridge_handle ? "ABI" : dlerror());
+-        _exit(78);
+-    }
++    const struct rwh_bridge_v1 *api = rwh_load_bridge();
+     struct rwh_process_info process = {sizeof(process), READY_WINE_HOSTED_ABI, rwh_windows_pid, getpid(), hwnd, rwh_pe, 0, 0};
+     while (process.pe_image_chars < 32767 && rwh_pe[process.pe_image_chars]) process.pe_image_chars++;
+     struct rwh_driver_callbacks callbacks = {sizeof(callbacks), READY_WINE_HOSTED_ABI, rwh_deliver_input, rwh_geometry};

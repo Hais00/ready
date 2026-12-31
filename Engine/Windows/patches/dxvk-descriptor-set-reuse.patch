@@ -1,0 +1,699 @@
+From: Ready maintainers
+Subject: Use descriptor sets with the same views again
+SPDX-License-Identifier: Zlib
+Upstream: https://github.com/doitsujin/dxvk.git
+Revision: 83247ae03db742faee609d31619a86dcdbfe0a3e
+Requires: dxvk-descriptor-heap-uploads.patch
+
+DXVK writes a new descriptor set for each draw whose bindings may have
+changed, which includes every change of the pipeline and every new command
+list. In most frames the textures of a draw are the ones it had in the frame
+before, and where the heap is only in the card's memory, each of these sets is
+copied there once more.
+
+Keep the sets that only have views in a range of the heap of their own, and
+find them by the views they contain. Each descriptor has a number that no other
+one ever gets, so a view that dies and one that takes its place in memory never
+get confused. Sets with constant buffers are written as before, since these
+move with nearly every draw. An app that never uses the same views again does
+not pay for the search: it is left alone for a while when nothing is found.
+
+dxvk.reuseDescriptorSets = False turns it off.
+
+Keep the upstream notices in each file. Original authors include Philip
+Rebohle and Joshua Ashton.
+
+diff --git a/dxvk.conf b/dxvk.conf
+index 4bbbca7c..2d401627 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -476,6 +476,20 @@
+ # dxvk.enableDescriptorHeapUploads = Auto
+ 
+ 
++# Controls whether to write descriptor sets once
++#
++# If enabled, sets of texture and buffer views stay in the descriptor heap, and any
++# draw that uses the same views in the same order uses the same set again. This does
++# not apply to sets with constant buffers, since those change with almost every draw.
++#
++# Supported values:
++# - Auto: Enable if descriptors need to be copied to device memory
++# - True: Always enable
++# - False: Always disable
++
++# dxvk.reuseDescriptorSets = Auto
++
++
+ # Controls image layout path
+ #
+ # Can be used to disable VK_KHR_unified_image_layouts usage on systems that
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 48cc2d76..a7f401d3 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -414,9 +414,11 @@ namespace dxvk {
+     // reset the descriptor range to not keep it alive for too
+     // long. Descriptor ranges are tracked when bound.
+     if (m_device->canUseDescriptorHeap() || m_device->canUseDescriptorBuffer()) {
+-      finishDescriptorRange();
++      finishDescriptorRange(m_descriptorRange, m_descriptorOffset);
++      finishDescriptorRange(m_reusableRange, m_reusableOffset);
+ 
+       m_descriptorRange = nullptr;
++      m_reusableRange = nullptr;
+       m_descriptorHeap = nullptr;
+     } else {
+       m_descriptorPool->updateStats(m_statCounters);
+@@ -868,7 +870,7 @@ namespace dxvk {
+ 
+ 
+   bool DxvkCommandList::createDescriptorRange() {
+-    finishDescriptorRange();
++    finishDescriptorRange(m_descriptorRange, m_descriptorOffset);
+ 
+     auto oldBaseAddress = m_descriptorRange
+       ? m_descriptorRange->getHeapInfo().gpuAddress
+@@ -954,7 +956,7 @@ namespace dxvk {
+     if (m_descriptorHeap == heap)
+       return;
+ 
+-    finishDescriptorRange();
++    finishDescriptorRange(m_descriptorRange, m_descriptorOffset);
+ 
+     m_descriptorHeap = std::move(heap);
+     m_descriptorRange = m_descriptorHeap->getRange();
+@@ -1065,11 +1067,13 @@ namespace dxvk {
+   }
+ 
+ 
+-  void DxvkCommandList::finishDescriptorRange() {
+-    countDescriptorStats(m_descriptorRange, m_descriptorOffset);
++  void DxvkCommandList::finishDescriptorRange(
++    const Rc<DxvkResourceDescriptorRange>& range,
++          VkDeviceSize                  baseOffset) {
++    countDescriptorStats(range, baseOffset);
+ 
+-    if (m_descriptorRange) {
+-      auto upload = m_descriptorRange->getUpload(m_descriptorOffset);
++    if (range) {
++      auto upload = range->getUpload(baseOffset);
+ 
+       if (upload.size)
+         m_descriptorUploads.push_back(upload);
+@@ -1077,6 +1081,20 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkCommandList::setReusableRange(
++          Rc<DxvkResourceDescriptorRange> range,
++          VkDeviceSize                  baseOffset) {
++    // Anything prior to the offset was written, and
++    // will be copied, by previous command lists.
++    finishDescriptorRange(m_reusableRange, m_reusableOffset);
++
++    m_reusableRange = std::move(range);
++    m_reusableOffset = baseOffset;
++
++    track(m_reusableRange);
++  }
++
++
+   VkCommandBuffer DxvkCommandList::recordDescriptorUploads() {
+     m_device->takeSamplerDescriptorUploads(m_descriptorUploads);
+ 
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 4c6dd3d8..297b0f63 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -478,6 +478,32 @@ namespace dxvk {
+       return m_descriptorRange->alloc(layout->getMemorySize());
+     }
+ 
++    /**
++     * \brief Finds or allocates descriptor memory for a list of descriptors
++     *
++     * If an earlier descriptor set has the same descriptors, returns that set
++     * without a map pointer. Otherwise, the returned memory must be filled with
++     * the given descriptors. The restrictions for \c allocateDescriptors apply.
++     * \param [in] layout Descriptor set layout
++     * \param [in] descriptorCount Number of descriptors in the set
++     * \param [in] descriptors View descriptors or null descriptors
++     * \returns Descriptor heap range
++     */
++    DxvkResourceBufferInfo reuseDescriptors(
++      const DxvkDescriptorSetLayout*      layout,
++            uint32_t                      descriptorCount,
++      const DxvkDescriptor* const*        descriptors) {
++      auto set = m_descriptorHeap->findSet(layout, descriptorCount, descriptors);
++
++      if (!set.range)
++        return allocateDescriptors(layout);
++
++      if (unlikely(m_reusableRange != set.range))
++        setReusableRange(set.range, set.allocationOffset);
++
++      return set.storage;
++    }
++
+     /**
+      * \brief Allocates storage for spec constant data
+      *
+@@ -1386,6 +1412,9 @@ namespace dxvk {
+     Rc<DxvkResourceDescriptorRange> m_descriptorRange;
+     VkDeviceSize                    m_descriptorOffset = 0u;
+ 
++    Rc<DxvkResourceDescriptorRange> m_reusableRange;
++    VkDeviceSize                    m_reusableOffset = 0u;
++
+     std::vector<DxvkDescriptorHeapUpload> m_descriptorUploads;
+ 
+     std::vector<DxvkGraphicsPipeline*> m_pipelines;
+@@ -1461,7 +1490,13 @@ namespace dxvk {
+ 
+     VkCommandBuffer allocateCommandBuffer(DxvkCmdBuffer type);
+ 
+-    void finishDescriptorRange();
++    void finishDescriptorRange(
++      const Rc<DxvkResourceDescriptorRange>& range,
++            VkDeviceSize                  baseOffset);
++
++    void setReusableRange(
++            Rc<DxvkResourceDescriptorRange> range,
++            VkDeviceSize                  baseOffset);
+ 
+     VkCommandBuffer recordDescriptorUploads();
+ 
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 28741ead..a735bcc0 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -7365,13 +7365,19 @@ namespace dxvk {
+ 
+       auto setLayout = pipelineLayout->getDescriptorSetLayout(setIndex);
+ 
+-      // Allocate descriptor set in memory and query heap offset
+-      auto setStorage = m_cmd->allocateDescriptors(setLayout);
+-      heapOffsets[setIndex] = setStorage.offset >> pipelineLayout->getDescriptorOffsetShift();
++      // If the set only has views, there may already be one with the same views. Can
++      // only allocate memory once we know which ones the set is going to use.
++      uint32_t uniformBufferCount = layout->getUniformBuffersInSet(pipelineLayoutType, setIndex).bindingCount;
++      bool canReuseSet = !uniformBufferCount && m_device->perfHints().reuseDescriptorSets;
++
++      DxvkResourceBufferInfo setStorage = { };
++
++      if (!canReuseSet)
++        setStorage = m_cmd->allocateDescriptors(setLayout);
+ 
+       // Allocate descriptor update entry to write descriptor pointers to
+-      auto e = m_descriptorWorker.allocEntry(setLayout, setStorage.mapPtr, range.bindingCount,
+-        layout->getUniformBuffersInSet(pipelineLayoutType, setIndex).bindingCount);
++      auto e = m_descriptorWorker.allocEntry(setLayout,
++        setStorage.mapPtr, range.bindingCount, uniformBufferCount);
+ 
+       size_t bufferCount = 0u;
+ 
+@@ -7462,6 +7468,18 @@ namespace dxvk {
+           }
+         }
+       }
++
++      if (canReuseSet) {
++        setStorage = m_cmd->reuseDescriptors(setLayout, range.bindingCount, e.descriptors);
++
++        if (setStorage.mapPtr)
++          m_descriptorWorker.setEntryMemory(setStorage.mapPtr);
++        else
++          m_descriptorWorker.removeEntry();
++      }
++
++      // Query heap offset of the set
++      heapOffsets[setIndex] = setStorage.offset >> pipelineLayout->getDescriptorOffsetShift();
+     }
+ 
+     if (unlikely(updateSpecData)) {
+diff --git a/src/dxvk/dxvk_descriptor.h b/src/dxvk/dxvk_descriptor.h
+index ad2c2aff..7c5525c2 100644
+--- a/src/dxvk/dxvk_descriptor.h
++++ b/src/dxvk/dxvk_descriptor.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <atomic>
++
+ #include "dxvk_include.h"
+ #include "dxvk_limits.h"
+ 
+@@ -27,8 +29,10 @@ namespace dxvk {
+     /** Legacy view handle or buffer info, can be passed
+      *  directly to WriteDescriptorSet and friends */
+     DxvkLegacyDescriptor legacy;
+-    /** Explicit padding to make msvc happy */
+-    uint64_t reserved;
++    /** Unique number for view descriptors and null descriptors.
++     *  Unlike the address of this structure, it is never used
++     *  again for a descriptor with different data. */
++    uint64_t cookie;
+     /** Actual descriptor data */
+     std::array<char, 256u> descriptor;
+ 
+@@ -44,6 +48,15 @@ namespace dxvk {
+       result.size = descriptor.size();
+       return result;
+     }
++
++    /**
++     * \brief Allocates a unique number
++     * \returns Unique number. Will never be zero.
++     */
++    static uint64_t allocCookie() {
++      static std::atomic<uint64_t> s_cookie = { 0u };
++      return ++s_cookie;
++    }
+   };
+ 
+ 
+diff --git a/src/dxvk/dxvk_descriptor_heap.cpp b/src/dxvk/dxvk_descriptor_heap.cpp
+index 9f9bf47e..5acf5ae9 100644
+--- a/src/dxvk/dxvk_descriptor_heap.cpp
++++ b/src/dxvk/dxvk_descriptor_heap.cpp
+@@ -1,5 +1,6 @@
+ #include "dxvk_descriptor_heap.h"
+ #include "dxvk_device.h"
++#include "dxvk_pipelayout.h"
+ 
+ namespace dxvk {
+ 
+@@ -53,7 +54,7 @@ namespace dxvk {
+     DxvkResourceDescriptorRange* newRange = nullptr;
+ 
+     for (auto& r : m_ranges) {
+-      if (!r.isInUse()) {
++      if (!r.isInUse() && &r != m_setRange) {
+         newRange = &r;
+ 
+         if (r.getHeapInfo().gpuAddress == baseAddress)
+@@ -71,17 +72,142 @@ namespace dxvk {
+   }
+ 
+ 
++  DxvkReusableDescriptorSet DxvkResourceDescriptorHeap::findSet(
++    const DxvkDescriptorSetLayout*      layout,
++          uint32_t                      descriptorCount,
++    const DxvkDescriptor* const*        descriptors) {
++    DxvkReusableDescriptorSet result = { };
++
++    if (m_setSkips) {
++      m_setSkips -= 1u;
++      return result;
++    }
++
++    // Offsets are relative to the bound heap, so the set must be in the same buffer
++    if (unlikely(!m_setRange || m_setRange->getHeapInfo().gpuAddress != m_currentRange->getHeapInfo().gpuAddress)) {
++      if (!resetSets())
++        return result;
++    }
++
++    // Write the key to where it needs to be if the set is new
++    size_t keyIndex = m_setKeys.size();
++    size_t keySize = descriptorCount + 1u;
++
++    m_setKeys.resize(keyIndex + keySize);
++    uint64_t* key = &m_setKeys[keyIndex];
++
++    key[0u] = uint64_t(reinterpret_cast<uintptr_t>(layout));
++
++    for (uint32_t i = 0u; i < descriptorCount; i++)
++      key[i + 1u] = descriptors[i]->cookie;
++
++    uint64_t hash = 0u;
++
++    for (size_t i = 0u; i < keySize; i++) {
++      hash = (hash ^ key[i]) * 0x9e3779b97f4a7c15ull;
++      hash ^= hash >> 32u;
++    }
++
++    // Zero indicates that a slot is not used
++    hash |= 1ull << 63u;
++
++    uint32_t slot = uint32_t(hash) % SetSlotCount;
++
++    while (m_sets[slot].hash) {
++      const auto& entry = m_sets[slot];
++
++      // The number of descriptors can only be different if the layout is
++      if (entry.hash == hash && m_setKeys[entry.key] == key[0u]
++       && std::equal(key + 1u, key + keySize, &m_setKeys[entry.key + 1u])) {
++        result.range = m_setRange;
++        result.allocationOffset = m_setRange->getAllocationOffset();
++        result.storage.offset = m_setRange->getRangeInfo().offset + entry.offset;
++
++        m_setKeys.resize(keyIndex);
++        m_setHits += 1u;
++        return result;
++      }
++
++      slot = (slot + 1u) % SetSlotCount;
++    }
++
++    if (unlikely(m_setCount == MaxSetCount || !m_setRange->testAllocation(layout->getMemorySize()))) {
++      m_setKeys.resize(keyIndex);
++
++      // If most sets were only used once, the app probably creates new views all the
++      // time or binds them in random order. Do not waste any more time, but try again
++      // later since the app may do something else entirely by then.
++      if (m_setHits < m_setCount / 4u) {
++        m_setSkips = m_setCount * 16u;
++        m_setHits = m_setCount = 0u;
++        m_setRange = nullptr;
++        return result;
++      }
++
++      return resetSets()
++        ? findSet(layout, descriptorCount, descriptors)
++        : result;
++    }
++
++    result.range = m_setRange;
++    result.allocationOffset = m_setRange->getAllocationOffset();
++    result.storage = m_setRange->alloc(layout->getMemorySize());
++
++    auto& entry = m_sets[slot];
++    entry.hash = hash;
++    entry.key = uint32_t(keyIndex);
++    entry.offset = uint32_t(result.allocationOffset);
++
++    m_setCount += 1u;
++    return result;
++  }
++
++
++  bool DxvkResourceDescriptorHeap::resetSets() {
++    auto baseAddress = m_currentRange->getHeapInfo().gpuAddress;
++
++    m_setRange = nullptr;
++    m_setHits = 0u;
++    m_setCount = 0u;
++
++    for (auto& r : m_ranges) {
++      if (!r.isInUse() && &r != m_currentRange && r.getHeapInfo().gpuAddress == baseAddress) {
++        m_setRange = &r;
++        break;
++      }
++    }
++
++    // Do not take any range that the ring needs. This is
++    // only the case if a lot of descriptors are in flight.
++    if (!m_setRange) {
++      m_setSkips = SetSlotCount;
++      return false;
++    }
++
++    m_setRange->reset();
++    m_setKeys.clear();
++    m_sets.assign(SetSlotCount, SetEntry());
++    return true;
++  }
++
++
+   DxvkResourceDescriptorRange* DxvkResourceDescriptorHeap::addRanges() {
+     // Use a fixed heap size regardless of descriptor size. This avoids
+     // creating unnecessarily large buffers in simple apps on devices
+     // that have pathologically large descriptors.
+-    constexpr VkDeviceSize MaxHeapSize = env::is32BitHostPlatform() ? (4ull << 20) : (8ull << 20);
+     constexpr VkDeviceSize SliceCount = 8u;
+ 
++    VkDeviceSize maxHeapSize = env::is32BitHostPlatform() ? (4ull << 20) : (8ull << 20);
++
++    // Reusable sets all need to fit into one slice in order to be useful. If a frame
++    // needs more sets than that, they would replace each other before getting used again.
++    if (m_device->perfHints().reuseDescriptorSets && !env::is32BitHostPlatform())
++      maxHeapSize *= 2u;
++
+     // Check selected heap size against device capabilities. If the device
+     // gives us indices in place of real descriptors, we might only get a
+     // smaller maximum supported size as well.
+-    VkDeviceSize deviceHeapSize = MaxHeapSize;
++    VkDeviceSize deviceHeapSize = maxHeapSize;
+     VkDeviceSize deviceDescriptorAlignment = m_device->getDescriptorProperties().getDescriptorSetAlignment();
+ 
+     if (m_device->canUseDescriptorHeap()) {
+@@ -93,7 +219,7 @@ namespace dxvk {
+       deviceHeapSize = std::min(deviceHeapSize, m_device->properties().extDescriptorBuffer.maxResourceDescriptorBufferRange);
+ 
+     // Ensure that the selected slice size meets all alignment requirements.
+-    VkDeviceSize sliceSize = std::min(MaxHeapSize, deviceHeapSize) / SliceCount;
++    VkDeviceSize sliceSize = std::min(maxHeapSize, deviceHeapSize) / SliceCount;
+     sliceSize &= ~(deviceDescriptorAlignment - 1u);
+ 
+     // Create buffer and add ranges all using one slice of that new buffer
+diff --git a/src/dxvk/dxvk_descriptor_heap.h b/src/dxvk/dxvk_descriptor_heap.h
+index 55a2eda2..3f12ff6e 100644
+--- a/src/dxvk/dxvk_descriptor_heap.h
++++ b/src/dxvk/dxvk_descriptor_heap.h
+@@ -1,12 +1,14 @@
+ #pragma once
+ 
+ #include <list>
++#include <vector>
+ 
+ #include "dxvk_buffer.h"
+ #include "dxvk_descriptor_info.h"
+ 
+ namespace dxvk {
+ 
++  class DxvkDescriptorSetLayout;
+   class DxvkDevice;
+   class DxvkResourceDescriptorHeap;
+ 
+@@ -199,10 +201,30 @@ namespace dxvk {
+   };
+ 
+ 
++  /**
++   * \brief Descriptor set that can be used more than once
++   */
++  struct DxvkReusableDescriptorSet {
++    /** Range that contains the set. If this is \c nullptr, the set
++     *  must be allocated from the current descriptor range instead. */
++    DxvkResourceDescriptorRange* range = nullptr;
++    /** Allocation offset of the range, prior to allocating the set */
++    VkDeviceSize allocationOffset = 0u;
++    /** Descriptor set memory. The map pointer is only set
++     *  if the caller has to write descriptors to the set. */
++    DxvkResourceBufferInfo storage = { };
++  };
++
++
+   /**
+    * \brief Resource descriptor heap
+    *
+    * Manages descriptor memory for view and buffer descriptors.
++   *
++   * One range is not part of the ring, and keeps descriptor sets that later draws and
++   * command lists can use again. Sets are only ever added to that range, so everything
++   * the GPU may be reading stays as it is. Once it is full, an unused range takes its
++   * place, and starts out empty. Any command list that uses the old one keeps it alive.
+    */
+   class DxvkResourceDescriptorHeap {
+ 
+@@ -254,8 +276,34 @@ namespace dxvk {
+      */
+     Rc<DxvkResourceDescriptorRange> allocRange();
+ 
++    /**
++     * \brief Finds or allocates a descriptor set for a list of descriptors
++     *
++     * The set will be in the same buffer as the current descriptor range. The
++     * caller must keep the returned range alive for as long as it uses the set.
++     * \param [in] layout Descriptor set layout
++     * \param [in] descriptorCount Number of descriptors in the set
++     * \param [in] descriptors Descriptors. Must all have a cookie.
++     * \returns Descriptor set, may be empty
++     */
++    DxvkReusableDescriptorSet findSet(
++      const DxvkDescriptorSetLayout*      layout,
++            uint32_t                      descriptorCount,
++      const DxvkDescriptor* const*        descriptors);
++
+   private:
+ 
++    /// Reusable set. The key is an array of numbers, with
++    /// the layout first and then a cookie per descriptor.
++    struct SetEntry {
++      uint64_t hash   = 0u;
++      uint32_t key    = 0u;
++      uint32_t offset = 0u;
++    };
++
++    constexpr static uint32_t SetSlotCount  = 16384u;
++    constexpr static uint32_t MaxSetCount   = SetSlotCount / 4u * 3u;
++
+     DxvkDevice*           m_device    = nullptr;
+     std::atomic<uint32_t> m_useCount  = { 0u };
+ 
+@@ -265,6 +313,19 @@ namespace dxvk {
+ 
+     DxvkResourceDescriptorRange* m_currentRange = nullptr;
+ 
++    // This cannot be a strong reference since any range
++    // that is in use keeps the entire heap alive.
++    DxvkResourceDescriptorRange* m_setRange = nullptr;
++
++    std::vector<SetEntry> m_sets;
++    std::vector<uint64_t> m_setKeys;
++
++    uint32_t              m_setCount = 0u;
++    uint32_t              m_setHits  = 0u;
++    uint32_t              m_setSkips = 0u;
++
++    bool resetSets();
++
+     DxvkResourceDescriptorRange* addRanges();
+ 
+     Rc<DxvkBuffer> createBuffer(VkDeviceSize baseSize);
+diff --git a/src/dxvk/dxvk_descriptor_info.cpp b/src/dxvk/dxvk_descriptor_info.cpp
+index 69648590..1845268a 100644
+--- a/src/dxvk/dxvk_descriptor_info.cpp
++++ b/src/dxvk/dxvk_descriptor_info.cpp
+@@ -375,6 +375,8 @@ namespace dxvk {
+ 
+         VkHostAddressRangeEXT nullData = m_nullDescriptors[type].getHostAddressRange();
+         vkd->vkWriteResourceDescriptorsEXT(vkd->device(), 1u, &nullInfo, &nullData);
++
++        m_nullDescriptors[type].cookie = DxvkDescriptor::allocCookie();
+       }
+     }
+ 
+@@ -414,6 +416,8 @@ namespace dxvk {
+ 
+         vk->vkGetDescriptorEXT(vk->device(),
+           &nullInfo, s.second, m_nullDescriptors[type].descriptor.data());
++
++        m_nullDescriptors[type].cookie = DxvkDescriptor::allocCookie();
+       }
+     }
+ 
+diff --git a/src/dxvk/dxvk_descriptor_worker.h b/src/dxvk/dxvk_descriptor_worker.h
+index 7681e781..1f099011 100644
+--- a/src/dxvk/dxvk_descriptor_worker.h
++++ b/src/dxvk/dxvk_descriptor_worker.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ 
+ #include "dxvk_descriptor_heap.h"
+@@ -107,6 +108,35 @@ namespace dxvk {
+       return result;
+     }
+ 
++    /**
++     * \brief Sets descriptor memory for the most recent entry
++     *
++     * Useful if the memory is not known before all the descriptors are.
++     * Must be called before allocating another entry.
++     * \param [in] descriptorMemory Allocated descriptor storage
++     */
++    void setEntryMemory(void* descriptorMemory) {
++      auto* block = getBlock();
++      block->ranges[block->rangeCount - 1u].descriptorMemory = descriptorMemory;
++    }
++
++    /**
++     * \brief Removes the most recent entry
++     *
++     * Useful if the descriptors do not need to be written after all.
++     * Must be called before allocating another entry.
++     */
++    void removeEntry() {
++      auto* block = getBlock();
++      auto& range = block->ranges[--block->rangeCount];
++
++      block->descriptorCount -= range.descriptorCount;
++      block->bufferCount -= range.bufferCount;
++
++      std::fill_n(&block->descriptors[block->descriptorCount], range.descriptorCount, nullptr);
++      range = DxvkDescriptorCopyRange();
++    }
++
+     /**
+      * \brief Flushes pending copies and retrieves sync handle
+      *
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index c609a8c8..5179e4f3 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -735,6 +735,13 @@ namespace dxvk {
+     hints.useDescriptorHeapUploads = descriptorHeapUploads
+       && (canUseDescriptorHeap() || canUseDescriptorBuffer());
+ 
++    // Looking for a set is not free. It mostly pays off if it saves a copy.
++    bool reuseDescriptorSets = hints.useDescriptorHeapUploads;
++
++    applyTristate(reuseDescriptorSets, m_options.reuseDescriptorSets);
++    hints.reuseDescriptorSets = reuseDescriptorSets
++      && (canUseDescriptorHeap() || canUseDescriptorBuffer());
++
+     return hints;
+   }
+ 
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index c108e4bc..6f390fa8 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -46,6 +46,7 @@ namespace dxvk {
+     VkBool32 preferDescriptorByteOffsets: 1;
+     VkBool32 preferCachedMemory         : 1;
+     VkBool32 useDescriptorHeapUploads   : 1;
++    VkBool32 reuseDescriptorSets        : 1;
+   };
+   
+   /**
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 31c1164f..5f490b58 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -179,6 +179,7 @@ namespace dxvk {
+       }
+     }
+ 
++    descriptor.cookie = DxvkDescriptor::allocCookie();
+     return &descriptor;
+   }
+ 
+@@ -286,6 +287,7 @@ namespace dxvk {
+         descriptor.descriptor.data());
+     }
+ 
++    descriptor.cookie = DxvkDescriptor::allocCookie();
+     return &descriptor;
+   }
+ 
+diff --git a/src/dxvk/dxvk_options.cpp b/src/dxvk/dxvk_options.cpp
+index 23cce633..2a2d2399 100644
+--- a/src/dxvk/dxvk_options.cpp
++++ b/src/dxvk/dxvk_options.cpp
+@@ -10,6 +10,7 @@ namespace dxvk {
+     enableDescriptorHeap  = config.getOption<Tristate>("dxvk.enableDescriptorHeap",   Tristate::Auto);
+     enableDescriptorBuffer = config.getOption<Tristate>("dxvk.enableDescriptorBuffer", Tristate::Auto);
+     enableDescriptorHeapUploads = config.getOption<Tristate>("dxvk.enableDescriptorHeapUploads", Tristate::Auto);
++    reuseDescriptorSets   = config.getOption<Tristate>("dxvk.reuseDescriptorSets",    Tristate::Auto);
+     enableDescriptorUpdateTemplates = config.getOption<bool>("dxvk.enableDescriptorUpdateTemplates", false);
+     enableUnifiedImageLayout = config.getOption<bool> ("dxvk.enableUnifiedImageLayouts", true);
+     enableImplicitResolves = config.getOption<bool>   ("dxvk.enableImplicitResolves", true);
+diff --git a/src/dxvk/dxvk_options.h b/src/dxvk/dxvk_options.h
+index 726dcb7a..26cdf7a1 100644
+--- a/src/dxvk/dxvk_options.h
++++ b/src/dxvk/dxvk_options.h
+@@ -33,6 +33,9 @@ namespace dxvk {
+     /// Enable descriptor heaps in device-only memory
+     Tristate enableDescriptorHeapUploads = Tristate::Auto;
+ 
++    /// Use descriptor sets with the same views again
++    Tristate reuseDescriptorSets = Tristate::Auto;
++
+     /// Enable unified image layout path
+     bool enableUnifiedImageLayout = true;
+ 

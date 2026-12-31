@@ -1,0 +1,594 @@
+--- a/crates/metal2vulkan-runtime/src/bound.rs
++++ b/crates/metal2vulkan-runtime/src/bound.rs
+@@ -29,10 +29,10 @@
+ //! at the slot's address and pushes no word, so a changed bind offset changes its descriptor.
+ //! Where a dispatch's descriptors begin the set the command buffer bound last in
+ //! its current Vulkan command buffer, nothing is written or bound
+-//! ([`Metrics::buffer_sets_held`](crate::Metrics::buffer_sets_held)); where they begin the set it
+-//! wrote last, which a new Vulkan command buffer of the same command buffer has not bound, that set
+-//! is bound again, also held; else the command buffer takes the next set of its own, writes it and
+-//! binds it ([`Metrics::buffer_sets_written`](crate::Metrics::buffer_sets_written)). Each bound
++//! ([`Metrics::buffer_sets_held`](crate::Metrics::buffer_sets_held)). The command buffer also
++//! remembers the preceding set, rebinding it on an exact hit. A Vulkan segment change invalidates
++//! the bind, not the contents of either set. A miss takes the next set of the command buffer's,
++//! writes it and binds it ([`Metrics::buffer_sets_written`](crate::Metrics::buffer_sets_written)). Each bound
+ //! dispatch counts in [`Metrics::bound_dispatches`](crate::Metrics::bound_dispatches).
+ //!
+ //! The device's sets live in pools, each of the sets of one size and of the same number of slots,
+@@ -78,6 +78,7 @@
+ use crate::error::Error;
+ use crate::memory::QUIET_NANOS;
+ use ash::vk;
++use ash::vk::Handle;
+ use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
+ use std::mem::MaybeUninit;
+@@ -173,6 +174,18 @@
+ /// place, rather than a storage buffer at its place (`DeviceProfile::binds_constant_buffers`); a
+ /// null descriptor is the null handle, 0 and `VK_WHOLE_SIZE`.
+ pub(crate) type Descriptor = (vk::Buffer, u64, u64, bool, u64);
++
++/// One slot's contribution to a lookup tag, accumulated while filling or changing the descriptors.
++/// A tag can only rule out a hit: every hit still checks the exact descriptor values.
++pub(crate) fn view_key(index: usize, (buffer, offset, range, uniform, address): Descriptor) -> u64 {
++    let bits = buffer.as_raw().rotate_left(11)
++        ^ offset.rotate_left(21)
++        ^ range.rotate_left(33)
++        ^ address.rotate_left(47)
++        ^ u64::from(uniform);
++    bits.wrapping_mul(0x9e37_79b9_7f4a_7c15)
++        .rotate_left((index as u32).wrapping_mul(13))
++}
+ 
+ /// The null descriptor of a binding nothing is bound to, a uniform buffer's where `uniform`.
+ pub(crate) const fn null(uniform: bool) -> Descriptor {
+@@ -563,17 +576,64 @@
+     }
+ }
+ 
+-/// What a command buffer bound of set 0 in its current Vulkan command buffer: the set it wrote
+-/// last, its size and its descriptors, and whether that Vulkan command buffer has it bound.
++/// Descriptors a dispatch wants, with a tag for fast rejection on an exact-size miss.
++#[derive(Clone, Copy)]
++pub(crate) struct ViewLookup<'a> {
++    pub(crate) size: Size,
++    pub(crate) descriptors: &'a [Descriptor],
++    pub(crate) key: u64,
++    /// Valid only for the current entry, which was the last set selected.
++    pub(crate) same: bool,
++}
++
++#[derive(Clone, Copy)]
++#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
++enum Backing {
++    Set(vk::DescriptorSet),
++    Region { block: u64, offset: u64 },
++}
++
++#[derive(Default)]
++struct Entry {
++    backing: Option<(Size, Backing)>,
++    descriptors: Vec<Descriptor>,
++    key: u64,
++}
++
++impl Entry {
++    fn current(&self, lookup: ViewLookup<'_>) -> Option<Backing> {
++        let (size, backing) = self.backing?;
++        let exact_len = self.descriptors.len() == lookup.descriptors.len();
++        let matches = size == lookup.size
++            && (lookup.same || ((!exact_len || self.key == lookup.key)
++                && self.descriptors.starts_with(lookup.descriptors)));
++        matches.then_some(backing)
++    }
++
++    fn previous(&self, lookup: ViewLookup<'_>) -> Option<Backing> {
++        let (size, backing) = self.backing?;
++        let matches = size == lookup.size
++            && self.descriptors.len() == lookup.descriptors.len()
++            && self.key == lookup.key
++            && self.descriptors.as_slice() == lookup.descriptors;
++        matches.then_some(backing)
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(crate) enum SetUse {
++    Current,
++    Previous,
++    Written,
++}
++
++/// The two most recently selected immutable sets of set 0 in this command buffer. The pool runs
++/// and ring bytes belong to this command buffer until retirement, even when both entries change.
+ #[derive(Default)]
+ pub(crate) struct Held {
+-    set: Option<(vk::DescriptorSet, Size)>,
+-    descriptors: Vec<Descriptor>,
++    current: Entry,
++    previous: Entry,
+     bound: bool,
+-    /// Where the descriptors lie in descriptor buffers (`crate::descriptor_buffer`), in place of
+-    /// `set`: the size of set 0 written last into the ring, its ring block's address and its
+-    /// offset there.
+-    region: Option<(Size, u64, u64)>,
+ }
+ 
+ impl Held {
+@@ -583,48 +643,51 @@
+         self.bound = false;
+     }
+ 
+-    /// Whether the current Vulkan command buffer has the set written last bound.
++    /// Whether the current Vulkan command buffer has the selected set bound.
+     pub(crate) fn is_bound(&self) -> bool {
+         self.bound
+     }
+ 
+-    /// In descriptor buffers, the block and offset of the set of `size` written last, where its
+-    /// descriptors begin with `descriptors`; `same`, as [`bind`](Self::bind) takes it.
+-    pub(crate) fn region(
+-        &self,
+-        size: Size,
+-        descriptors: &[Descriptor],
+-        same: bool,
+-    ) -> Option<(u64, u64)> {
+-        self.region
+-            .filter(|&(of, ..)| of == size && (same || self.descriptors.starts_with(descriptors)))
+-            .map(|(_, block, offset)| (block, offset))
+-    }
+-
+-    /// In descriptor buffers, keeps the set of `size` written at `offset` of the ring block at
+-    /// `block`, its first bindings holding `descriptors`.
+-    pub(crate) fn wrote_region(
+-        &mut self,
+-        (size, block, offset): (Size, u64, u64),
+-        descriptors: &[Descriptor],
+-    ) {
+-        self.region = Some((size, block, offset));
+-        self.descriptors.clear();
+-        self.descriptors.extend_from_slice(descriptors);
+-    }
+-
+-    /// The current Vulkan command buffer has the set written last bound.
++    fn select(&mut self, lookup: ViewLookup<'_>) -> Option<(Backing, SetUse)> {
++        if let Some(backing) = self.current.current(lookup) {
++            return Some((backing, SetUse::Current));
++        }
++        let backing = self.previous.previous(lookup)?;
++        std::mem::swap(&mut self.current, &mut self.previous);
++        self.unbound();
++        Some((backing, SetUse::Previous))
++    }
++
++    fn remember(&mut self, lookup: ViewLookup<'_>, backing: Backing) {
++        std::mem::swap(&mut self.current, &mut self.previous);
++        self.current.backing = Some((lookup.size, backing));
++        self.current.descriptors.clear();
++        self.current.descriptors.extend_from_slice(lookup.descriptors);
++        self.current.key = lookup.key;
++        self.unbound();
++    }
++
++    /// Selects the ring region of a matching descriptor buffer. A previous hit needs a new bind.
++    pub(crate) fn region(&mut self, lookup: ViewLookup<'_>) -> Option<((u64, u64), SetUse)> {
++        self.select(lookup).map(|(backing, use_kind)| match backing {
++            Backing::Region { block, offset } => ((block, offset), use_kind),
++            Backing::Set(_) => unreachable!("this command buffer uses descriptor regions"),
++        })
++    }
++
++    /// Keeps the dispatch's immutable descriptor bytes at `offset` of the ring block at `block`.
++    pub(crate) fn wrote_region(&mut self, lookup: ViewLookup<'_>, (block, offset): (u64, u64)) {
++        self.remember(lookup, Backing::Region { block, offset });
++    }
++
++    /// The current Vulkan command buffer has the selected set bound.
+     pub(crate) fn now_bound(&mut self) {
+         self.bound = true;
+     }
+ 
+-    /// Binds a set of `size`, the bound kernel's, whose first bindings hold `descriptors`, into
+-    /// `command` at set 0 of that size's layout: the held set where it is of that size and its
+-    /// descriptors begin with them (bound again where `command` does not hold it), else the next of
+-    /// `sets`, written in one call, which ends with a null at each binding the set's last write
+-    /// named a buffer at and this one does not write ([`Pooled::named`]): the set then names a
+-    /// buffer only where `descriptors` do. Whether a set was written. Where `same`, the held set
+-    /// begins with `descriptors`: they are those of the last bind.
++    /// Selects and binds set 0, writing a fresh set from `sets` only where neither held version
++    /// can serve the dispatch. As on the old path, a pooled set is nulled where it named a buffer
++    /// on a previous command buffer and the new write does not name one.
+     ///
+     /// # Safety
+     ///
+@@ -634,34 +697,26 @@
+         &mut self,
+         core: &Core,
+         (command, sets): (vk::CommandBuffer, &mut Sets),
+-        (descriptors, size, same): (&[Descriptor], Size, bool),
+-    ) -> Result<bool, Error> {
+-        debug_assert_eq!(
+-            size,
+-            Size::of(descriptors.len()),
+-            "the bound pipeline's size"
+-        );
++        lookup: ViewLookup<'_>,
++    ) -> Result<SetUse, Error> {
++        let ViewLookup { size, descriptors, same, .. } = lookup;
++        debug_assert_eq!(size, Size::of(descriptors.len()), "the bound pipeline's size");
+         debug_assert!(
+-            !same || self.descriptors.starts_with(descriptors),
+-            "the last bind's descriptors, which the held set begins with"
++            !same || self.current.descriptors.starts_with(descriptors),
++            "the last bind's descriptors, which the current set begins with"
+         );
+         if same && self.bound {
+-            return Ok(false);
+-        }
+-        // A set the kernel's own size binds: the one held may be of another, whose dispatches came
+-        // between this one and the last of the same arguments.
+-        let held = (self.set)
+-            .filter(|&(_, of)| of == size && (same || self.descriptors.starts_with(descriptors)));
+-        let (set, written) = match held {
+-            Some(_) if self.bound => return Ok(false),
+-            Some((set, _)) => (set, false),
++            return Ok(SetUse::Current);
++        }
++        let (set, use_kind) = match self.select(lookup) {
++            Some(_) if self.bound => return Ok(SetUse::Current),
++            Some((Backing::Set(set), use_kind)) => (set, use_kind),
++            Some((Backing::Region { .. }, _)) => unreachable!("this command buffer uses sets"),
+             None => {
+                 let (set, named) = sets.take(core, (&core.buffer_sets, size))?;
+                 write(core, (set, named), descriptors);
+-                self.set = Some((set, size));
+-                self.descriptors.clear();
+-                self.descriptors.extend_from_slice(descriptors);
+-                (set, true)
++                self.remember(lookup, Backing::Set(set));
++                (set, SetUse::Written)
+             }
+         };
+         // SAFETY: by the caller; the set is of set 0's layout in the size's.
+@@ -675,8 +730,57 @@
+                 &[],
+             );
+         }
+-        self.bound = true;
+-        Ok(written)
++        self.now_bound();
++        Ok(use_kind)
++    }
++}
++
++#[cfg(test)]
++mod recent_views {
++    use super::*;
++
++    fn lookup(descriptors: &[Descriptor]) -> ViewLookup<'_> {
++        let key = descriptors.iter().copied().enumerate()
++            .fold(0, |key, (index, descriptor)| key ^ view_key(index, descriptor));
++        ViewLookup { size: Size::of(descriptors.len()), descriptors, key, same: false }
++    }
++
++    #[test]
++    fn aba_promotes_only_an_exact_previous_set_and_requires_rebinding() {
++        let buffer = vk::Buffer::from_raw(1);
++        let a = [(buffer, 0, 64, false, 256), null(true)];
++        let b = [(buffer, 32, 32, true, 288), null(true)];
++        let a = lookup(&a);
++        let b = lookup(&b);
++        let locations = [
++            (Backing::Set(vk::DescriptorSet::from_raw(7)), Backing::Set(vk::DescriptorSet::from_raw(9))),
++            (Backing::Region { block: 256, offset: 0 }, Backing::Region { block: 512, offset: 32 }),
++        ];
++        for (one, two) in locations {
++            let mut held = Held::default();
++            assert!(held.select(a).is_none());
++            held.remember(a, one);
++            held.now_bound();
++            assert!(held.select(b).is_none());
++            held.remember(b, two);
++            held.now_bound();
++            // A tag collision, or a request whose array does not match, cannot promote A.
++            let other = [(buffer, 0, 64, false, 256), null(false)];
++            assert!(held.select(ViewLookup { descriptors: &other, ..a }).is_none());
++            assert!(held.is_bound());
++            let (found, use_kind) = held.select(a).unwrap();
++            assert_eq!(found, one);
++            assert!(matches!(use_kind, SetUse::Previous));
++            assert!(!held.is_bound());
++            held.now_bound();
++            held.unbound();
++            let (_, use_kind) = held.select(a).unwrap();
++            assert!(matches!(use_kind, SetUse::Current));
++            assert!(!held.is_bound());
++            let (found, use_kind) = held.select(b).unwrap();
++            assert_eq!(found, two);
++            assert!(matches!(use_kind, SetUse::Previous));
++        }
+     }
+ }
+ 
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -4190,16 +4190,18 @@
+         core: &Core,
+         buffers: &crate::descriptor_buffer::Buffers,
+         command: vk::CommandBuffer,
+-        (descriptors, size, same): (&[crate::bound::Descriptor], Size, bool),
+-    ) -> Result<bool, Error> {
++        lookup: crate::bound::ViewLookup<'_>,
++    ) -> Result<crate::bound::SetUse, Error> {
++        use crate::bound::SetUse;
++        let crate::bound::ViewLookup { size, descriptors, same, .. } = lookup;
+         if same && self.views.is_bound() {
+-            return Ok(false);
+-        }
+-        let held = self.views.region(size, descriptors, same);
++            return Ok(SetUse::Current);
++        }
++        let held = self.views.region(lookup);
+         if held.is_some() && self.views.is_bound() {
+-            return Ok(false);
+-        }
+-        let (block, offset) = match held {
++            return Ok(SetUse::Current);
++        }
++        let ((block, offset), use_kind) = match held {
+             Some(held) => held,
+             None => {
+                 let align = core.ring.align().max(buffers.alignment());
+@@ -4211,9 +4213,8 @@
+                 self.tally.count(Metric::RingWrites);
+                 self.tally.count_by(Metric::DescriptorBytesWritten, written);
+                 let region = (placed.address - placed.offset, placed.offset);
+-                self.views
+-                    .wrote_region((size, region.0, region.1), descriptors);
+-                region
++                self.views.wrote_region(lookup, region);
++                (region, SetUse::Written)
+             }
+         };
+         // SAFETY: by the caller; the block is the ring's, which the command buffer keeps, and set
+@@ -4233,7 +4234,7 @@
+             buffers.set_first(command, core.kernel_layout(size, false), offset);
+         }
+         self.views.now_bound();
+-        Ok(held.is_none())
++        Ok(use_kind)
+     }
+ 
+     /// Binds set 2, the second-plane array, into `command`, the current segment's command buffer,
+@@ -4324,8 +4325,8 @@
+     }
+ 
+     /// Binds a set of set 0 whose first bindings hold `descriptors` into `command`, the current
+-    /// segment's command buffer, at the compute bind point: the set written last where it begins
+-    /// with them, else a new one of the command buffer's, written (`crate::bound`). Counted as
++    /// segment's command buffer, at the compute bind point: the current or previous set where it
++    /// matches, else a new one of the command buffer's, written (`crate::bound`). Counted as
+     /// a bound dispatch, and as a set written or held. Where [`Again::views`] holds, they
+     /// are the last call's, and compared with none.
+     ///
+@@ -4338,30 +4339,31 @@
+         core: &Core,
+         command: vk::CommandBuffer,
+         descriptors: &[crate::bound::Descriptor],
++        key: u64,
+     ) -> Result<(), Error> {
+-        let same = self.again.views;
+-        // The bound pipeline's.
+-        let size = self.sized.unwrap_or(Size::Whole);
++        use crate::bound::{SetUse, ViewLookup};
++        let lookup = ViewLookup {
++            size: self.sized.unwrap_or(Size::Whole),
++            descriptors,
++            key,
++            same: self.again.views,
++        };
+         // SAFETY: by the caller; the sets are the command buffer's.
+-        let written = unsafe {
++        let use_kind = unsafe {
+             match core.arrays.buffers() {
+-                Some(buffers) => {
+-                    let of = (descriptors, size, same);
+-                    self.bind_views_buffered(core, buffers, command, of)
+-                }
+-                None => self.views.bind(
+-                    core,
+-                    (command, &mut self.gpu.sets),
+-                    (descriptors, size, same),
+-                ),
++                Some(buffers) => self.bind_views_buffered(core, buffers, command, lookup),
++                None => self.views.bind(core, (command, &mut self.gpu.sets), lookup),
+             }
+         }?;
+         self.again.views = true;
+         self.tally.count(Metric::BoundDispatches);
+-        self.tally.count(match written {
+-            true => Metric::BufferSetsWritten,
+-            false => Metric::BufferSetsHeld,
++        self.tally.count(match use_kind {
++            SetUse::Written => Metric::BufferSetsWritten,
++            SetUse::Current | SetUse::Previous => Metric::BufferSetsHeld,
+         });
++        if matches!(use_kind, SetUse::Previous) {
++            self.tally.count(Metric::BufferSetsPrevious);
++        }
+         Ok(())
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -3049,15 +3049,14 @@
+     /// not bind them, and on one that does, a kernel whose every argument a wide pointer, a typed
+     /// atomic or its stage-in fetch reaches. A dispatch split into pieces counts once a piece.
+     address_dispatches: u64 = AddressDispatches,
+-    /// Sets of set 0 written for [`bound_dispatches`](Self::bound_dispatches): a dispatch whose
+-    /// buffer slots' descriptors differ from those of the set its command buffer wrote last takes
+-    /// the next set of its command buffer's pools, writes it and binds it. A changed bind offset
+-    /// alone writes none.
++    /// Sets of set 0 written for [`bound_dispatches`](Self::bound_dispatches) when neither cached
++    /// version serves the dispatch. A changed storage-buffer bind offset alone writes none.
+     buffer_sets_written: u64 = BufferSetsWritten,
+-    /// [`bound_dispatches`](Self::bound_dispatches) whose descriptors begin the set their command
+-    /// buffer wrote last: none is written, and that set is bound only where the Vulkan command
+-    /// buffer does not hold it.
++    /// [`bound_dispatches`](Self::bound_dispatches) reusing the current or preceding set of set 0.
+     buffer_sets_held: u64 = BufferSetsHeld,
++    /// The subset of [`buffer_sets_held`](Self::buffer_sets_held) that returned to the preceding
++    /// immutable set and rebound it instead of writing another set or descriptor region.
++    buffer_sets_previous: u64 = BufferSetsPrevious,
+     /// Calls that waited for an upload to complete before they recorded: the upload at its
+     /// bound of calls or bytes, or the staging regions, all four made, with no room for a copy.
+     upload_waits: u64 = UploadWaits,
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -3,7 +3,7 @@
+ use crate::alias::Placement;
+ use crate::arena;
+ use crate::away::{self, Away};
+-use crate::bound::{null, Descriptor, Size};
++use crate::bound::{null, view_key, Descriptor, Size};
+ use crate::buffer::{Buffer, BufferInner, BufferObject};
+ use crate::command::{Again, Building, CommandBuffer, Owed};
+ use crate::command_dispatch::{self, CommandRun};
+@@ -3259,9 +3259,11 @@
+         self.block.clear();
+         self.block.resize(interface.block_len as usize, 0);
+         self.views.clear();
++        self.views_key = 0;
+         // Each view with its slot's bind offset, which the same look at the buffer gives.
+         for (&(slot, uniform), word) in interface.views.iter().zip(&interface.view_words) {
+             let (descriptor, offset) = view(table, slot, align, uniform);
++            self.views_key ^= view_key(self.views.len(), descriptor);
+             self.views.push(descriptor);
+             let (bytes, at) = match *word {
+                 None => continue,
+@@ -3333,12 +3335,13 @@
+         let (table, _, align, _) = facts;
+         let mut kept = true;
+         let views = interface.views.iter().zip(&interface.view_words);
+-        for (held, (&(slot, uniform), word)) in self.views.iter_mut().zip(views) {
++        for (index, (held, (&(slot, uniform), word))) in self.views.iter_mut().zip(views).enumerate() {
+             if !has(slot) {
+                 continue;
+             }
+             let (descriptor, offset) = view(table, slot, align, uniform);
+             if uniform || replaced.wrapping_shr(slot) & 1 == 1 {
++                self.views_key ^= view_key(index, *held) ^ view_key(index, descriptor);
+                 *held = descriptor;
+                 kept = false;
+                 #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -3381,7 +3384,8 @@
+             whole.push[at..at + 8].copy_from_slice(&self.push[at..at + 8]);
+         }
+         assert!(
+-            (&whole.push, &whole.block, &whole.views) == (&self.push, &self.block, &self.views),
++            (&whole.push, &whole.block, &whole.views, whole.views_key)
++                == (&self.push, &self.block, &self.views, self.views_key),
+             "a dispatch's parameters, kept from the last one"
+         );
+     }
+@@ -3623,6 +3627,7 @@
+     /// bytes at the address there.
+     block_address: Option<u32>,
+     views: Vec<Descriptor>,
++    views_key: u64,
+ }
+ 
+ #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -4683,7 +4688,7 @@
+             parameters.push[at..at + 8].copy_from_slice(&address.to_le_bytes());
+             parameters.block_address = None;
+         }
+-        let Parameters { push, views, .. } = parameters;
++        let Parameters { push, views, views_key, .. } = parameters;
+         debug_assert!(push.len() <= core.translator.profile().push_window() as usize);
+         let command = match launch {
+             Launch::Direct(_) => self.command(Reach::Dispatches { indirect: false }),
+@@ -4702,7 +4707,7 @@
+             }
+             match views.is_empty() {
+                 true => self.count(Metric::AddressDispatches),
+-                false => self.bind_views(core, command, views)?,
++                false => self.bind_views(core, command, views, *views_key)?,
+             }
+             if !push.is_empty() && self.push_needed(push) {
+                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+--- a/crates/metal2vulkan-runtime/src/tests/set_pools.rs
++++ b/crates/metal2vulkan-runtime/src/tests/set_pools.rs
+@@ -29,14 +29,15 @@
+     use crate::bound::{Size, FREE_POOLS, MOST_FREE, RUN_SETS};
+     use crate::memory::QUIET_NANOS;
+     use crate::tests::command::on_device::ran;
+-    use crate::tests::command::on_device::{each_device, within, Arena};
++    use crate::tests::command::on_device::{each_device, each_device_with, within, Arena};
+     use crate::tests::compute::on_device::slots_kernel;
+     use crate::tests::draw::on_device::examples;
+     use crate::tests::draw::on_device::{pass, put};
+     use crate::tests::real_size::on_device::kernel;
+     use crate::{
+         BlitOption, Buffer, BufferLayout, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+-        ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType, FunctionDescriptor,
++        ComputePipelineDescriptor, ComputePipelineState, Descriptors, Device, DeviceOptions,
++        DispatchType, FunctionDescriptor,
+         IndexClass, Library, MemoryClass, PixelFormat, StageSource, StorageMode, TextureDescriptor,
+         TexturePlace, TextureType, TextureUsage,
+     };
+@@ -144,6 +145,54 @@
+     fn state(name: &str, device: &Device) -> ComputePipelineState {
+         let library = examples();
+         kernel(name, device, &library, "scale_and_offset")
++    }
++
++    #[test]
++    fn every_device_restores_a_previous_compute_binding_after_a_blit() {
++        for descriptors in [Descriptors::Sets, Descriptors::Buffer] {
++            each_device_with(
++                || DeviceOptions { descriptors, ..DeviceOptions::default() },
++                |name, _, device| {
++                    let counters = device.counters();
++                    if !device.translator().profile().binds_kernel_buffers()
++                        || (descriptors == Descriptors::Buffer && counters.gauges().descriptor_buffer == 0)
++                    {
++                        return;
++                    }
++                    let state = state(name, &device);
++                    let mut arena = Arena::new(&device);
++                    let work = Work::new(&mut arena, [2.0, 3.0, 5.0]);
++                    let queue = device.new_command_queue(4).expect("a queue");
++                    let commands = queue.command_buffer().expect("a command buffer");
++                    let dispatch = |encoder: &mut ComputeCommandEncoder, k: usize| {
++                        encoder.set_compute_pipeline_state(&state).expect("a state");
++                        encoder.set_buffer(Some(&work.input), 0, 0).expect("the input");
++                        encoder.set_buffer(Some(&work.outputs[k]), 0, 1).expect("an output");
++                        encoder.set_buffer(Some(&work.scales[k].0), 0, 2).expect("a scale");
++                        encoder.dispatch_threads([FLOATS as u32, 1, 1], [FLOATS as u32, 1, 1])
++                            .expect("a dispatch");
++                    };
++                    let before = counters.metrics();
++                    let mut first = commands.compute_command_encoder(DispatchType::Serial).unwrap();
++                    dispatch(&mut first, 0);
++                    dispatch(&mut first, 1);
++                    first.end_encoding();
++                    // Erase A so that the last dispatch must really bind A again, not just
++                    // increment a cache counter while the earlier output remains valid.
++                    let mut clear = commands.blit_command_encoder().unwrap();
++                    clear.fill_buffer(&work.outputs[0], 0..work.outputs[0].length(), 0).unwrap();
++                    clear.end_encoding();
++                    let mut last = commands.compute_command_encoder(DispatchType::Serial).unwrap();
++                    dispatch(&mut last, 0);
++                    last.end_encoding();
++                    ran(name, &commands);
++                    work.check(name, 2);
++                    let after = counters.metrics();
++                    assert_eq!(after.buffer_sets_written - before.buffer_sets_written, 2, "{name}");
++                    assert_eq!(after.buffer_sets_previous - before.buffer_sets_previous, 1, "{name}");
++                },
++            );
++        }
+     }
+ 
+     #[test]
